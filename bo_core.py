@@ -18,6 +18,7 @@ Classes:
 """
 
 import os
+import tempfile
 import warnings
 from itertools import combinations
 
@@ -653,26 +654,40 @@ class RegressionSurrogate:
         return Xt
 
     def predict(self, X):
-        """Return (mu, sigma) with calibrated sigma."""
-        Xt = self._transform_features(X)
+        """Return (mu, sigma) without transforming the full pool at once.
+
+        Every fitted preprocessing step acts independently on rows. Keep
+        the same trees, bootstrap models, row order, and calibrated scale;
+        only bound the temporary matrices used during inference. The row
+        count matches TripletTrainer's existing encoder inference batches.
+        """
+        n_rows = len(X)
+        mu = np.empty(n_rows, dtype=float)
+        sigma = np.empty(n_rows, dtype=float)
         reg = self._get_regressor()
-
-        if self.model_type == "rf":
-            # Inter-tree variance (SMAC, Hutter et al.)
-            predictions = np.array(
-                [tree.predict(Xt) for tree in reg.estimators_]
-            )
-            mu = predictions.mean(axis=0)
-            sigma = predictions.std(axis=0)
-        elif self.model_type == "xgb" and self.bootstrap_ensemble is not None:
-            mu, sigma = self.bootstrap_ensemble.predict(Xt)
-        else:
-            mu = reg.predict(Xt)
-            sigma = np.zeros_like(mu)
-
-        # Apply calibration scaling
         scale = self.sigma_scale_ if self.sigma_scale_ is not None else 1.0
-        sigma = sigma * scale
+
+        for start in range(0, n_rows, 256):
+            stop = min(start + 256, n_rows)
+            X_batch = X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
+            Xt = self._transform_features(X_batch)
+
+            if self.model_type == "rf":
+                # Inter-tree variance (SMAC, Hutter et al.). Keep the same
+                # reduction as before to preserve mean/std numerics.
+                predictions = np.array(
+                    [tree.predict(Xt) for tree in reg.estimators_]
+                )
+                batch_mu = predictions.mean(axis=0)
+                batch_sigma = predictions.std(axis=0)
+            elif self.model_type == "xgb" and self.bootstrap_ensemble is not None:
+                batch_mu, batch_sigma = self.bootstrap_ensemble.predict(Xt)
+            else:
+                batch_mu = reg.predict(Xt)
+                batch_sigma = np.zeros_like(batch_mu)
+
+            mu[start:stop] = batch_mu
+            sigma[start:stop] = batch_sigma * scale
 
         return mu, sigma
 
@@ -2382,7 +2397,25 @@ class BOCheckpointer:
         return os.path.join(self.checkpoint_dir, f"{name}.pkl")
 
     def save(self, name, state):
-        joblib.dump(state, self._path(name))
+        # Readers keep seeing the previous complete checkpoint until the
+        # replacement is fully written. A failed save must not truncate BO
+        # history or expose a partial pickle to the Record Result page.
+        path = self._path(name)
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{os.path.basename(path)}.", suffix=".tmp",
+            dir=self.checkpoint_dir,
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as fh:
+                joblib.dump(state, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temporary, path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
     def load(self, name):
         path = self._path(name)

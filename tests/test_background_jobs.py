@@ -1,0 +1,252 @@
+"""Exercise the job lifecycle using real subprocesses, without lab/model data."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+from app.services import bo_runner
+
+
+# Only the scientific handler is replaced; process launch, locking, output,
+# status writes, recovery and exit detection all use the production code.
+FIXTURE = r'''
+from pathlib import Path
+import os, sys, time
+from app.services.job_worker import run_job
+from app.services.bo_runner import job_directory
+job_id = sys.argv[1]
+directory = job_directory(job_id)
+def execute(kind, args):
+    print("Scoring candidates...", flush=True)
+    (directory / "entered").touch()
+    if args.get("_test_wait"):
+        deadline = time.monotonic() + 15
+        while not (directory / "release").exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError("Fixture release timed out")
+            time.sleep(0.02)
+    if args.get("_test_error"):
+        raise RuntimeError("Synthetic calculation failed")
+    result = directory / "selected.csv"
+    result.write_text("batch_rank,temperature_k\n1,300\n")
+    return {"csv_path": str(result), "meta": {"test": True}}
+raise SystemExit(run_job(job_id, executor=execute))
+'''
+
+
+class BackgroundJobTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {"COMPASS_JOB_DIR": self.directory.name})
+        self.env.start()
+        self.real_popen = subprocess.Popen
+        self.children = []
+
+        def launch(command, **kwargs):
+            process = self.real_popen(
+                [sys.executable, "-u", "-c", FIXTURE, command[-1]], **kwargs,
+            )
+            self.children.append(process)
+            return process
+
+        self.launch = patch.object(bo_runner.subprocess, "Popen", side_effect=launch)
+        self.launch.start()
+
+    def tearDown(self):
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+        # Let the small monitor thread reap/read before removing its directory.
+        self.until(lambda: not any(p in bo_runner._PROCESSES.values() for p in self.children))
+        self.launch.stop()
+        self.env.stop()
+        self.directory.cleanup()
+
+    def until(self, predicate, timeout=8):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("Timed out waiting for worker state")
+            time.sleep(0.02)
+
+    def finish(self, status):
+        self.until(lambda: not bo_runner.refresh_status(status).running)
+        return status
+
+    def test_result_survives_reconnect_and_preserves_exact_request(self):
+        stdout = sys.stdout
+        status = bo_runner.start_recommend(
+            linker_smiles="C", precursor_smiles="[Au]", modulator_smiles=None,
+            batch_size=3, surrogate="rf_mi", acquisition="lfbo_ssl",
+            observed_pairs=True,
+        )
+        self.finish(status)
+        recovered = bo_runner.load_job(status.job_id)
+        self.assertFalse(recovered.running)
+        self.assertIsNone(recovered.error)
+        self.assertEqual(recovered.result, status.result)
+        self.assertEqual(Path(recovered.result["csv_path"]).parent.name, status.job_id)
+        self.assertIs(sys.stdout, stdout)
+        request = json.loads((bo_runner.job_directory(status.job_id) / "request.json").read_text())
+        self.assertEqual(request["args"]["bo_linker"], "C")
+        self.assertEqual(request["args"]["bo_precursor"], "[Au]")
+        self.assertEqual(request["args"]["bo_acquisition"], "lfbo_ssl")
+        self.assertTrue(request["args"]["bo_observed_pairs"])
+        self.assertEqual(request["args"]["bo_batch_size"], 3)
+        self.assertNotIn("main", sys.modules)
+        self.assertNotIn("torch", sys.modules)
+
+    def test_second_job_refused_before_scientific_work(self):
+        first = bo_runner.start_job("simulate", {"_test_wait": True})
+        first_dir = bo_runner.job_directory(first.job_id)
+        self.until(lambda: (first_dir / "entered").exists())
+        recovered = bo_runner.load_job(first.job_id)
+        self.assertTrue(recovered.running)
+        self.assertEqual(recovered.phase, "Scoring candidates...")
+        second = bo_runner.start_job("retune", {})
+        self.finish(second)
+        self.assertIn("Another compute job", second.error)
+        self.assertFalse((bo_runner.job_directory(second.job_id) / "entered").exists())
+        self.assertIsNone(second.result)
+        (first_dir / "release").touch()
+        self.finish(first)
+        self.assertIsNone(first.error)
+
+    def test_worker_exception_does_not_publish_old_result(self):
+        completed = bo_runner.start_job("recommend", {})
+        self.finish(completed)
+        failed = bo_runner.start_job("recommend", {"_test_error": True})
+        self.finish(failed)
+        self.assertIn("Synthetic calculation failed", failed.error)
+        self.assertIsNone(failed.result)
+        self.assertEqual(failed.phase, "Failed")
+        self.assertTrue(any("RuntimeError" in line for line in failed.log))
+        self.assertEqual(bo_runner.load_job(failed.job_id).error, failed.error)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal semantics")
+    def test_killed_worker_reports_signal_without_claiming_oom(self):
+        status = bo_runner.start_job("recommend", {"_test_wait": True})
+        self.until(lambda: (bo_runner.job_directory(status.job_id) / "entered").exists())
+        self.children[-1].kill()
+        self.finish(status)
+        self.assertIn("SIGKILL", status.error)
+        self.assertNotIn("out of memory", status.error.lower())
+        self.assertEqual(status.exit_code, -signal.SIGKILL)
+        self.assertIsNone(status.result)
+        self.assertFalse(bo_runner.load_job(status.job_id).running)
+
+    def test_reused_pid_is_not_treated_as_live_worker(self):
+        job_id = "a" * 32
+        directory = bo_runner.job_directory(job_id)
+        directory.mkdir()
+        bo_runner._atomic_write_json(directory / "status.json", {
+            "kind": "recommend", "running": True, "phase": "Scoring candidates...",
+            "started_at": time.time() - 60, "pid": os.getpid(),
+            "process_token": "different-boot:1", "result": None,
+        })
+        status = bo_runner.load_job(job_id)
+        self.assertFalse(status.running)
+        self.assertIn("interrupted", status.error)
+        self.assertIsNone(status.result)
+
+    def test_logs_and_job_paths_are_bounded(self):
+        log_path = Path(self.directory.name) / "large.log"
+        log_path.write_text("".join(f"line {index}: " + "x" * 200 + "\n" for index in range(5000)))
+        lines = bo_runner._tail_log(log_path)
+        self.assertLessEqual(len(lines), bo_runner.MAX_LOG_LINES)
+        self.assertLessEqual(sum(len(line.encode()) for line in lines), bo_runner.MAX_LOG_BYTES)
+        self.assertTrue(lines[-1].startswith("line 4999:"))
+        for invalid in ("../request", "", "a" * 31, "A" * 32, None):
+            self.assertIsNone(bo_runner.load_job(invalid))
+
+    def test_missing_recommendation_result_is_an_error(self):
+        from app.services import job_worker
+        # An old CSV must never be selected when the current handler aborts
+        # without producing its own result.
+        old_csv = Path(self.directory.name) / "old.csv"
+        old_csv.write_text("old result\n")
+        fake_main = types.SimpleNamespace(_run_recommend=lambda args: None)
+        with patch.dict(sys.modules, {"main": fake_main}), patch.object(job_worker, "_resolve_batch_strategy"):
+            with self.assertRaisesRegex(RuntimeError, "did not return"):
+                job_worker._execute("recommend", vars(bo_runner._default_args()))
+            fake_main._run_recommend = lambda args: {"csv_path": str(old_csv.parent / "missing.csv")}
+            with self.assertRaisesRegex(RuntimeError, "not saved"):
+                job_worker._execute("recommend", vars(bo_runner._default_args()))
+
+    def test_completed_request_is_not_replayed(self):
+        from app.services import job_worker
+        status = bo_runner.start_job("recommend", {})
+        self.finish(status)
+        def forbidden(*args):
+            self.fail("Completed worker request was executed twice")
+        self.assertEqual(job_worker.run_job(status.job_id, executor=forbidden), 0)
+
+    def test_launch_failure_is_persisted(self):
+        with patch.object(bo_runner.subprocess, "Popen", side_effect=OSError("Cannot launch")):
+            status = bo_runner.start_job("recommend", {})
+        self.assertFalse(status.running)
+        self.assertIn("Unable to start", status.error)
+        self.assertEqual(bo_runner.load_job(status.job_id).error, status.error)
+
+    def test_duplicate_launch_does_not_overwrite_live_job_status(self):
+        first = bo_runner.start_job("recommend", {"_test_wait": True})
+        directory = bo_runner.job_directory(first.job_id)
+        self.until(lambda: (directory / "entered").exists())
+        original_pid = json.loads((directory / "status.json").read_text())["pid"]
+        duplicate = self.real_popen(
+            [sys.executable, "-u", "-c", FIXTURE, first.job_id],
+            cwd=bo_runner.PROJECT_ROOT, env=os.environ.copy(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.children.append(duplicate)
+        output, _ = duplicate.communicate(timeout=5)
+        self.assertEqual(duplicate.returncode, 0, output.decode())
+        recovered = bo_runner.load_job(first.job_id)
+        self.assertTrue(recovered.running)
+        self.assertIsNone(recovered.error)
+        self.assertIsNone(recovered.result)
+        self.assertEqual(json.loads((directory / "status.json").read_text())["pid"], original_pid)
+        (directory / "release").touch()
+        self.finish(first)
+        self.assertIsNone(first.error)
+
+    def test_batch_edits_and_reset_wait_for_compute_and_support_nested_guard(self):
+        import joblib
+        from app.services import data_writer, status as status_service, trainer
+        checkpoint = Path(self.directory.name) / "recommend_state.pkl"
+        state = {"iteration": 2, "recommendations": [
+            {"iteration": 1, "top_candidates": [{"temperature_k": 300}]},
+        ]}
+        joblib.dump(state, checkpoint)
+        original_bytes = checkpoint.read_bytes()
+        with patch.object(status_service, "RECOMMEND_STATE", str(checkpoint)), patch.object(trainer, "RECOMMEND_STATE", str(checkpoint)):
+            active = bo_runner.start_job("recommend", {"_test_wait": True})
+            directory = bo_runner.job_directory(active.job_id)
+            self.until(lambda: (directory / "entered").exists())
+            with self.assertRaisesRegex(data_writer.WriteError, "compute job is running"):
+                data_writer.update_recommendation_batch(1, [{"temperature_k": 350}])
+            with self.assertRaisesRegex(bo_runner.ComputeBusyError, "compute job is running"):
+                trainer.reset_recommend_state()
+            self.assertEqual(checkpoint.read_bytes(), original_bytes)
+            (directory / "release").touch()
+            self.finish(active)
+            # The page holds an outer guard while saving CSV + checkpoint.
+            with bo_runner.compute_state_guard():
+                data_writer.update_recommendation_batch(1, [{"temperature_k": 350}])
+            self.assertEqual(joblib.load(checkpoint)["recommendations"][0]["top_candidates"], [{"temperature_k": 350}])
+            self.assertTrue(trainer.reset_recommend_state())
+            self.assertFalse(checkpoint.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

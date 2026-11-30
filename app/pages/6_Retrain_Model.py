@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 
 # Path bootstrap
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -23,7 +22,8 @@ import streamlit as st  # noqa: E402
 
 from app.services import bo_runner, trainer  # noqa: E402
 from app.services.status import model_status  # noqa: E402
-from app.ui.components import page_header, show_log_panel, status_pill  # noqa: E402
+from app.ui.components import page_header, status_pill  # noqa: E402
+from app.ui.job_progress import render_job_progress  # noqa: E402
 
 st.set_page_config(page_title="Retrain Model · COMPASS",
                    layout="wide")
@@ -57,27 +57,6 @@ st.info(
 st.write("")
 
 
-def _stream_until_done(status: bo_runner.RunStatus, *, max_seconds: int = 6 * 60 * 60) -> None:
-    progress = st.empty()
-    log_box  = st.empty()
-    started  = time.time()
-    while status.running:
-        progress.progress(0.5, text=status.phase)
-        with log_box.container():
-            show_log_panel(status.log, max_lines=400)
-        time.sleep(2.0)
-        if time.time() - started > max_seconds:
-            break
-    if status.error is None:
-        progress.progress(1.0, text="Done")
-    else:
-        progress.progress(1.0, text="Failed")
-        st.error(f"Job failed: {status.error}")
-    with log_box.container():
-        show_log_panel(status.log, max_lines=400)
-    st.caption(f"Elapsed: {status.elapsed_seconds:.0f} s")
-
-
 # -- Primary action: update with the latest experiments ---
 st.subheader("Update model with the latest experiments")
 st.caption(
@@ -89,7 +68,7 @@ if st.button("Update model now", type="primary"):
     st.session_state["retrain_update"] = trainer.start_update()
 
 if st.session_state.get("retrain_update") is not None:
-    _stream_until_done(st.session_state["retrain_update"])
+    render_job_progress(st.session_state["retrain_update"])
     if not st.session_state["retrain_update"].running:
         if st.button("Clear update log"):
             st.session_state["retrain_update"] = None
@@ -115,7 +94,7 @@ with st.expander("Advanced (individual steps - most users never need these)"):
         st.session_state["retrain_refeat"] = trainer.start_refeaturize()
 
     if st.session_state.get("retrain_refeat") is not None:
-        _stream_until_done(st.session_state["retrain_refeat"], max_seconds=900)
+        render_job_progress(st.session_state["retrain_refeat"])
         if not st.session_state["retrain_refeat"].running:
             if st.button("Clear re-featurize log"):
                 st.session_state["retrain_refeat"] = None
@@ -129,7 +108,7 @@ with st.expander("Advanced (individual steps - most users never need these)"):
         st.session_state["retrain_reeval"] = trainer.start_retune(skip_tuning=True)
 
     if st.session_state.get("retrain_reeval") is not None:
-        _stream_until_done(st.session_state["retrain_reeval"])
+        render_job_progress(st.session_state["retrain_reeval"])
         if not st.session_state["retrain_reeval"].running:
             if st.button("Clear re-fit log"):
                 st.session_state["retrain_reeval"] = None
@@ -146,7 +125,7 @@ with st.expander("Advanced (individual steps - most users never need these)"):
         st.session_state["retrain_full"] = trainer.start_retune(skip_tuning=False)
 
     if st.session_state.get("retrain_full") is not None:
-        _stream_until_done(st.session_state["retrain_full"])
+        render_job_progress(st.session_state["retrain_full"])
         if not st.session_state["retrain_full"].running:
             if st.button("Clear full-retune log"):
                 st.session_state["retrain_full"] = None

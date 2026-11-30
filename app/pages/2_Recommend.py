@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import re
 import sys
-import time
 
 # Path bootstrap
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -36,6 +35,26 @@ page_header(
     "Recommend Experiments",
     caption="Get the next batch of synthesis conditions",
 )
+
+# Keep a durable job reference in the URL so a refresh or a new Streamlit
+# session reconnects to the same calculation instead of starting another.
+for _key in ("rec_status", "rec_csv", "rec_meta", "rec_finished_job_id"):
+    st.session_state.setdefault(_key, None)
+_job_id = st.query_params.get("job")
+_status = st.session_state.get("rec_status")
+if _job_id and (_status is None or _status.job_id != _job_id):
+    _status = bo_runner.load_job(_job_id)
+    if _status is not None and _status.kind != "recommend":
+        _status = None
+    st.session_state["rec_status"] = _status
+    st.session_state["rec_csv"] = None
+    st.session_state["rec_meta"] = None
+    st.session_state["rec_finished_job_id"] = None
+    if _status is None:
+        st.error("Saved run unavailable. Start a new recommendation below.")
+if _status is not None:
+    bo_runner.refresh_status(_status)
+_job_running = _status is not None and _status.running
 
 # -- Step 1: target chemistry ---
 st.subheader("Target Chemistry")
@@ -122,7 +141,9 @@ st.divider()
 
 # -- Action button ---
 disabled_reason = None
-if not chemistry_inputs_ok:
+if _job_running:
+    disabled_reason = "A recommendation is already running. Progress appears below."
+elif not chemistry_inputs_ok:
     disabled_reason = "Fix the SMILES errors above to continue."
 elif not any_chemistry:
     disabled_reason = ("Provide at least one of linker / metal precursor / modulator "
@@ -133,129 +154,62 @@ go = st.button("Get recommendations", type="primary",
 if disabled_reason:
     st.caption(f":orange[{disabled_reason}]")
 
-# -- Background job state ---
-if "rec_status" not in st.session_state:
-    st.session_state["rec_status"] = None
-if "rec_csv" not in st.session_state:
-    st.session_state["rec_csv"] = None
-if "rec_meta" not in st.session_state:
-    st.session_state["rec_meta"] = None
-
 if go:
-    st.session_state["rec_csv"] = None
-    st.session_state["rec_meta"] = None
-    st.session_state["rec_status"] = bo_runner.start_recommend(
-        linker_smiles=linker_check.canonical or linker_check.raw or None,
-        precursor_smiles=precursor_check.canonical or precursor_check.raw or None,
-        modulator_smiles=modulator_check.canonical or modulator_check.raw or None,
-        batch_size=batch_size,
-        surrogate=surrogate,
-        acquisition=acquisition,
-        feasibility=feasibility,
-        observed_pairs=observed_pairs,
-        include_mlr=include_mlr,
-    )
+    try:
+        new_status = bo_runner.start_recommend(
+            linker_smiles=linker_check.canonical or linker_check.raw or None,
+            precursor_smiles=precursor_check.canonical or precursor_check.raw or None,
+            modulator_smiles=modulator_check.canonical or modulator_check.raw or None,
+            batch_size=batch_size,
+            surrogate=surrogate,
+            acquisition=acquisition,
+            feasibility=feasibility,
+            observed_pairs=observed_pairs,
+            include_mlr=include_mlr,
+        )
+    except Exception as exc:
+        st.error(f"Unable to start recommendation: {exc}")
+    else:
+        st.session_state["rec_csv"] = None
+        st.session_state["rec_meta"] = None
+        st.session_state["rec_finished_job_id"] = None
+        st.session_state["rec_status"] = new_status
+        st.query_params["job"] = new_status.job_id
+        st.rerun()
 
 status: bo_runner.RunStatus | None = st.session_state.get("rec_status")
 
-if status is not None:
+
+@st.fragment(run_every="2s" if status is not None and status.running else None)
+def _render_run_progress() -> None:
+    current = st.session_state.get("rec_status")
+    if current is None:
+        return
+    bo_runner.refresh_status(current)
     st.divider()
     st.subheader("Run progress")
-    progress_box = st.empty()
-    log_box      = st.empty()
-    elapsed_box  = st.empty()
-
-    # Soft progress bar based on the phase counter.
-    PHASE_ORDER = [
-        "Loading data...", "Loading features...", "Featurizing dataset...",
-        "Building feature catalog...", "Fitting surrogate...",
-        "Starting recommendation...", "Generating candidate pool...",
-        "Sampling candidate pool...", "Scoring candidates...",
-        "Selecting batch...", "Finalizing recommendations...", "Done",
-    ]
-
-    def _phase_index(phase: str) -> int:
-        try:
-            return PHASE_ORDER.index(phase)
-        except ValueError:
-            return 1
-
-    # Wall-clock cap for the foreground polling loop. The background thread
-    # keeps running regardless - this just stops the Streamlit render from
-    # blocking the server indefinitely. A Recommend run that has to re-
-    # featurize the full Excel after a Record-result write can easily take
-    # 20-40 min (ChemBERTa-2 reload + COSMO enrichment + assemble_features +
-    # candidate-pool scoring), so 10 min was too tight and produced false
-    # "Done" reports.
-    POLL_CAP_SECONDS = 30 * 60
-    poll_started = time.time()
-    timed_out = False
-    while status.running:
-        idx = _phase_index(status.phase)
-        progress_box.progress(
-            min(0.05 + 0.95 * idx / max(1, len(PHASE_ORDER) - 1), 0.99),
-            text=status.phase,
-        )
-        with log_box.container():
-            show_log_panel(status.log)
-        elapsed_box.caption(f"Elapsed: {status.elapsed_seconds:.0f} s")
-        time.sleep(1.0)
-        if time.time() - poll_started > POLL_CAP_SECONDS:
-            timed_out = True
-            break
-
-    # Final render after the job ends - or after the polling cap fires.
-    # Critically, do NOT call this "Done" when the cap fired while the
-    # background thread is still working; that's the trap that made the
-    # page lie about success on long runs.
-    if status.running:
-        # Cap fired, job still alive in the background.
-        progress_box.progress(0.99, text=f"Still running: {status.phase}")
-        with log_box.container():
-            show_log_panel(status.log)
-        elapsed_box.caption(f"Elapsed: {status.elapsed_seconds:.0f} s")
-        st.warning(
-            "**This run is taking longer than the page's foreground polling "
-            "window (30 min)** - it is still going in the background. "
-            "Recommend re-featurizes the entire Excel when new experiments "
-            "have been recorded, which can take 20-40 min for "
-            "ChemBERTa-2 + COSMO enrichment + candidate-pool scoring. "
-            "Click **Resume watching** to reconnect to the same job, or "
-            "leave this tab alone - the run will finish in the background "
-            "and the next time you load the page the latest CSV will "
-            "appear under **Recommendations** below."
-        )
-        if st.button("Resume watching", key="rec_resume"):
-            st.rerun()
-    elif status.error is None:
-        progress_box.progress(1.0, text="Done")
-        with log_box.container():
-            show_log_panel(status.log)
-        elapsed_box.caption(f"Elapsed: {status.elapsed_seconds:.0f} s")
+    if current.running:
+        st.status(current.phase, state="running")
+        st.caption("Calculation runs in the background. Refreshing this page reconnects to the same run.")
+    elif current.error is None:
+        st.status("Recommendations ready", state="complete")
     else:
-        progress_box.progress(1.0, text="Failed")
-        with log_box.container():
-            show_log_panel(status.log)
-        elapsed_box.caption(f"Elapsed: {status.elapsed_seconds:.0f} s")
-        st.error(f"Recommendation failed: {status.error}")
+        st.status("Recommendation failed", state="error")
+        st.error(current.error)
+    st.caption(f"Elapsed: {current.elapsed_seconds:.0f} s")
+    show_log_panel(current.log)
 
-    # Only publish the result back to the session when the job actually
-    # finished. Reading status.result while status.running is True was the
-    # second half of the bug: the page rendered no CSV because the thread
-    # hadn't reached the save step yet.
-    if not status.running and status.error is None and status.result is not None:
-        st.session_state["rec_csv"] = status.result.get("csv_path")
-        st.session_state["rec_meta"] = status.result.get("meta")
-    elif not status.running and status.error is None and status.result is None:
-        st.warning(
-            "The Recommend job finished but did not return a CSV path. "
-            "This usually means the run errored after the save step or "
-            "was interrupted. Check the run log above for stack traces."
-        )
-    # If the cap fired (timed_out and status.running is True), don't touch
-    # rec_csv - leave the previous batch visible if there is one, rather
-    # than blanking the results section.
-    _ = timed_out
+    if not current.running and st.session_state["rec_finished_job_id"] != current.job_id:
+        if current.error is None and isinstance(current.result, dict):
+            st.session_state["rec_csv"] = current.result.get("csv_path")
+            st.session_state["rec_meta"] = current.result.get("meta")
+        st.session_state["rec_finished_job_id"] = current.job_id
+        # One full rerun publishes results and re-enables the start button.
+        # Subsequent renders are static; active runs only rerender this panel.
+        st.rerun()
+
+
+_render_run_progress()
 
 # -- Meta banners (similarity, calibration, layout) ---
 meta = st.session_state.get("rec_meta")
@@ -345,34 +299,28 @@ if csv_path:
 
         if save_clicked and iteration is not None:
             try:
-                # Diff dropped picks against the on-disk CSV BEFORE we
-                # overwrite it so we know which ranks the chemist removed.
-                original = pd.read_csv(csv_path)
-                original_ranks: set[int] = set()
-                if "batch_rank" in original.columns:
-                    original_ranks = {
-                        int(r) for r in original["batch_rank"].dropna().tolist()
-                    }
-                kept_ranks: set[int] = set()
-                if "batch_rank" in edited_df.columns:
-                    kept_ranks = {
-                        int(r) for r in edited_df["batch_rank"].dropna().tolist()
-                    }
-                dropped_ranks = original_ranks - kept_ranks
-
-                # 1) Save the edited rows over the original CSV.
-                edited_df.to_csv(csv_path, index=False)
-                # 2) Mirror the edits into recommend_state.pkl so the
-                #    Record-result cards reflect them too.
-                data_writer.update_recommendation_batch(
-                    iteration, edited_df.to_dict(orient="records")
-                )
-                # 3) Mark every dropped pick as discarded so it disappears
-                #    from the Record-result page even after a refresh.
-                for r in dropped_ranks:
-                    data_writer.discard_recommendation(iteration, r)
-            except data_writer.WriteError as exc:
-                st.error(f"Could not save edits: {exc}")
+                with bo_runner.compute_state_guard():
+                    # Hold the compute guard across CSV and checkpoint edits.
+                    original = pd.read_csv(csv_path)
+                    original_ranks: set[int] = set()
+                    if "batch_rank" in original.columns:
+                        original_ranks = {
+                            int(r) for r in original["batch_rank"].dropna().tolist()
+                        }
+                    kept_ranks: set[int] = set()
+                    if "batch_rank" in edited_df.columns:
+                        kept_ranks = {
+                            int(r) for r in edited_df["batch_rank"].dropna().tolist()
+                        }
+                    dropped_ranks = original_ranks - kept_ranks
+                    edited_df.to_csv(csv_path, index=False)
+                    data_writer.update_recommendation_batch(
+                        iteration, edited_df.to_dict(orient="records")
+                    )
+                    for r in dropped_ranks:
+                        data_writer.discard_recommendation(iteration, r)
+            except (data_writer.WriteError, bo_runner.ComputeBusyError) as exc:
+                st.error(f"Unable to save edits: {exc}")
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Could not save edits: {exc}")
             else:

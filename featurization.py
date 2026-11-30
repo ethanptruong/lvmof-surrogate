@@ -3,6 +3,7 @@ featurization.py - All featurization functions for the LVMOF-Surrogate pipeline.
 """
 
 import re
+import threading
 import numpy as np
 import pandas as pd
 from collections import Counter, deque
@@ -1047,10 +1048,27 @@ def map_sterics_processed(df, src_col, prefix, processed_col, extra_remove=None)
 
 # -- ChemBERTa-2 ---
 
-print(f"Loading {CHEMBERTA_MODEL} ...")
-_cb_tok = AutoTokenizer.from_pretrained(CHEMBERTA_MODEL)
-_cb_mod = AutoModel.from_pretrained(CHEMBERTA_MODEL)
-_cb_mod.eval()
+_cb_tok = None
+_cb_mod = None
+_cb_load_lock = threading.Lock()
+
+
+def _get_chemberta():
+    """Load the encoder only when an uncached SMILES needs an embedding.
+
+    Importing the recommendation pipeline and reading cached features must
+    not download or retain a transformer model. Publish both objects only
+    after a complete load, so a failed download is safely retryable.
+    """
+    global _cb_tok, _cb_mod
+    with _cb_load_lock:
+        if _cb_tok is None or _cb_mod is None:
+            print(f"Loading {CHEMBERTA_MODEL} ...")
+            tokenizer = AutoTokenizer.from_pretrained(CHEMBERTA_MODEL)
+            model = AutoModel.from_pretrained(CHEMBERTA_MODEL)
+            model.eval()
+            _cb_tok, _cb_mod = tokenizer, model
+    return _cb_tok, _cb_mod
 
 
 def chemberta_batch(smiles_list, batch_size=32):
@@ -1061,13 +1079,16 @@ def chemberta_batch(smiles_list, batch_size=32):
     """
     n   = len(smiles_list)
     out = np.zeros((n, BERT_DIM), dtype=float)
+    if n == 0:
+        return out
+    tokenizer, model = _get_chemberta()
 
     for i in range(0, n, batch_size):
         raw   = smiles_list[i : i + batch_size]
         clean = [s if (isinstance(s, str) and s.strip()) else "C"
                  for s in raw]                         # fallback = methane
 
-        enc = _cb_tok(
+        enc = tokenizer(
             clean,
             padding=True,
             truncation=True,
@@ -1075,7 +1096,7 @@ def chemberta_batch(smiles_list, batch_size=32):
             return_tensors="pt",
         )
         with torch.no_grad():
-            h = _cb_mod(**enc).last_hidden_state[:, 0, :].cpu().numpy()
+            h = model(**enc).last_hidden_state[:, 0, :].cpu().numpy()
         out[i : i + len(clean)] = h
 
     return out   # (n, 384)

@@ -1,9 +1,4 @@
-"""Background runner for the full hyperparameter retune pipeline.
-
-Wraps ``main.main`` so the Admin page can fire it from a button click.
-The retune is hours-long; the Admin page polls ``RunStatus`` for live
-phase + log streaming.
-"""
+"""Subprocess adapters for retuning and refreshing the scientific pipeline."""
 
 from __future__ import annotations
 
@@ -12,9 +7,11 @@ import os
 import shutil
 from typing import Optional
 
-from app.services.bo_runner import RunStatus, _run_in_thread
-from app.services.status import (DATA_CKPT, FEATURES_CKPT,
-                                  PROJECT_ROOT, RECOMMEND_STATE)
+from app.services.bo_runner import RunStatus, compute_state_guard, start_job
+from config import BO_CHECKPOINT_DIR
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+RECOMMEND_STATE = os.path.join(PROJECT_ROOT, BO_CHECKPOINT_DIR, "recommend_state.pkl")
 
 
 def _persist_artifacts() -> None:
@@ -53,74 +50,23 @@ def start_retune(
                   small data change without paying the multi-hour Optuna cost.
     data_path   : optional override for the data file path.
     """
-    status = RunStatus()
-    status.phase = "Loading data..." if not skip_tuning else "Re-evaluating..."
-
-    def _target():
-        from main import main as _main
-        _main(data_path=data_path, skip_tuning=skip_tuning)
-        _persist_artifacts()
-        return {"skip_tuning": skip_tuning}
-
-    _run_in_thread(_target, status)
-    return status
+    return start_job("retune", {"data_path": data_path, "skip_tuning": skip_tuning})
 
 
 def start_update(*, data_path: Optional[str] = None) -> RunStatus:
-    """One-click model update: pick up the latest experiments AND refresh
-    every evaluation figure.
-
-    Drops the feature/data caches so ``main.main`` re-featurizes from the
-    current Excel, then re-fits with the existing tuned hyperparameters and
-    regenerates all plots. This is the action chemists should use after
-    recording new experiments - running "retrain" alone would silently reuse
-    the stale cached features and never see the new rows.
-    """
-    status = RunStatus()
-    status.phase = "Re-featurizing from the latest data..."
-
-    def _target():
-        for path in (FEATURES_CKPT, DATA_CKPT):
-            if os.path.exists(path):
-                os.remove(path)
-                print(f"  Removed {path}")
-        from main import main as _main
-        _main(data_path=data_path, skip_tuning=True)
-        _persist_artifacts()
-        return {"updated": True}
-
-    _run_in_thread(_target, status)
-    return status
+    """Re-featurize current data and refresh evaluations in an isolated worker."""
+    return start_job("update", {"data_path": data_path})
 
 
 def start_refeaturize(*, data_path: Optional[str] = None) -> RunStatus:
-    """Clear the feature/data caches and re-featurize from the Excel file.
-
-    Useful after the chemist edits the Excel directly (or after a Record
-    operation that bypassed the GUI).
-    """
-    status = RunStatus()
-    status.phase = "Clearing caches..."
-
-    def _target():
-        for path in (FEATURES_CKPT, DATA_CKPT):
-            if os.path.exists(path):
-                os.remove(path)
-                print(f"  Removed {path}")
-        from main import _featurize_fresh
-        out = _featurize_fresh(data_path)
-        if isinstance(out, tuple) and len(out) >= 1:
-            X = out[0]
-            print(f"  Featurization done: X.shape = {getattr(X, 'shape', '?')}")
-        return {"refeaturized": True}
-
-    _run_in_thread(_target, status)
-    return status
+    """Rebuild feature/data caches in an isolated worker."""
+    return start_job("refeaturize", {"data_path": data_path})
 
 
 def reset_recommend_state() -> bool:
     """Delete the BO recommend checkpoint after the user types-confirms."""
-    if os.path.exists(RECOMMEND_STATE):
-        os.remove(RECOMMEND_STATE)
-        return True
-    return False
+    with compute_state_guard():
+        if os.path.exists(RECOMMEND_STATE):
+            os.remove(RECOMMEND_STATE)
+            return True
+        return False

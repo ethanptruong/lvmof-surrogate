@@ -128,7 +128,9 @@ def _shap_for_batch(surrogate, X_candidates, batch_indices, X_names,
 
     try:
         pipeline = surrogate.pipeline
-        Xt_full = surrogate._transform_features(np.asarray(X_candidates))
+        batch_idx = list(batch_indices)
+        X_raw_batch = np.asarray(X_candidates)[batch_idx]
+        Xt_batch = surrogate._transform_features(X_raw_batch)
         reg = None
         for _, step in pipeline.steps:
             if isinstance(step, (RandomForestRegressor, XGBRegressor)):
@@ -138,12 +140,8 @@ def _shap_for_batch(surrogate, X_candidates, batch_indices, X_names,
             return None
 
         traced = _trace_feature_names_through_pipeline(pipeline, X_names)
-        if traced is None or len(traced) != Xt_full.shape[1]:
-            traced = [f"feat_{i}" for i in range(Xt_full.shape[1])]
-
-        batch_idx = list(batch_indices)
-        Xt_batch = Xt_full[batch_idx]
-        X_raw_batch = np.asarray(X_candidates)[batch_idx]
+        if traced is None or len(traced) != Xt_batch.shape[1]:
+            traced = [f"feat_{i}" for i in range(Xt_batch.shape[1])]
 
         _patch_xgb_base_score_for_shap(reg)
         explainer = shap.TreeExplainer(reg)
@@ -1739,6 +1737,9 @@ def _run_recommend(args):
     X_names  = _ck_data.get("X_names")
     X_groups = _ck_data.get("X_groups")
     _stored_layout_hash = _ck_data.get("feature_layout_hash")
+    # data.pkl also contains a full training matrix. Keep only the catalog
+    # fields needed below rather than retaining a second matrix all run.
+    del _ck_data
     n_feat = X_cv.shape[1]
 
     # DATA_CKPT is only written by the full main() training path. In
@@ -1831,6 +1832,7 @@ def _run_recommend(args):
                            args.bo_linker    is not None)
     trust_region = None
     override_bounds = None
+    allowed_solvent_set = None  # unrestricted for global/no-chemistry search
     ref_idx = None   # chemistry template - nearest neighbor in dataset
     fixed_ratio = None  # stoichiometric metal/linker ratio from phosphine counts
 
@@ -1924,7 +1926,6 @@ def _run_recommend(args):
         # successes, restrict the candidate pool to solvents those successes
         # used. Prevents the BO from sampling chemically unrelated solvents
         # (e.g. DCM) when the anchor success used a polar aprotic (e.g. DMF).
-        allowed_solvent_set = None
         if using_trust_region:
             if state.get("trust_region") is not None and iteration > 0:
                 # Restore existing trust region and update with latest f_best
@@ -2081,6 +2082,9 @@ def _run_recommend(args):
         _ck_features = _load(FEATURES_CKPT) or {}
         _df_inventory = _ck_features.get("df_inventory")
         _fitted_vt    = _ck_features.get("fitted_vt")
+        # X_cv/labels are already loaded above. Release their duplicate
+        # checkpoint copies before constructing and scoring candidates.
+        del _ck_features
 
         if _df_inventory is not None and _fitted_vt is not None:
             from bo_featurize import (featurize_target_chemistry,
@@ -2499,6 +2503,10 @@ def _run_recommend(args):
     print(f"  then run again:  python main.py --bo --bo-mode recommend "
           f"--bo-surrogate {args.bo_surrogate} --bo-batch-size {args.bo_batch_size}"
           f"{chem_flags}")
+
+    # Return this invocation's output only after its checkpoint has been
+    # saved. A caller must never infer success from another run's latest CSV.
+    return {"csv_path": os.path.abspath(out_path), "meta": meta}
 
 
 def run_bo_ablation(args):

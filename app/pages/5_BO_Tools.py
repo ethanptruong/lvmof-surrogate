@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 
 # Path bootstrap
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -28,7 +27,8 @@ import streamlit as st  # noqa: E402
 from app.services import bo_runner, trainer  # noqa: E402  (trainer used for reset_recommend_state)
 from app.services.status import (CHECKPOINT_DIR, checkpoint_inventory,
                                   list_recommendation_csvs)  # noqa: E402
-from app.ui.components import page_header, show_log_panel  # noqa: E402
+from app.ui.components import page_header  # noqa: E402
+from app.ui.job_progress import render_job_progress  # noqa: E402
 
 st.set_page_config(page_title="BO Tools \u00b7 COMPASS",
                    layout="wide")
@@ -37,28 +37,6 @@ page_header(
     "Bayesian Optimization Tools",
     caption="Simulate or evaluate the BO loop, inspect checkpoints, and reset recommend state.",
 )
-
-# Common log helper for any of the buttons below.
-def _stream_until_done(status: bo_runner.RunStatus, *, max_seconds: int = 6 * 60 * 60) -> None:
-    progress = st.empty()
-    log_box  = st.empty()
-    started  = time.time()
-    while status.running:
-        progress.progress(0.5, text=status.phase)
-        with log_box.container():
-            show_log_panel(status.log, max_lines=400)
-        time.sleep(2.0)
-        if time.time() - started > max_seconds:
-            break
-    if status.error is None:
-        progress.progress(1.0, text="Done")
-    else:
-        progress.progress(1.0, text="Failed")
-        st.error(f"Job failed: {status.error}")
-    with log_box.container():
-        show_log_panel(status.log, max_lines=400)
-    st.caption(f"Elapsed: {status.elapsed_seconds:.0f} s")
-
 
 # -- Simulate vs Evaluate ---
 st.subheader("Benchmark the BO loop")
@@ -97,7 +75,7 @@ with sim_tab:
         )
 
     if st.session_state.get("admin_sim") is not None:
-        _stream_until_done(st.session_state["admin_sim"], max_seconds=3600)
+        render_job_progress(st.session_state["admin_sim"])
         if not st.session_state["admin_sim"].running:
             if st.button("Clear simulation log", key="admin_sim_clear"):
                 st.session_state["admin_sim"] = None
@@ -129,7 +107,7 @@ with eval_tab:
         )
 
     if st.session_state.get("admin_eval") is not None:
-        _stream_until_done(st.session_state["admin_eval"], max_seconds=6 * 3600)
+        render_job_progress(st.session_state["admin_eval"])
         if not st.session_state["admin_eval"].running:
             if st.button("Clear evaluation log", key="admin_eval_clear"):
                 st.session_state["admin_eval"] = None
@@ -143,10 +121,15 @@ st.caption("Deletes `checkpoints/recommend_state.pkl` so the iteration counter "
            "starts at 0. Existing experiment data is **not** touched.")
 typed = st.text_input("Type RESET to confirm", key="admin_reset_typed")
 if st.button("Reset BO state", type="secondary", disabled=(typed != "RESET")):
-    if trainer.reset_recommend_state():
-        st.success("BO recommend state cleared.")
+    try:
+        cleared = trainer.reset_recommend_state()
+    except bo_runner.ComputeBusyError as exc:
+        st.error(str(exc))
     else:
-        st.info("There was no BO recommend state to clear.")
+        if cleared:
+            st.success("BO recommend state cleared.")
+        else:
+            st.info("There was no BO recommend state to clear.")
 
 st.divider()
 

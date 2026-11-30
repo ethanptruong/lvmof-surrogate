@@ -29,7 +29,8 @@ SOURCE_PATHS = (
     "app/streamlit_app.py", "app/services/bo_runner.py",
     "app/services/job_worker.py", "app/services/trainer.py",
     "app/services/status.py", "app/pages/2_Recommend.py",
-    "app/pages/5_BO_Tools.py", "Dockerfile", "docker-entrypoint.sh",
+    "app/pages/5_BO_Tools.py", "app/pages/6_Retrain_Model.py",
+    "Dockerfile", "docker-entrypoint.sh",
     "requirements.txt", "fly.toml", ".streamlit/config.toml",
 )
 DATA_PATHS = (
@@ -61,9 +62,41 @@ CGROUP_EVENTS = ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
 MEMINFO_KEYS = ("MemTotal", "MemAvailable", "MemFree", "SwapTotal", "SwapFree")
 
 
-def collect_runtime(source_paths, data_paths, directory_paths, distributions):
-    """Self-contained stdlib-only function sent as source over SSH."""
+def source_info(path):
+    """Hash bounded source bytes; LF normalization replaces CRLF pairs only."""
     import hashlib
+    from pathlib import Path
+    import stat
+
+    limit = 8 * 1024 * 1024
+    try:
+        path = Path(path)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return {"status": "not_regular"}
+        if info.st_size > limit:
+            return {"status": "too_large", "bytes": info.st_size}
+        with path.open("rb") as handle:
+            payload = handle.read(limit + 1)
+        if len(payload) > limit:
+            return {"status": "too_large", "bytes": len(payload)}
+        crlf_count = payload.count(b"\r\n")
+        return {
+            "status": "present", "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "sha256_lf": hashlib.sha256(payload.replace(b"\r\n", b"\n")).hexdigest(),
+            "crlf_count": crlf_count,
+            # Count LF-only line endings separately from CRLF pairs.
+            "lf_count": payload.count(b"\n") - crlf_count,
+        }
+    except FileNotFoundError:
+        return {"status": "missing"}
+    except OSError:
+        return {"status": "unreadable"}
+
+
+def collect_runtime(source_paths, data_paths, directory_paths, distributions):
+    """Stdlib-only function sent over SSH with the source_info helper."""
     import importlib.metadata
     import json
     import os
@@ -74,21 +107,14 @@ def collect_runtime(source_paths, data_paths, directory_paths, distributions):
     import time
 
     def file_info(path, hash_source=False):
+        if hash_source:
+            return source_info(path)
         try:
             p = Path(path)
             info = p.lstat()
             if not stat.S_ISREG(info.st_mode):
                 return {"status": "not_regular"}
-            result = {"status": "present", "bytes": info.st_size}
-            if hash_source:
-                if info.st_size > 8 * 1024 * 1024:
-                    return {"status": "too_large", "bytes": info.st_size}
-                digest = hashlib.sha256()
-                with p.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(65536), b""):
-                        digest.update(chunk)
-                result["sha256"] = digest.hexdigest()
-            return result
+            return {"status": "present", "bytes": info.st_size}
         except FileNotFoundError:
             return {"status": "missing"}
         except OSError:
@@ -131,6 +157,17 @@ def collect_runtime(source_paths, data_paths, directory_paths, distributions):
                 return handle.read(65536)
         except OSError:
             return ""
+
+    def disk_info(path):
+        try:
+            info = os.statvfs(path)
+            return {
+                "total_bytes": info.f_frsize * info.f_blocks,
+                "free_bytes": info.f_frsize * info.f_bfree,
+                "available_bytes": info.f_frsize * info.f_bavail,
+            }
+        except OSError:
+            return {}
 
     def counter(path):
         value = bounded_text(path).strip()
@@ -184,6 +221,7 @@ def collect_runtime(source_paths, data_paths, directory_paths, distributions):
         "sources": {name: file_info(Path("/app") / name, True) for name in source_paths},
         "data_files": {label: file_info(path) for label, path in data_paths},
         "directories": {label: directory_info(path) for label, path in directory_paths},
+        "filesystems": {label: disk_info(path) for label, path in (("app", "/app"), ("data", "/data"))},
         "cgroup": {key: counter(path) for key, path in cgroup_files.items()},
         "memory_events": events,
         "meminfo_kib": meminfo,
@@ -293,6 +331,10 @@ def sanitize_file(value, with_hash=False):
     result = {"status": enum(value.get("status"), {"present", "missing", "unreadable", "not_regular", "too_large"}), "bytes": integer(value.get("bytes"))}
     if with_hash:
         result["sha256"] = matched(value.get("sha256"), r"[a-f0-9]{64}")
+        result["sha256_lf"] = matched(value.get("sha256_lf"), r"[a-f0-9]{64}")
+        for key in ("crlf_count", "lf_count"):
+            count = integer(value.get(key))
+            result[key] = count if count is not None and count >= 0 else None
     return result
 
 
@@ -309,6 +351,7 @@ def sanitize_runtime(raw):
         "sources": {name: sanitize_file(mapping(raw.get("sources")).get(name), True) for name in SOURCE_PATHS},
         "data_files": {label: sanitize_file(mapping(raw.get("data_files")).get(label)) for label, _ in DATA_PATHS},
         "directories": directories,
+        "filesystems": {label: {key: integer(mapping(mapping(raw.get("filesystems")).get(label)).get(key)) for key in ("total_bytes", "free_bytes", "available_bytes")} for label in ("app", "data")},
         "cgroup": {key: "max" if mapping(raw.get("cgroup")).get(key) == "max" else integer(mapping(raw.get("cgroup")).get(key)) for key in CGROUP_VALUES},
         "memory_events": {key: integer(mapping(raw.get("memory_events")).get(key)) for key in CGROUP_EVENTS},
         "meminfo_kib": {key: integer(mapping(raw.get("meminfo_kib")).get(key)) for key in MEMINFO_KEYS},
@@ -321,7 +364,7 @@ def sanitize_runtime(raw):
 def ssh_command(machine_id):
     if not matched(machine_id, r"[a-f0-9]{6,32}"):
         raise ValueError("invalid_machine_id")
-    probe = inspect.getsource(collect_runtime)
+    probe = inspect.getsource(source_info) + "\n" + inspect.getsource(collect_runtime)
     probe += "\nimport json\nprint(" + repr(MARKER) + "+json.dumps(collect_runtime(" + ",".join(repr(x) for x in (SOURCE_PATHS, DATA_PATHS, DIRECTORY_PATHS, DISTRIBUTIONS)) + "),separators=(',',':')))\n"
     return ["flyctl", "ssh", "console", "-a", APP, "--machine", machine_id, "-q", "-C", "python -I -B -c " + shlex.quote(probe)]
 
@@ -341,14 +384,17 @@ def capture(command, timeout):
 
 
 def checkout_sources(root):
-    result = {}
-    for name in SOURCE_PATHS:
-        path = root / name
-        if not path.is_file() or path.is_symlink():
-            result[name] = {"status": "missing"}
-            continue
-        result[name] = {"status": "present", "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
-    return result
+    return {name: source_info(root / name) for name in SOURCE_PATHS}
+
+
+def compare_source(local, remote):
+    if not local.get("sha256") or not remote.get("sha256"):
+        return "unavailable"
+    if local["sha256"] == remote["sha256"]:
+        return "match"
+    if local.get("sha256_lf") and local["sha256_lf"] == remote.get("sha256_lf"):
+        return "line_endings_only"
+    return "different"
 
 
 def main():
@@ -405,10 +451,7 @@ def main():
                     for name in SOURCE_PATHS:
                         local = report["checkout_sources"][name]
                         remote = probe["runtime"]["sources"][name]
-                        if local.get("sha256") and remote.get("sha256"):
-                            comparison[name] = "match" if local["sha256"] == remote["sha256"] else "different"
-                        else:
-                            comparison[name] = "unavailable"
+                        comparison[name] = compare_source(local, remote)
                     probe["source_comparison"] = comparison
                 except (ValueError, TypeError):
                     probe["status"] = "invalid_probe_response"
@@ -421,6 +464,7 @@ def main():
 
 
 def self_test():
+    import tempfile
     import unittest
 
     class DiagnosticTests(unittest.TestCase):
@@ -441,12 +485,49 @@ def self_test():
             self.assertNotIn("private", json.dumps(result))
 
         def test_runtime_allowlist_and_counter_types(self):
-            raw = {"sources": {"main.py": {"sha256": "a" * 64, "status": "present", "contents": "PRIVATE"}}, "memory_events": {"oom_kill": 3, "SECRET": "PRIVATE"}, "meminfo_kib": {"MemTotal": "PRIVATE"}, "package_versions": {"torch": "2.10.0+cpu", "other": "PRIVATE"}, "data_files": {"experiment_workbook": {"status": "present", "bytes": 20, "contents": "PRIVATE"}}}
+            raw = {"sources": {"main.py": {"sha256": "a" * 64, "sha256_lf": "PRIVATE", "crlf_count": "PRIVATE", "lf_count": -1, "status": "present", "contents": "PRIVATE"}}, "memory_events": {"oom_kill": 3, "SECRET": "PRIVATE"}, "meminfo_kib": {"MemTotal": "PRIVATE"}, "package_versions": {"torch": "2.10.0+cpu", "other": "PRIVATE"}, "data_files": {"experiment_workbook": {"status": "present", "bytes": 20, "contents": "PRIVATE", "sha256_lf": "a" * 64, "crlf_count": 10}}}
             result = sanitize_runtime(raw)
             self.assertNotIn("PRIVATE", json.dumps(result))
+            self.assertIsNone(result["sources"]["main.py"]["sha256_lf"])
+            self.assertIsNone(result["sources"]["main.py"]["crlf_count"])
+            self.assertIsNone(result["sources"]["main.py"]["lf_count"])
+            self.assertNotIn("sha256_lf", result["data_files"]["experiment_workbook"])
+            self.assertNotIn("crlf_count", result["data_files"]["experiment_workbook"])
             self.assertEqual(result["memory_events"]["oom_kill"], 3)
             self.assertIsNone(result["meminfo_kib"]["MemTotal"])
             self.assertEqual(result["package_versions"]["torch"], "2.10.0+cpu")
+
+        def test_source_line_endings_and_content_comparison(self):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "example.py"
+                payload = b"alpha\r\nbeta\ngamma\r"
+                path.write_bytes(payload)
+                mixed = source_info(path)
+                self.assertEqual(mixed["sha256"], hashlib.sha256(payload).hexdigest())
+                self.assertEqual(mixed["crlf_count"], 1)
+                self.assertEqual(mixed["lf_count"], 1)
+                path.write_bytes(b"alpha\nbeta\ngamma\r")
+                lf = source_info(path)
+                self.assertEqual(lf["crlf_count"], 0)
+                self.assertEqual(lf["lf_count"], 2)
+                self.assertEqual(compare_source(mixed, lf), "line_endings_only")
+                self.assertEqual(compare_source(lf, lf), "match")
+                self.assertEqual(sanitize_file(mixed, True), mixed)
+                # Bare CR bytes are content, not normalized away.
+                path.write_bytes(b"alpha\nbeta\ngamma")
+                self.assertEqual(compare_source(lf, source_info(path)), "different")
+                path.unlink()
+                self.assertEqual(compare_source(lf, source_info(path)), "unavailable")
+
+        def test_source_hash_bound_and_symlinks(self):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "example.py"
+                with path.open("wb") as handle:
+                    handle.truncate(8 * 1024 * 1024 + 1)
+                self.assertEqual(source_info(path)["status"], "too_large")
+                link = Path(directory) / "linked.py"
+                link.symlink_to(path)
+                self.assertEqual(source_info(link)["status"], "not_regular")
 
         def test_probe_is_literal_and_invalid_machine_is_rejected(self):
             command = ssh_command("a123456789abcd")

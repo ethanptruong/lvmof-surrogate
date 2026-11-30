@@ -483,6 +483,19 @@ def update_recommendation_batch(
     iteration: Any,
     candidates: list[dict],
 ) -> None:
+    """Update a saved batch only when no compute job is using its state."""
+    from app.services.bo_runner import ComputeBusyError, compute_state_guard
+    try:
+        with compute_state_guard():
+            _update_recommendation_batch_unlocked(iteration, candidates)
+    except ComputeBusyError as exc:
+        raise WriteError(str(exc)) from exc
+
+
+def _update_recommendation_batch_unlocked(
+    iteration: Any,
+    candidates: list[dict],
+) -> None:
     """Replace the ``top_candidates`` of one recommendation batch in
     ``recommend_state.pkl``.
 
@@ -490,8 +503,7 @@ def update_recommendation_batch(
     data-editor are visible on the Record-result page (which reads its
     per-pick cards from the same joblib state).  Atomic via a temp file +
     ``os.replace`` so a crash mid-write can't leave a half-baked checkpoint.
-    No filelock here - the recommend state is only written by the BO loop
-    and the GUI, and the BO loop is single-threaded per process.
+    The caller holds the same compute lock as recommendation workers.
     """
     import joblib
     from app.services.status import RECOMMEND_STATE

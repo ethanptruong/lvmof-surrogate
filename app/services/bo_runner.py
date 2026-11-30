@@ -1,33 +1,164 @@
-"""Background runner for BO recommend / simulate.
+"""Durable, isolated workers for COMPASS compute jobs.
 
-Wraps the existing CLI handlers ``main._run_recommend`` and ``main.run_bo``
-by building an ``argparse.Namespace`` with the same field names that
-``main.py``'s argparse parser produces.
-
-Long-running calls execute on a daemon thread; the page polls
-``RunStatus`` for the live phase / log buffer.
+The web process never imports the scientific pipeline. Each job runs in a
+separate Python process, with its request, status and output on the persistent
+checkpoint volume. A browser reconnect can recover the same job by ID.
 """
-
 from __future__ import annotations
 
 import argparse
-import io
+import json
 import os
+from pathlib import Path
+import re
+import signal
+import subprocess
 import sys
 import threading
 import time
-import traceback
-from contextlib import redirect_stdout, redirect_stderr
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from config import (BO_BATCH_SIZE, BO_DEFAULT_ACQUISITION,
                     BO_DEFAULT_SURROGATE, BO_N_ITERATIONS)
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MAX_LOG_BYTES = 64 * 1024
+MAX_LOG_LINES = 400
+START_GRACE_SECONDS = 30
+JOB_KINDS = {"recommend", "simulate", "evaluate", "retune", "update", "refeaturize"}
+_PROCESSES: dict[str, subprocess.Popen] = {}
+_COMPUTE_LOCKS: dict[str, Any] = {}
+_COMPUTE_LOCKS_GUARD = threading.Lock()
 
-# -- Default arg construction ---
-# Field names mirror ``main.py``'s argparse parser exactly so that the same
-# Namespace can be passed straight to ``run_bo`` / ``_run_recommend``.
+
+class ComputeBusyError(RuntimeError):
+    """A state edit conflicts with an active compute job."""
+
+
+def jobs_dir() -> Path:
+    """Use the existing persistent checkpoint directory by default."""
+    return Path(os.environ.get("COMPASS_JOB_DIR", str(PROJECT_ROOT / "checkpoints" / "jobs")))
+
+
+@contextmanager
+def compute_state_guard():
+    """Reject state edits during computation, without blocking the page.
+
+    Reuse one thread-local FileLock object per path so an outer UI transaction
+    can safely call a service which also acquires this guard.
+    """
+    from filelock import FileLock, Timeout
+    directory = jobs_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = str((directory / "compute.lock").resolve())
+    with _COMPUTE_LOCKS_GUARD:
+        if path not in _COMPUTE_LOCKS:
+            _COMPUTE_LOCKS[path] = FileLock(path, timeout=0)
+        lock = _COMPUTE_LOCKS[path]
+    try:
+        lock.acquire(timeout=0)
+    except Timeout as exc:
+        raise ComputeBusyError(
+            "A compute job is running. Wait for completion before editing or resetting recommendations."
+        ) from exc
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def job_directory(job_id: str) -> Path:
+    if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise ValueError("Invalid job ID.")
+    return jobs_dir() / job_id
+
+
+def _atomic_write_json(path: Path, value: dict) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as fh:
+            json.dump(value, fh, allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _read_json(path: Path) -> dict:
+    with path.open(encoding="utf-8") as fh:
+        value = json.load(fh)
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid job record: {path.name}")
+    return value
+
+
+def _process_token(pid: int) -> str | None:
+    """Linux process identity, including boot ID, to reject reused PIDs."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        fields = stat.rpartition(")")[2].split()
+        if fields[0] == "Z":
+            return None
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot}:{fields[19]}"
+    except (OSError, IndexError):
+        return None
+
+
+def _worker_alive(state: dict) -> bool:
+    pid = state.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return time.time() - state["started_at"] < START_GRACE_SECONDS
+    token = state.get("process_token")
+    if token is not None:
+        return _process_token(pid) == token
+    # On non-Linux hosts the worker heartbeat is the portable liveness signal.
+    return time.time() - state.get("heartbeat_at", state["started_at"]) < START_GRACE_SECONDS
+
+
+def _tail_log(path: Path) -> list[str]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            start = max(0, fh.tell() - MAX_LOG_BYTES)
+            fh.seek(start)
+            raw = fh.read(MAX_LOG_BYTES)
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if start and lines:
+            lines = lines[1:]  # The first retained line may be incomplete.
+        return lines[-MAX_LOG_LINES:]
+    except FileNotFoundError:
+        return []
+
+
+def _exit_error(returncode: int | None) -> str:
+    if returncode is None:
+        return "The compute worker was interrupted or the server restarted. No completed result was recorded."
+    if returncode < 0:
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:
+            name = str(-returncode)
+        return (f"The compute worker stopped with signal {name}. "
+                "No completed result was recorded. Check server logs for the termination cause.")
+    return (f"The compute worker exited with code {returncode} without a completed result. "
+            "Check the run log for details.")
+
+
+def _record_exit(job_id: str, returncode: int | None) -> dict:
+    path = job_directory(job_id) / "status.json"
+    state = _read_json(path)
+    if state.get("running", False):
+        state.update(running=False, phase="Failed", error=_exit_error(returncode),
+                     finished_at=time.time(), result=None, exit_code=returncode)
+        _atomic_write_json(path, state)
+    return state
+
+
 def _default_args(**overrides: Any) -> argparse.Namespace:
     base = dict(
         data=None,
@@ -95,7 +226,7 @@ def _phase_from_line(line: str) -> Optional[str]:
 
 @dataclass
 class RunStatus:
-    """Live state of a background BO job (read by the page on each rerun)."""
+    """Small UI snapshot. Scientific objects are never stored in a session."""
 
     running: bool = True
     phase: str = "Starting..."
@@ -104,72 +235,103 @@ class RunStatus:
     started_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
     result: Optional[Any] = None
-
-    def append(self, line: str) -> None:
-        self.log.append(line.rstrip("\n"))
-        new_phase = _phase_from_line(line)
-        if new_phase:
-            self.phase = new_phase
+    job_id: Optional[str] = None
+    kind: Optional[str] = None
+    exit_code: Optional[int] = None
 
     @property
     def elapsed_seconds(self) -> float:
         end = self.finished_at if self.finished_at is not None else time.time()
-        return end - self.started_at
+        return max(0.0, end - self.started_at)
 
 
-class _StreamingBuffer(io.TextIOBase):
-    """A file-like object that pipes every print() into a RunStatus."""
-
-    def __init__(self, status: RunStatus, mirror: Optional[io.TextIOBase] = None):
-        super().__init__()
-        self._status = status
-        self._buf = ""
-        self._mirror = mirror
-
-    def write(self, s):  # noqa: D401
-        if self._mirror is not None:
-            try:
-                self._mirror.write(s)
-            except Exception:
-                pass
-        self._buf += s
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            self._status.append(line)
-        return len(s)
-
-    def flush(self):  # noqa: D401
-        if self._mirror is not None:
-            try:
-                self._mirror.flush()
-            except Exception:
-                pass
+def refresh_status(status: RunStatus) -> RunStatus:
+    """Refresh a handle from disk without starting or rerunning any work."""
+    if status.job_id is None:
+        return status
+    directory = job_directory(status.job_id)
+    state = _read_json(directory / "status.json")
+    process = _PROCESSES.get(status.job_id)
+    if state.get("running", False):
+        if process is not None and process.poll() is not None:
+            state = _record_exit(status.job_id, process.returncode)
+        elif process is None and not _worker_alive(state):
+            state = _record_exit(status.job_id, None)
+    for key in ("running", "phase", "error", "started_at", "finished_at", "result", "kind", "exit_code"):
+        if key in state:
+            setattr(status, key, state[key])
+    status.log = _tail_log(directory / "output.log")
+    if status.running:
+        for line in reversed(status.log):
+            phase = _phase_from_line(line)
+            if phase:
+                status.phase = phase
+                break
+    return status
 
 
-def _run_in_thread(target: Callable[[], Any], status: RunStatus) -> None:
-    """Run *target* on a daemon thread, capturing stdout/stderr into status."""
+def load_job(job_id: str) -> RunStatus | None:
+    """Recover an existing job by ID, including after a browser reconnect."""
+    try:
+        directory = job_directory(job_id)
+        if not (directory / "status.json").is_file():
+            return None
+        return refresh_status(RunStatus(job_id=job_id))
+    except ValueError:
+        return None
 
-    def _runner():
-        # Mirror to the original stdout so server logs still see the output.
-        original_stdout = sys.__stdout__
-        buf = _StreamingBuffer(status, mirror=original_stdout)
-        try:
-            with redirect_stdout(buf), redirect_stderr(buf):
-                status.result = target()
-        except BaseException as exc:
-            status.error = f"{type(exc).__name__}: {exc}"
-            status.append("")
-            for line in traceback.format_exc().splitlines():
-                status.append(line)
-        finally:
-            buf.flush()
-            status.running = False
-            status.finished_at = time.time()
-            if status.error is None:
-                status.phase = "Done"
 
-    t = threading.Thread(target=_runner, daemon=True)
-    t.start()
+def _monitor(process: subprocess.Popen, status: RunStatus) -> None:
+    """Keep legacy page handles current and reap the child process."""
+    try:
+        while process.poll() is None:
+            refresh_status(status)
+            time.sleep(0.5)
+        _record_exit(status.job_id, process.wait())
+        refresh_status(status)
+    except (OSError, ValueError) as exc:
+        status.running = False
+        status.phase = "Failed"
+        status.error = f"Unable to read compute job status: {exc}"
+        status.finished_at = time.time()
+        process.wait()
+    finally:
+        _PROCESSES.pop(status.job_id, None)
+
+
+def start_job(kind: str, args: dict[str, Any]) -> RunStatus:
+    """Start an isolated worker; a shared lock admits one compute job at a time."""
+    if kind not in JOB_KINDS:
+        raise ValueError(f"Unknown job kind: {kind}")
+    job_id = uuid.uuid4().hex
+    directory = job_directory(job_id)
+    directory.mkdir(parents=True, mode=0o700)
+    status = RunStatus(job_id=job_id, kind=kind)
+    state = {"job_id": job_id, "kind": kind, "running": True,
+             "phase": "Starting...", "error": None, "result": None,
+             "started_at": status.started_at, "finished_at": None,
+             "pid": None, "process_token": None, "exit_code": None}
+    _atomic_write_json(directory / "request.json", {"kind": kind, "args": args})
+    _atomic_write_json(directory / "status.json", state)
+    try:
+        # Append mode also preserves any startup failure emitted before the
+        # worker can write its terminal status. No process-global redirection.
+        with (directory / "output.log").open("ab", buffering=0) as output:
+            process = subprocess.Popen(
+                [sys.executable, "-u", "-m", "app.services.job_worker", job_id],
+                cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
+                env={**os.environ, "COMPASS_JOB_DIR": str(jobs_dir().resolve())},
+            )
+        _PROCESSES[job_id] = process
+        threading.Thread(target=_monitor, args=(process, status), daemon=True).start()
+    except (OSError, ValueError) as exc:
+        state.update(running=False, phase="Failed", error=f"Unable to start compute worker: {exc}",
+                     finished_at=time.time())
+        _atomic_write_json(directory / "status.json", state)
+        refresh_status(status)
+    return status
 
 
 # -- Public API ---
@@ -203,32 +365,7 @@ def start_recommend(
         bo_linker=linker_smiles or None,
         bo_modulator=modulator_smiles or None,
     )
-    _resolve_batch_strategy(args)
-
-    status = RunStatus()
-    status.phase = "Loading data..."
-
-    def _target():
-        from main import _run_recommend
-        _run_recommend(args)
-        # The CSV path is deterministic - return it so the page can render it.
-        from app.services.status import latest_recommendation_csv
-        import json
-        csv_path = latest_recommendation_csv()
-        meta = None
-        if csv_path:
-            meta_path = csv_path.replace(".csv", "_meta.json")
-            try:
-                with open(meta_path, "r", encoding="utf-8") as fh:
-                    meta = json.load(fh)
-            except FileNotFoundError:
-                pass
-            except Exception:
-                meta = None
-        return {"csv_path": csv_path, "meta": meta}
-
-    _run_in_thread(_target, status)
-    return status
+    return start_job("recommend", vars(args))
 
 
 def start_simulate(
@@ -238,30 +375,12 @@ def start_simulate(
     iterations: int = BO_N_ITERATIONS,
     data_path: Optional[str] = None,
 ) -> RunStatus:
-    """Launch a single-seed BO simulation in the background.
-
-    Produces convergence, top-k, simple-regret, and calibration plots for a
-    single random seed.  Fast, good for eyeballing a specific configuration.
-    """
+    """Launch a single-seed BO simulation in an isolated process."""
     args = _default_args(
-        data=data_path,
-        bo_mode="simulate",
-        bo_surrogate=surrogate,
-        bo_acquisition=acquisition,
-        bo_iterations=int(iterations),
+        data=data_path, bo_mode="simulate", bo_surrogate=surrogate,
+        bo_acquisition=acquisition, bo_iterations=int(iterations),
     )
-    _resolve_batch_strategy(args)
-
-    status = RunStatus()
-    status.phase = "Loading data..."
-
-    def _target():
-        from main import run_bo
-        run_bo(args)
-        return {"label": f"{args.bo_acquisition}_{args.bo_surrogate}"}
-
-    _run_in_thread(_target, status)
-    return status
+    return start_job("simulate", vars(args))
 
 
 def start_evaluate(
@@ -272,31 +391,10 @@ def start_evaluate(
     n_seeds: int = 5,
     data_path: Optional[str] = None,
 ) -> RunStatus:
-    """Launch a multi-seed per-cluster BO evaluation in the background.
-
-    Runs the BO simulation with *n_seeds* different random seeds and reports
-    mean ± std of AF / EF / hit-rate both overall and per chemistry cluster.
-    Slower than a single simulate (roughly n_seeds× cost) but gives
-    statistically meaningful comparisons between configurations.
-    """
+    """Launch a multi-seed BO evaluation in an isolated process."""
     args = _default_args(
-        data=data_path,
-        bo_mode="evaluate",
-        bo_surrogate=surrogate,
-        bo_acquisition=acquisition,
-        bo_iterations=int(iterations),
+        data=data_path, bo_mode="evaluate", bo_surrogate=surrogate,
+        bo_acquisition=acquisition, bo_iterations=int(iterations),
         bo_eval_seeds=int(n_seeds),
     )
-    _resolve_batch_strategy(args)
-
-    status = RunStatus()
-    status.phase = "Loading data..."
-
-    def _target():
-        from main import run_bo
-        run_bo(args)
-        return {"label": f"eval_{args.bo_acquisition}_{args.bo_surrogate}",
-                "n_seeds": int(n_seeds)}
-
-    _run_in_thread(_target, status)
-    return status
+    return start_job("evaluate", vars(args))
