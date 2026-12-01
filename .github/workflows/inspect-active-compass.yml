@@ -1,0 +1,35 @@
+name: Inspect active COMPASS job without changes
+
+on:
+  push:
+    branches: [diagnostics/compass-active-job-20261130]
+    paths:
+      - .github/workflows/inspect-active-compass.yml
+      - scripts/inspect_active_compass.py
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-active-job-inspection
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/diagnostics/compass-active-job-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check diagnostic syntax
+        run: python3 -m py_compile scripts/inspect_active_compass.py
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Read two active-job samples
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NO_COLOR: "1"
+        run: python3 scripts/inspect_active_compass.py
