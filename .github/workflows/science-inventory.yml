@@ -1,0 +1,35 @@
+name: Freeze private COMPASS validation input
+
+on:
+  push:
+    branches: [science/publication-corrections-20261201]
+    paths:
+      - scripts/science_inventory.py
+      - .github/workflows/science-inventory.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-science-inventory
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    if: github.ref == 'refs/heads/science/publication-corrections-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check standalone inventory syntax
+        run: python3 -m py_compile scripts/science_inventory.py
+      - name: Install Fly CLI
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Freeze private input and inspect aggregate metadata
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NO_COLOR: '1'
+        run: python3 scripts/science_inventory.py
