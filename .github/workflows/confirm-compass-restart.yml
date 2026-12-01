@@ -1,0 +1,35 @@
+name: Confirm COMPASS cancellation and current result without changes
+on:
+  push:
+    branches: [diagnostics/compass-live-result-20261130]
+    paths:
+      - .github/workflows/confirm-compass-restart.yml
+      - scripts/confirm_compass_restart.py
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: compass-restart-confirmation
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/diagnostics/compass-live-result-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check diagnostic syntax
+        run: python3 -m py_compile scripts/confirm_compass_restart.py
+      - name: Check read-only selection and privacy
+        run: python3 -m unittest discover -s scripts -p test_confirm_compass_restart.py
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Confirm saved state and watch the current LFBO job
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NO_COLOR: "1"
+          COMPASS_CONFIRM_RUN: "46577895236"
+          COMPASS_CONFIRM_ATTEMPT: "1"
+        run: python3 scripts/confirm_compass_restart.py
