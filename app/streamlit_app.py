@@ -28,8 +28,7 @@ os.chdir(_PROJECT_ROOT)
 
 import streamlit as st  # noqa: E402  (after sys.path bootstrap)
 
-from app.services.status import (dataset_summary, iteration_history,
-                                  model_status)  # noqa: E402
+from app.services.status import dataset_summary, model_status  # noqa: E402
 from app.ui.components import (about_panel, metric_card, page_header,
                                 status_pill)  # noqa: E402
 
@@ -74,25 +73,15 @@ page_header(
 about_panel()
 
 dataset = dataset_summary()
-history = iteration_history()
 model   = model_status()
 
-# -- Stat cards row ---
-c1, c2 = st.columns(2)
-with c1:
-    metric_card(
-        "Experiments recorded",
-        f"{dataset.n_experiments:,}",
-        sub=(f"updated {dataset.last_modified:%Y-%m-%d %H:%M}"
-             if dataset.last_modified else ""),
-    )
-with c2:
-    metric_card(
-        "BO iterations run",
-        f"{history.iteration}",
-        sub=(f"last run {history.last_run_mtime:%Y-%m-%d %H:%M}"
-             if history.last_run_mtime else "no runs yet"),
-    )
+# -- Recorded experiment count ---
+metric_card(
+    "Experiments recorded",
+    f"{dataset.n_experiments:,}",
+    sub=(f"updated {dataset.last_modified:%Y-%m-%d %H:%M}"
+         if dataset.last_modified else ""),
+)
 
 st.write("")
 
