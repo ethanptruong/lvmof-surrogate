@@ -97,7 +97,7 @@ def save_state(state):
 
 def load_manifest(path):
     plan = json.loads(path.read_bytes())
-    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition"}
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation"}
     if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
         raise RepairError("invalid_manifest")
     if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
@@ -118,7 +118,12 @@ def load_manifest(path):
         raise RepairError("invalid_smoke_timeout")
     if type(plan.get("smoke_only", False)) is not bool:
         raise RepairError("invalid_smoke_only")
-    if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or plan.get("smoke_only") is not True):
+    restart = plan.get("restart_active_recommendation", False)
+    if type(restart) is not bool:
+        raise RepairError("invalid_restart_option")
+    if restart and (plan.get("smoke_only", False) or plan.get("replay_acquisition") != "lfbo"):
+        raise RepairError("invalid_restart_option")
+    if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or not (plan.get("smoke_only") is True or restart)):
         raise RepairError("invalid_replay_acquisition")
     cpus, memory = plan.get("smoke_cpus", 2), plan.get("smoke_memory_mb", 2048)
     if type(cpus) is not int or type(memory) is not int or (cpus, memory) not in {(2, 2048), (4, 4096)}:
@@ -251,7 +256,7 @@ def remote_smoke(request):
         source_mode = arguments["bo_acquisition"]
         replay_args = dict(arguments)
         if "replay_acquisition" in replay_options:
-            if replay_options["replay_acquisition"] != "lfbo" or replay_options.get("smoke_only") is not True:
+            if replay_options["replay_acquisition"] != "lfbo" or not (replay_options.get("smoke_only") is True or replay_options.get("authorized_restart") is True):
                 raise ValueError("invalid_replay_acquisition")
             replay_args["bo_acquisition"] = "lfbo"
         effective_mode = replay_args["bo_acquisition"]
@@ -410,26 +415,39 @@ def remote_smoke(request):
         # Read the original request only inside the disposable snapshot copy.
         # Preserve the saved arguments except an explicitly reviewed smoke-only
         # acquisition override. Chemistry and all other settings stay private.
-        original_jobs = Path("/data/checkpoints/jobs")
-        if not original_jobs.is_dir() or original_jobs.is_symlink():
-            raise ValueError("source_request_missing")
-        latest = None
-        with os.scandir(original_jobs) as entries:
-            for count, entry in enumerate(entries, 1):
-                if count > 1000: raise ValueError("source_request_scan_limit")
-                if not re.fullmatch(r"[a-f0-9]{32}", entry.name) or not entry.is_dir(follow_symlinks=False): continue
-                directory = Path(entry.path)
-                state_path, request_path = directory / "status.json", directory / "request.json"
-                if any(path.is_symlink() or not path.is_file() or path.stat().st_size > 262144 for path in (state_path, request_path)):
-                    raise ValueError("source_request_invalid")
-                state, saved = json.loads(state_path.read_bytes()), json.loads(request_path.read_bytes())
-                if not isinstance(state, dict) or not isinstance(saved, dict): raise ValueError("source_request_invalid")
-                if saved.get("kind") != "recommend": continue
-                stamp = state.get("started_at")
-                if type(stamp) not in (int, float) or not math.isfinite(stamp): raise ValueError("source_request_invalid")
-                if latest is None or stamp > latest[0]: latest = (stamp, saved)
-        if latest is None: raise ValueError("source_request_missing")
-        saved_request = latest[1]
+        if "restart_owner" in request:
+            restart_owner = request["restart_owner"]
+            if not isinstance(restart_owner, str) or not re.fullmatch(r"[a-f0-9]{32}", restart_owner) or request.get("authorized_restart") is not True:
+                raise ValueError("source_request_invalid")
+            pin_path = Path("/data/backups") / ("recommend-restart-" + restart_owner) / "operation.json"
+            if pin_path.is_symlink() or not pin_path.is_file() or pin_path.stat().st_size > 262144:
+                raise ValueError("source_request_invalid")
+            pin = json.loads(pin_path.read_bytes())
+            if not isinstance(pin, dict) or pin.get("owner") != restart_owner or not isinstance(pin.get("request"), dict):
+                raise ValueError("source_request_invalid")
+            latest = (pin["started_at"], pin["request"])
+            saved_request = latest[1]
+        else:
+            original_jobs = Path("/data/checkpoints/jobs")
+            if not original_jobs.is_dir() or original_jobs.is_symlink():
+                raise ValueError("source_request_missing")
+            latest = None
+            with os.scandir(original_jobs) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > 1000: raise ValueError("source_request_scan_limit")
+                    if not re.fullmatch(r"[a-f0-9]{32}", entry.name) or not entry.is_dir(follow_symlinks=False): continue
+                    directory = Path(entry.path)
+                    state_path, request_path = directory / "status.json", directory / "request.json"
+                    if any(path.is_symlink() or not path.is_file() or path.stat().st_size > 262144 for path in (state_path, request_path)):
+                        raise ValueError("source_request_invalid")
+                    state, saved = json.loads(state_path.read_bytes()), json.loads(request_path.read_bytes())
+                    if not isinstance(state, dict) or not isinstance(saved, dict): raise ValueError("source_request_invalid")
+                    if saved.get("kind") != "recommend": continue
+                    stamp = state.get("started_at")
+                    if type(stamp) not in (int, float) or not math.isfinite(stamp): raise ValueError("source_request_invalid")
+                    if latest is None or stamp > latest[0]: latest = (stamp, saved)
+            if latest is None: raise ValueError("source_request_missing")
+            saved_request = latest[1]
         replay_args, replay_metadata = prepare_replay(saved_request, request)
         result.update(replay_metadata)
         batch_size = replay_args.get("bo_batch_size")
@@ -443,6 +461,35 @@ def remote_smoke(request):
         page = "/app/app/pages/2_Recommend.py"
         app = AppTest.from_file(page, default_timeout=30).run()
         if app.exception: raise ValueError("ui_exception")
+        if request.get("validate_cancellation") is True:
+            cancellation_start = time.monotonic()
+            stopped = bo_runner.start_job("recommend", dict(replay_args))
+            if not stopped.job_id: raise ValueError("cancellation_validation_failed")
+            cancellation_deadline = time.monotonic() + 45
+            while time.monotonic() < cancellation_deadline:
+                state = json.loads((bo_runner.job_directory(stopped.job_id) / "status.json").read_bytes())
+                if state and state.get("pid") and state.get("process_token"): break
+                time.sleep(0.2)
+            else: raise ValueError("cancellation_validation_failed")
+            app.query_params["job"] = stopped.job_id
+            app.run()
+            if app.exception: raise ValueError("ui_exception")
+            # Exercise the requested control, service and real Fly kernel together.
+            stop_buttons = [button for button in app.button if button.label == "Stop calculation"]
+            if len(stop_buttons) != 1 or stop_buttons[0].disabled:
+                raise ValueError("cancellation_validation_failed")
+            stop_buttons[0].click().run()
+            if app.exception: raise ValueError("ui_exception")
+            while time.monotonic() < cancellation_deadline:
+                stopped = bo_runner.load_job(stopped.job_id)
+                if stopped and not stopped.running: break
+                time.sleep(0.2)
+            if not stopped or stopped.running or not stopped.cancelled or stopped.result is not None:
+                raise ValueError("cancellation_validation_failed")
+            with bo_runner.compute_state_guard(): pass
+            result.update(cancellation_verified=True, cancellation_seconds=round(time.monotonic() - cancellation_start, 3))
+            app = AppTest.from_file(page, default_timeout=30).run()
+            if app.exception: raise ValueError("ui_exception")
         # The durable service accepts the full saved request. AppTest then
         # reconnects exactly as a browser refresh does, keeping the UI parent.
         launched = bo_runner.start_job("recommend", replay_args)
@@ -472,6 +519,7 @@ def remote_smoke(request):
             result["error_category"] = "recommendation_timeout"
             return result
         result["worker_exit_code"] = status.exit_code
+        result["recommendation_seconds"] = round(status.elapsed_seconds, 2)
         if status.error:
             error = status.error.lower()
             result["error_category"] = "memory_failure" if "memory" in error or "sigkill" in error or "137" in error else "worker_failed"
@@ -498,13 +546,20 @@ def remote_smoke(request):
         recovered.run()
         if recovered.exception or recovered.session_state["rec_csv"] != str(csv_path) or not any(item.value == "Recommendations" for item in recovered.subheader):
             raise ValueError("ui_recovery_failed")
+        fallback = status.result.get("meta", {}).get("acq_fallback")
+        names = {"lfbo", "lfbo_ssl", "ei", "ucb", "pi", "consensus", "random"}
+        if isinstance(fallback, dict) and type(fallback.get("triggered")) is bool and fallback.get("primary") in names and fallback.get("final") in names:
+            chain = fallback.get("chain")
+            if isinstance(chain, list) and 1 <= len(chain) <= 8 and all(isinstance(item, dict) and item.get("name") in names for item in chain):
+                result.update(requested_acquisition=fallback["primary"], final_acquisition=fallback["final"],
+                              fallback_triggered=fallback["triggered"], acquisition_chain=[item["name"] for item in chain])
         require_classifier_route(result, result["effective_acquisition"])
         result.update(ok=True, error_category=None, recommendations=batch_size, candidate_pool_rows=count,
                       ui_recovery=True, full_classifier_path=True)
         return result
     except Exception as exc:
         if type(exc).__name__ in exception_types: result["exception_type"] = type(exc).__name__
-        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed"}
+        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed"}
         result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in known else "smoke_exception"
         return result
     finally:
@@ -528,6 +583,332 @@ def remote_smoke(request):
         except (OSError, ValueError, KeyError): pass
         sys.stdout.flush(); sys.stderr.flush()
         os.dup2(saved_out, 1); os.dup2(saved_err, 2); os.close(saved_out); os.close(saved_err)
+
+
+def remote_restart(request):
+    """Pin, fence and replay one authorized request without exporting its contents."""
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import signal
+    import sys
+    import time
+
+    owner = request.get("owner")
+    if not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{32}", owner):
+        raise ValueError("invalid_restart_owner")
+    root = Path("/data/checkpoints/jobs")
+    backup = Path("/data/backups") / ("recommend-restart-" + owner)
+    record_path = backup / "operation.json"
+    fence = root / "deployment.json"
+    if root.is_symlink() or not root.is_dir() or backup.is_symlink() or backup.parent.is_symlink():
+        raise ValueError("unsafe_restart_directory")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+    def read_json(path):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 262144:
+            raise ValueError("invalid_restart_record")
+        value = json.loads(path.read_bytes())
+        if not isinstance(value, dict): raise ValueError("invalid_restart_record")
+        return value
+
+    def write_json(path, value):
+        temporary = path.with_name(path.name + ".tmp-" + owner)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(descriptor, "w") as handle:
+                json.dump(value, handle, sort_keys=True); handle.flush(); os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try: os.fsync(directory_fd)
+            finally: os.close(directory_fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def request_digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def job_names():
+        names = []
+        with os.scandir(root) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > 1000: raise ValueError("restart_job_scan_limit")
+                if not re.fullmatch(r"[a-f0-9]{32}", entry.name): continue
+                if not entry.is_dir(follow_symlinks=False): raise ValueError("invalid_restart_record")
+                names.append(entry.name)
+        return sorted(names)
+
+    def identity(pid):
+        if type(pid) is not int or not 0 < pid < 2**31: return None
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+            return {"token": boot + ":" + fields[19], "state": fields[0],
+                    "pgid": int(fields[2]), "session": int(fields[3])}
+        except FileNotFoundError: return None
+
+    def owns_compute_lock(pid):
+        lock = root / "compute.lock"
+        if lock.is_symlink() or not lock.is_file(): return False
+        stat = lock.stat()
+        for line in Path("/proc/locks").read_text().splitlines():
+            fields = line.split()
+            if len(fields) < 6 or fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"] or fields[4] != str(pid): continue
+            try:
+                device_major, device_minor, inode = fields[5].split(":")
+                if (int(device_major, 16), int(device_minor, 16), int(inode)) == (os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino): return True
+            except ValueError: continue
+        return False
+
+    def check_original(record):
+        if job_names() != [record["job_id"]]: raise ValueError("original_job_set_changed")
+        directory = root / record["job_id"]
+        current, saved = read_json(directory / "status.json"), read_json(directory / "request.json")
+        if request_digest(saved) != record["request_sha256"] or saved != record["request"]:
+            raise ValueError("original_request_changed")
+        process = identity(record["pid"])
+        if record["boot_id"] != boot or not process or process["token"] != record["process_token"] or process["state"] in {"Z", "X"} or process["pgid"] != record["pid"] or process["session"] != record["pid"]:
+            raise ValueError("original_process_changed")
+        if current.get("kind") != "recommend" or current.get("running") is not True or current.get("pid") != record["pid"] or current.get("process_token") != record["process_token"] or current.get("started_at") != record["started_at"] or current.get("result") is not None or current.get("finished_at") is not None:
+            raise ValueError("original_job_changed")
+        if not owns_compute_lock(record["pid"]): raise ValueError("original_compute_lock_missing")
+        return process
+
+    def remove_own_fence():
+        if not fence.exists(): return
+        marker = read_json(fence)
+        if marker.get("owner") != owner: raise ValueError("deployment_fence_owner_changed")
+        fence.unlink()
+
+    action = request.get("action")
+    if action == "pin":
+        if record_path.exists() or fence.exists(): raise ValueError("restart_already_prepared")
+        names = job_names()
+        if len(names) != 1: raise ValueError("original_job_selection_ambiguous")
+        directory = root / names[0]
+        status, saved = read_json(directory / "status.json"), read_json(directory / "request.json")
+        arguments = saved.get("args")
+        if saved.get("kind") != "recommend" or not isinstance(arguments, dict) or arguments.get("bo_acquisition") != "lfbo_ssl" or type(arguments.get("bo_batch_size")) is not int or not 1 <= arguments["bo_batch_size"] <= 10000:
+            raise ValueError("original_request_unsupported")
+        record = {"schema_version": 1, "owner": owner, "job_id": names[0], "request": saved,
+                  "request_sha256": request_digest(saved), "pid": status.get("pid"),
+                  "process_token": status.get("process_token"), "started_at": status.get("started_at"),
+                  "boot_id": boot, "pause_intent": False, "paused": False, "restarted_as": None}
+        check_original(record)
+        backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backup.mkdir(mode=0o700)
+        write_json(record_path, record); os.sync()
+        return {"pinned": True, "source_acquisition": "lfbo_ssl", "request_batch_size": arguments["bo_batch_size"]}
+
+    record = read_json(record_path)
+    if record.get("schema_version") != 1 or record.get("owner") != owner or not re.fullmatch(r"[a-f0-9]{32}", str(record.get("job_id", ""))) or request_digest(record.get("request")) != record.get("request_sha256"):
+        raise ValueError("invalid_restart_record")
+    if action == "check":
+        check_original(record)
+        return {"original_identity_verified": True, "original_compute_lock_verified": True}
+    if action == "fence":
+        check_original(record)
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            raise ValueError("safe_pause_unavailable")
+        descriptor = os.pidfd_open(record["pid"], 0)
+        try:
+            check_original(record)
+            if fence.exists(): raise ValueError("deployment_fence_exists")
+            write_json(fence, {"owner": owner})
+            record["pause_intent"] = True; write_json(record_path, record)
+            signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                process = identity(record["pid"])
+                if process and process["token"] == record["process_token"] and process["state"] in {"T", "t"}: break
+                time.sleep(0.05)
+            else: raise ValueError("original_pause_failed")
+            check_original(record)
+            record["paused"] = True; write_json(record_path, record); os.sync()
+            return {"original_paused": True, "original_compute_lock_verified": True, "admission_fenced": True}
+        except BaseException:
+            process = identity(record["pid"])
+            if record["boot_id"] == boot and process and process["token"] == record["process_token"]:
+                signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+            remove_own_fence()
+            record.update(paused=False, pause_intent=False); write_json(record_path, record)
+            raise
+        finally: os.close(descriptor)
+    if action == "release":
+        if record["boot_id"] == boot and record.get("pause_intent"):
+            process = identity(record["pid"])
+            if process and process["token"] == record["process_token"] and process["state"] in {"T", "t"}:
+                descriptor = os.pidfd_open(record["pid"], 0)
+                try:
+                    confirmed = identity(record["pid"])
+                    if confirmed and confirmed["token"] == record["process_token"]:
+                        signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+                finally: os.close(descriptor)
+        remove_own_fence()
+        record.update(paused=False, pause_intent=False); write_json(record_path, record)
+        return {"restart_fence_released": True}
+    if action != "replay": raise ValueError("invalid_restart_action")
+    original_process = identity(record["pid"])
+    if boot == record["boot_id"] or original_process and original_process["token"] == record["process_token"]:
+        raise ValueError("original_reboot_not_verified")
+    if not record.get("restart_linked") and read_json(fence).get("owner") != owner: raise ValueError("deployment_fence_owner_changed")
+    os.chdir("/app"); sys.path.insert(0, "/app")
+    os.environ["COMPASS_JOB_DIR"] = str(root)
+    os.environ["COMPASS_DEPLOYMENT_OWNER"] = owner
+    from filelock import FileLock
+    from app.services import bo_runner
+    with FileLock(str(backup / "operation.lock"), timeout=0):
+        record = read_json(record_path)
+        old_directory = root / record["job_id"]
+        with FileLock(str(old_directory / "status.lock"), timeout=0):
+            old = read_json(old_directory / "status.json")
+            if old.get("result") is not None: raise ValueError("original_completed_result_preserved")
+            if old.get("started_at") != record["started_at"] or old.get("process_token") != record["process_token"]:
+                raise ValueError("original_job_changed")
+            if old.get("cancelled") is not True:
+                old.update(running=False, cancelled=True, cancel_requested=True, phase="Cancelled", finished_at=time.time(), result=None, error=None, cancel_error=None)
+                write_json(old_directory / "status.json", old)
+        arguments = dict(record["request"]["args"]); arguments["bo_acquisition"] = "lfbo"
+        names = job_names()
+        new_jobs = [name for name in names if name != record["job_id"]]
+        if record.get("restarted_as"):
+            new_id = record["restarted_as"]
+            if new_jobs != [new_id]: raise ValueError("restart_job_set_changed")
+        elif new_jobs:
+            if len(new_jobs) != 1: raise ValueError("restart_job_set_changed")
+            new_id = new_jobs[0]
+            saved = read_json(root / new_id / "request.json")
+            if saved != {"kind": "recommend", "args": arguments}: raise ValueError("restart_job_set_changed")
+        else:
+            launched = bo_runner.start_job("recommend", arguments)
+            new_id = launched.job_id
+            if not isinstance(new_id, str) or not re.fullmatch(r"[a-f0-9]{32}", new_id): raise ValueError("restart_launch_failed")
+        if read_json(root / new_id / "request.json") != {"kind": "recommend", "args": arguments}:
+            raise ValueError("restart_request_changed")
+        record["restarted_as"] = new_id; write_json(record_path, record)
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            status = bo_runner.load_job(new_id)
+            if status is None: raise ValueError("restart_launch_failed")
+            current = read_json(root / new_id / "status.json")
+            if not status.running:
+                if status.error or status.cancelled or not isinstance(status.result, dict) or not current.get("process_token"):
+                    raise ValueError("restart_launch_failed")
+                break
+            process = identity(current.get("pid"))
+            if process and current.get("process_token") == process["token"] and process["state"] not in {"Z", "X"}: break
+            time.sleep(0.5)
+        else: raise ValueError("restart_identity_timeout")
+        bo_runner.link_restarted_job(record["job_id"], new_id)
+        remove_own_fence()
+        record.update(paused=False, pause_intent=False, restart_linked=True, restarted_at=time.time())
+        write_json(record_path, record); os.sync()
+        return {"restarted": True, "source_acquisition": "lfbo_ssl", "effective_acquisition": "lfbo",
+                "request_preserved": True, "original_linked": True, "worker_identity_verified": True,
+                "request_batch_size": arguments["bo_batch_size"]}
+
+
+def remote_watch_restart(request):
+    """Watch the private replacement; return only bounded operational metadata."""
+    import csv
+    import json
+    import math
+    import os
+    from pathlib import Path
+    import re
+    import sys
+    import time
+
+    owner = request.get("owner")
+    if not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{32}", owner): raise ValueError("invalid_restart_owner")
+    timeout = request.get("timeout_seconds", 1200)
+    if type(timeout) is not int or not 60 <= timeout <= 1800: raise ValueError("invalid_restart_timeout")
+    record_path = Path("/data/backups") / ("recommend-restart-" + owner) / "operation.json"
+    if record_path.is_symlink() or not record_path.is_file() or record_path.stat().st_size > 262144: raise ValueError("invalid_restart_record")
+    record = json.loads(record_path.read_bytes())
+    job = record.get("restarted_as")
+    if record.get("owner") != owner or not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{32}", job): raise ValueError("invalid_restart_record")
+    old_stdout, old_stderr = os.dup(1), os.dup(2)
+    fd = os.open(record_path.parent / "replay-watch.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.dup2(fd, 1); os.dup2(fd, 2); os.close(fd)
+    started = time.monotonic()
+    result = {"ok": False, "terminal": False, "requested_acquisition": "lfbo", "error_category": "replay_watch_timeout", "resource_trace": []}
+    phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_matrix_prepare", "acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready"}
+    seen = set()
+    try:
+        os.chdir("/app"); sys.path.insert(0, "/app")
+        os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/jobs"
+        from app.services import bo_runner
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = bo_runner.load_job(job)
+            if status is None: raise ValueError("restart_record_missing")
+            for line in status.log[-400:]:
+                if "[recommend_resource]" not in line: continue
+                fields = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
+                phase, stamp = fields.get("phase"), fields.get("time", "")
+                if phase not in phases or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,3})?", stamp): continue
+                key = (phase, stamp)
+                elapsed = float(stamp) - status.started_at
+                if key in seen or not -5 <= elapsed <= 86400 or len(result["resource_trace"]) >= 40: continue
+                seen.add(key)
+                event = {"phase": phase, "elapsed_seconds": round(max(0.0, elapsed), 3)}
+                for name in ("rss_mib", "peak_mib", "rows", "columns"):
+                    value = fields.get(name, "")
+                    if re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,3})?", value): event[name] = float(value) if "." in value else int(value)
+                result["resource_trace"].append(event)
+            if not status.running: break
+            time.sleep(3)
+        else:
+            result["still_running"] = True
+            result["elapsed_seconds"] = round(status.elapsed_seconds, 2)
+            return result
+        result["terminal"] = True
+        result["still_running"] = False
+        result["elapsed_seconds"] = round(status.elapsed_seconds, 2)
+        if status.error or status.cancelled or not isinstance(status.result, dict):
+            result["error_category"] = "replay_failed"
+            return result
+        csv_path = Path(status.result.get("csv_path", ""))
+        if not csv_path.is_file() or not csv_path.resolve().is_relative_to(Path("/data")):
+            raise ValueError("result_outside_volume")
+        expected = record["request"]["args"]["bo_batch_size"]
+        count, ranks = 0, []
+        with csv_path.open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                count += 1
+                value = row.get("batch_rank", "").strip()
+                if not value or value.lower() == "nan": continue
+                rank = float(value)
+                if not rank.is_integer() or not all(math.isfinite(float(row[key])) for key in ("pxrd_predicted", "uncertainty", "acquisition_value")):
+                    raise ValueError("invalid_replay_recommendations")
+                ranks.append(int(rank))
+        if count < expected or sorted(ranks) != list(range(1, expected + 1)):
+            raise ValueError("invalid_replay_recommendations")
+        fallback = status.result.get("meta", {}).get("acq_fallback")
+        names = {"lfbo", "lfbo_ssl", "ei", "ucb", "pi", "consensus", "random"}
+        if isinstance(fallback, dict) and type(fallback.get("triggered")) is bool and fallback.get("primary") in names and fallback.get("final") in names:
+            chain = fallback.get("chain")
+            if isinstance(chain, list) and 1 <= len(chain) <= 8 and all(isinstance(item, dict) and item.get("name") in names for item in chain):
+                result.update(requested_acquisition=fallback["primary"], final_acquisition=fallback["final"],
+                              fallback_triggered=fallback["triggered"], acquisition_chain=[item["name"] for item in chain])
+        from streamlit.testing.v1 import AppTest
+        recovered = AppTest.from_file("/app/app/pages/2_Recommend.py", default_timeout=30)
+        recovered.query_params["job"] = record["job_id"]
+        recovered.run()
+        if recovered.exception or recovered.session_state["rec_csv"] != str(csv_path) or not any(item.value == "Recommendations" for item in recovered.subheader):
+            raise ValueError("replay_ui_recovery_failed")
+        result.update(ok=True, error_category=None, recommendations=expected, candidate_pool_rows=count, ui_recovery=True)
+        return result
+    except Exception as exc:
+        codes = {"restart_record_missing", "result_outside_volume", "invalid_replay_recommendations", "replay_ui_recovery_failed"}
+        result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in codes else "replay_watch_failed"
+        return result
+    finally:
+        result["watch_seconds"] = round(time.monotonic() - started, 2)
+        sys.stdout.flush(); sys.stderr.flush()
+        os.dup2(old_stdout, 1); os.dup2(old_stderr, 2); os.close(old_stdout); os.close(old_stderr)
 
 
 def ssh(machine_id, function, payload, *, timeout=60):
@@ -745,6 +1126,11 @@ def cleanup(state):
     errors = []
     try: rollback_if_needed(state)
     except Exception: errors.append("rollback_failed")
+    if state.get("restart_fenced"):
+        try:
+            ssh(state["production_id"], remote_restart, {"owner": state["restart_owner"], "action": "release"}, timeout=60)
+            state["restart_fenced"] = False; save_state(state)
+        except Exception: errors.append("restart_fence_release_failed")
     try:
         machines = api("GET", "/machines")
         owned = [m for m in machines if m.get("config", {}).get("metadata", {}).get(OWNER_KEY) == state["owner"]]
@@ -774,7 +1160,8 @@ def cleanup(state):
         except Exception: errors.append("lease_release_failed")
     if errors:
         emit("cleanup_incomplete", rollback_failed="rollback_failed" in errors,
-             temporary_cleanup_failed="temporary_cleanup_failed" in errors)
+             temporary_cleanup_failed="temporary_cleanup_failed" in errors,
+             restart_fence_release_failed="restart_fence_release_failed" in errors)
         raise RepairError("cleanup_incomplete")
     state_path().unlink(missing_ok=True)
     emit("temporary_resources_removed")
@@ -785,16 +1172,22 @@ def sanitize_smoke(smoke, paths):
         return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e15
     cpu_keys = {"vm_cpu_total_seconds", "vm_cpu_steal_seconds", "vm_cpu_iowait_seconds", "cpu_cgroup_usage_usec", "cpu_cgroup_nr_periods", "cpu_cgroup_nr_throttled", "cpu_cgroup_throttled_usec", "cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}
     cpu_flags = {"cpu_cgroup_throttle_available", "cpu_cgroup_quota_available", "cpu_cgroup_quota_unlimited"}
-    keys = {"ok", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} | cpu_keys | cpu_flags
+    keys = {"ok", "cancellation_verified", "cancellation_seconds", "recommendation_seconds", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "fallback_triggered", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} | cpu_keys | cpu_flags
     safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
     for key in ("source_acquisition", "effective_acquisition"):
         if smoke.get(key) in {"lfbo", "lfbo_ssl"}: safe[key] = smoke[key]
+    acquisition_names = {"lfbo", "lfbo_ssl", "ei", "ucb", "pi", "consensus", "random"}
+    for key in ("requested_acquisition", "final_acquisition"):
+        if smoke.get(key) in acquisition_names: safe[key] = smoke[key]
+    chain = smoke.get("acquisition_chain")
+    if isinstance(chain, list) and 1 <= len(chain) <= 8 and all(isinstance(name, str) and name in acquisition_names for name in chain):
+        safe["acquisition_chain"] = chain
     if smoke.get("resource_phase") in RESOURCE_PHASES: safe["resource_phase"] = smoke["resource_phase"]
     if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
     basenames = {Path(path).name for path in paths if path.endswith(".py")}
     if smoke.get("traceback_file") in basenames: safe["traceback_file"] = smoke["traceback_file"]
     safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Preparing surrogate...", "Preparing candidate search...", "Preparing search space...", "Preparing target chemistry...", "Finding similar chemistry...", "Preparing target features...", "Featurizing target chemistry...", "Preparing candidate sampling...", "Sampling candidate conditions...", "Preparing candidate features...", "Featurizing candidate pool...", "Computing acquisition values...", "Preparing acquisition training data...", "Training acquisition model...", "Scoring acquisition values...", "Selecting recommendation batch...", "Working...", "Done", "Failed"} else "Working..."
-    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "smoke_exception"} else "unknown"
+    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "smoke_exception"} else "unknown"
     safe["resource_trace"] = []
     labels = smoke.get("acquisition_labels")
     if isinstance(labels, dict) and labels.get("mode") in {"lfbo", "lfbo_ssl"}:
@@ -829,7 +1222,10 @@ def sanitize_smoke(smoke, paths):
 def deploy(plan, *, smoke_only=False):
     global STAGE
     smoke_only = smoke_only or plan.get("smoke_only", False)
-    if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or plan.get("smoke_only") is not True or not smoke_only):
+    restart = plan.get("restart_active_recommendation", False)
+    if type(restart) is not bool or restart and (smoke_only or plan.get("replay_acquisition") != "lfbo"):
+        raise RepairError("invalid_restart_option")
+    if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or not (smoke_only or restart)):
         raise RepairError("invalid_replay_acquisition")
     if not plan["enabled"]:
         emit("deployment_disabled"); return
@@ -860,17 +1256,25 @@ def deploy(plan, *, smoke_only=False):
     emit("production_scratch_verified", filesystem=probe["scratch_filesystem"], available_bytes=probe["scratch_available_bytes"])
     state = {"owner": owner, "volume_name": "repair_smoke_" + owner,
         "production_id": production["id"], "production_volume": volume_id,
-        "original_config": config, "production_update_pending": False, "production_verified": False}
+        "original_config": config, "production_update_pending": False, "production_verified": False,
+        "restart_owner": hashlib.sha256(run_id.encode()).hexdigest()[:32] if restart else None,
+        "restart_fenced": False, "replay_started": False, "replay_verified": False}
     save_state(state)
     try:
         STAGE = "build_candidate"
         candidate, manifest, already_applied = build_candidate(plan, production["image_ref"], state, probe)
         if already_applied and not smoke_only:
+            if restart: raise RepairError("restart_requires_new_reviewed_image")
             health = ssh(production["id"], remote_probe, {"paths": paths, "health": True})
             if source_state(health, manifest) != "after" or health.get("health") is not True: raise RepairError("existing_repair_verification_failed")
             emit("repair_already_applied", source_files=len(paths), web_health=True)
             return
         emit("candidate_built", source_files=len(paths))
+        if restart:
+            STAGE = "pin_authorized_recommendation"
+            pinned = ssh(production["id"], remote_restart, {"owner": state["restart_owner"], "action": "pin"})
+            if pinned.get("pinned") is not True: raise RepairError("restart_pin_failed")
+            emit("authorized_request_pinned", request_batch_size=pinned["request_batch_size"], source_acquisition=pinned["source_acquisition"])
         STAGE = "restore_smoke_volume"
         # Capture the latest request and its private data on Fly, without
         # stopping the production calculation or transferring its contents.
@@ -892,12 +1296,15 @@ def deploy(plan, *, smoke_only=False):
         try:
             smoke_request = {"owner": owner, "timeout_seconds": timeout, "source_paths": paths, "smoke_only": smoke_only}
             if "replay_acquisition" in plan: smoke_request["replay_acquisition"] = plan["replay_acquisition"]
+            if restart:
+                smoke_request.update(restart_owner=state["restart_owner"], validate_cancellation=True, authorized_restart=True)
             smoke = ssh(staged["id"], remote_smoke, smoke_request, timeout=timeout + 240)
         except Exception:
             report_smoke_exit(staged["id"])
             raise
         emit("smoke_result", **sanitize_smoke(smoke, paths))
         if smoke.get("ok") is not True or smoke.get("ui_recovery") is not True or smoke.get("full_classifier_path") is not True or smoke.get("request_replayed") is not True or smoke.get("oom_kill_count", 0) != 0: raise RepairError("smoke_failed")
+        if restart and smoke.get("cancellation_verified") is not True: raise RepairError("staging_cancellation_failed")
         if smoke_only:
             emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=True, source_files=len(paths))
             return
@@ -905,7 +1312,11 @@ def deploy(plan, *, smoke_only=False):
         current = api("GET", "/machines/" + production["id"])
         if current["config"] != config: raise RepairError("production_changed")
         preflight = ssh(production["id"], remote_probe, {"paths": paths, "check_jobs": True})
-        require_idle_production(preflight)
+        if restart:
+            checked = ssh(production["id"], remote_restart, {"owner": state["restart_owner"], "action": "check"})
+            if checked.get("original_identity_verified") is not True: raise RepairError("original_job_changed")
+        else:
+            require_idle_production(preflight)
         if source_state(preflight, manifest) != "before": raise RepairError("production_changed")
         required = int(smoke.get("scratch_bytes_used_peak", 0) * 1.2) + 256 * 1024 * 1024
         if not preflight.get("scratch_disk_backed") or preflight["scratch_available_bytes"] < required: raise RepairError("insufficient_production_scratch")
@@ -915,8 +1326,16 @@ def deploy(plan, *, smoke_only=False):
         state["lease_nonce"] = lease["data"]["nonce"]; save_state(state)
         current = api("GET", "/machines/" + production["id"])
         if current["config"] != config: raise RepairError("production_changed")
-        # Recheck after the snapshot/lease work immediately before the update.
-        require_idle_production(ssh(production["id"], remote_probe, {"check_jobs": True}))
+        # The authorized original keeps its compute lock while stopped. The
+        # new image observes the durable admission fence before accepting work.
+        if restart:
+            state["restart_fenced"] = True; save_state(state)
+            fenced = ssh(production["id"], remote_restart, {"owner": state["restart_owner"], "action": "fence"})
+            if fenced.get("original_paused") is not True or fenced.get("original_compute_lock_verified") is not True or fenced.get("admission_fenced") is not True:
+                raise RepairError("original_fence_failed")
+            emit("authorized_worker_fenced", original_compute_lock_verified=True)
+        else:
+            require_idle_production(ssh(production["id"], remote_probe, {"check_jobs": True}))
         updated_config = copy.deepcopy(config); updated_config["image"] = candidate
         state["production_update_pending"] = True; save_state(state)
         api("POST", "/machines/" + production["id"], {"config": updated_config, "current_version": current["instance_id"]}, nonce=state["lease_nonce"])
@@ -927,15 +1346,186 @@ def deploy(plan, *, smoke_only=False):
         if final_config != config: raise RepairError("production_configuration_drift")
         state["production_verified"] = True; save_state(state)
         emit("repair_deployed", source_files=len(paths), volume_preserved=True, resources_preserved=True, web_health=True)
+        if restart:
+            STAGE = "restart_authorized_recommendation"
+            replay = ssh(production["id"], remote_restart, {"owner": state["restart_owner"], "action": "replay"}, timeout=150)
+            if replay.get("restarted") is not True or replay.get("original_linked") is not True or replay.get("worker_identity_verified") is not True:
+                raise RepairError("production_replay_launch_failed")
+            state.update(replay_started=True, restart_fenced=False); save_state(state)
+            emit("authorized_recommendation_restarted", **replay)
+            STAGE = "watch_production_recommendation"
+            verified = ssh(production["id"], remote_watch_restart, {"owner": state["restart_owner"], "timeout_seconds": 1200}, timeout=1320)
+            emit("production_replay_result", **verified)
+            state["replay_verified"] = verified.get("ok") is True; save_state(state)
+            if verified.get("ok") is not True: raise RepairError("production_replay_not_verified")
     finally:
         cleanup(state)
 
 
 def self_test():
     import unittest
+    from contextlib import contextmanager, nullcontext
     from unittest.mock import patch
 
     class RepairTests(unittest.TestCase):
+        def test_completed_original_result_is_preserved_after_reboot(self):
+            from types import ModuleType, SimpleNamespace
+            with self.restart_fixture() as fixture:
+                owner = fixture["owner"]
+                remote_restart({"owner": owner, "action": "pin"})
+                operation = fixture["backups"] / ("recommend-restart-" + owner) / "operation.json"
+                record = json.loads(operation.read_bytes()); record["boot_id"] = "previous-boot"; record["process_token"] = "previous-boot:1"
+                operation.write_text(json.dumps(record))
+                completed = {**fixture["status"], "process_token": record["process_token"], "running": False,
+                             "result": {"private": "PRIVATE_RESULT"}, "finished_at": time.time()}
+                path = fixture["job"] / "status.json"; path.write_text(json.dumps(completed))
+                (fixture["jobs"] / "deployment.json").write_text(json.dumps({"owner": owner}))
+                services = ModuleType("app.services"); services.bo_runner = SimpleNamespace()
+                locks = ModuleType("filelock"); locks.FileLock = lambda *args, **kwargs: nullcontext()
+                with patch.dict(sys.modules, {"app.services": services, "filelock": locks}), patch("os.chdir"), patch.dict(os.environ, {}):
+                    with self.assertRaisesRegex(ValueError, "original_completed_result_preserved"):
+                        remote_restart({"owner": owner, "action": "replay"})
+                self.assertEqual(json.loads(path.read_bytes()), completed)
+
+        def test_healthy_image_is_not_rolled_back_for_scientific_failure(self):
+            state = {"production_update_pending": True, "production_verified": True, "replay_verified": False}
+            with patch(__name__ + ".api", side_effect=AssertionError("must not touch production")):
+                rollback_if_needed(state)
+
+        def test_final_acquisition_report_excludes_private_thresholds(self):
+            report = sanitize_smoke({"requested_acquisition": "lfbo", "final_acquisition": "ei",
+                "fallback_triggered": True, "acquisition_chain": ["lfbo", "ei"],
+                "meta": {"private": "PRIVATE", "tau": 0.123}, "source_acquisition": "lfbo_ssl"}, ["main.py"])
+            self.assertEqual(report["acquisition_chain"], ["lfbo", "ei"])
+            self.assertTrue(report["fallback_triggered"])
+            self.assertNotIn("PRIVATE", json.dumps(report))
+            self.assertNotIn("acquisition_chain", sanitize_smoke({"acquisition_chain": ["lfbo", "PRIVATE"]}, ["main.py"]))
+
+        def test_authorized_restart_plan_is_explicit_and_resource_preserving(self):
+            plan = {"schema_version": 2, "enabled": False, "baseline_commit": "a" * 40,
+                    "paths": ["main.py"], "changed_paths": ["main.py"],
+                    "restart_active_recommendation": True, "replay_acquisition": "lfbo", "smoke_only": False}
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "plan.json"; path.write_text(json.dumps(plan))
+                self.assertTrue(load_manifest(path)["restart_active_recommendation"])
+                for change in ({"restart_active_recommendation": 1}, {"smoke_only": True}, {"replay_acquisition": "lfbo_ssl"}):
+                    path.write_text(json.dumps({**plan, **change}))
+                    with self.assertRaises(RepairError): load_manifest(path)
+
+        @contextmanager
+        def restart_fixture(self):
+            import select
+            actual_path = Path
+            with tempfile.TemporaryDirectory() as directory:
+                temporary = actual_path(directory); jobs = temporary / "jobs"; jobs.mkdir()
+                backups = temporary / "backups"; backups.mkdir()
+                job = jobs / ("a" * 32); job.mkdir()
+                worker = subprocess.Popen([sys.executable, "-u", "-c",
+                    "import fcntl,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); time.sleep(120)",
+                    str(jobs / "compute.lock")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                try:
+                    if not select.select([worker.stdout], [], [], 5)[0]: raise RuntimeError("fixture_start_failed")
+                    self.assertEqual(worker.stdout.readline(), b"ready\n")
+                    fields = actual_path(f"/proc/{worker.pid}/stat").read_text().rpartition(")")[2].split()
+                    boot = actual_path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    status = {"kind": "recommend", "running": True, "pid": worker.pid,
+                              "process_token": boot + ":" + fields[19], "started_at": time.time(),
+                              "finished_at": None, "result": None}
+                    request = {"kind": "recommend", "args": {"bo_acquisition": "lfbo_ssl", "bo_batch_size": 3,
+                               "bo_linker": "PRIVATE_TEST_INPUT", "unrelated_setting": [1, 2]}}
+                    (job / "status.json").write_text(json.dumps(status))
+                    (job / "request.json").write_text(json.dumps(request))
+                    def mapped(value):
+                        return {"/data/checkpoints/jobs": jobs, "/data/backups": backups}.get(str(value), actual_path(value))
+                    with patch("pathlib.Path", side_effect=mapped), patch("os.sync"):
+                        yield {"owner": "b" * 32, "job": job, "jobs": jobs, "backups": backups,
+                               "status": status, "request": request, "process": worker, "boot": boot}
+                finally:
+                    if worker.poll() is None:
+                        os.kill(worker.pid, signal.SIGCONT); worker.terminate()
+                        try: worker.wait(timeout=5)
+                        except subprocess.TimeoutExpired: worker.kill(); worker.wait(timeout=5)
+                    worker.stdout.close(); worker.stderr.close()
+
+        @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "Linux pidfd required")
+        def test_restart_fences_only_pinned_flock_owner_and_resumes_on_release(self):
+            with self.restart_fixture() as fixture:
+                owner = fixture["owner"]
+                pinned = remote_restart({"owner": owner, "action": "pin"})
+                self.assertTrue(pinned["pinned"])
+                self.assertNotIn("PRIVATE_TEST_INPUT", json.dumps(pinned))
+                operation = fixture["backups"] / ("recommend-restart-" + owner) / "operation.json"
+                self.assertEqual(operation.stat().st_mode & 0o777, 0o600)
+                fenced = remote_restart({"owner": owner, "action": "fence"})
+                self.assertTrue(fenced["original_compute_lock_verified"])
+                self.assertTrue((fixture["jobs"] / "deployment.json").exists())
+                self.assertEqual(Path(f"/proc/{fixture['process'].pid}/stat").read_text().rpartition(")")[2].split()[0], "T")
+                remote_restart({"owner": owner, "action": "release"})
+                self.assertFalse((fixture["jobs"] / "deployment.json").exists())
+                self.assertFalse(json.loads(operation.read_bytes())["paused"])
+
+        def test_restart_rejects_new_jobs_and_never_overwrites_completed_original(self):
+            with self.restart_fixture() as fixture:
+                owner = fixture["owner"]
+                remote_restart({"owner": owner, "action": "pin"})
+                new = fixture["jobs"] / ("c" * 32); new.mkdir()
+                with self.assertRaisesRegex(ValueError, "original_job_set_changed"):
+                    remote_restart({"owner": owner, "action": "fence"})
+                new.rmdir()
+                original = {**fixture["status"], "running": False, "result": {"private": "PRIVATE_RESULT"}, "finished_at": time.time()}
+                (fixture["job"] / "status.json").write_text(json.dumps(original))
+                with self.assertRaisesRegex(ValueError, "original_job_changed"):
+                    remote_restart({"owner": owner, "action": "fence"})
+                self.assertEqual(json.loads((fixture["job"] / "status.json").read_bytes()), original)
+                self.assertFalse((fixture["jobs"] / "deployment.json").exists())
+
+        def test_restart_release_refuses_another_owner(self):
+            with self.restart_fixture() as fixture:
+                remote_restart({"owner": fixture["owner"], "action": "pin"})
+                fence = fixture["jobs"] / "deployment.json"
+                fence.write_text(json.dumps({"owner": "d" * 32}))
+                with self.assertRaisesRegex(ValueError, "deployment_fence_owner_changed"):
+                    remote_restart({"owner": fixture["owner"], "action": "release"})
+                self.assertEqual(json.loads(fence.read_bytes())["owner"], "d" * 32)
+
+        def test_replay_is_idempotent_and_changes_only_acquisition(self):
+            from types import ModuleType, SimpleNamespace
+            with self.restart_fixture() as fixture:
+                owner = fixture["owner"]
+                remote_restart({"owner": owner, "action": "pin"})
+                operation = fixture["backups"] / ("recommend-restart-" + owner) / "operation.json"
+                record = json.loads(operation.read_bytes()); record["boot_id"] = "previous-boot"
+                record["process_token"] = "previous-boot:1"
+                operation.write_text(json.dumps(record))
+                old = fixture["status"].copy(); old["process_token"] = record["process_token"]
+                (fixture["job"] / "status.json").write_text(json.dumps(old))
+                (fixture["jobs"] / "deployment.json").write_text(json.dumps({"owner": owner}))
+                started = []
+                replacement_id = "e" * 32
+                def start_job(kind, args):
+                    started.append((kind, copy.deepcopy(args)))
+                    directory = fixture["jobs"] / replacement_id; directory.mkdir()
+                    (directory / "request.json").write_text(json.dumps({"kind": kind, "args": args}))
+                    (directory / "status.json").write_text(json.dumps({"pid": fixture["process"].pid, "process_token": fixture["status"]["process_token"], "started_at": time.time(), "running": False, "result": {"csv_path": "PRIVATE_OUTPUT"}}))
+                    return SimpleNamespace(job_id=replacement_id)
+                def link(old_id, new_id):
+                    path = fixture["jobs"] / old_id / "status.json"; value = json.loads(path.read_bytes())
+                    self.assertTrue(value["cancelled"])
+                    self.assertLessEqual(value["finished_at"], json.loads((fixture["jobs"] / new_id / "status.json").read_bytes())["started_at"])
+                    value["restarted_as"] = new_id; path.write_text(json.dumps(value))
+                services = ModuleType("app.services")
+                services.bo_runner = SimpleNamespace(start_job=start_job, link_restarted_job=link,
+                    load_job=lambda _: SimpleNamespace(running=False, error=None, cancelled=False, result={"csv_path": "PRIVATE_OUTPUT"}))
+                locks = ModuleType("filelock"); locks.FileLock = lambda *args, **kwargs: nullcontext()
+                with patch.dict(sys.modules, {"app.services": services, "filelock": locks}), patch("os.chdir"), patch.dict(os.environ, {}):
+                    first = remote_restart({"owner": owner, "action": "replay"})
+                    second = remote_restart({"owner": owner, "action": "replay"})
+                expected = copy.deepcopy(fixture["request"]["args"]); expected["bo_acquisition"] = "lfbo"
+                self.assertEqual(started, [("recommend", expected)])
+                self.assertTrue(first["restarted"] and second["restarted"])
+                self.assertNotIn("PRIVATE", json.dumps(first))
+                self.assertFalse((fixture["jobs"] / "deployment.json").exists())
+
         def test_replay_override_preserves_every_other_argument(self):
             import ast
             tree = ast.parse(inspect.getsource(remote_smoke))
@@ -1153,7 +1743,7 @@ def self_test():
             self.assertFalse(any(method == "DELETE" for method, _ in calls))
 
         def test_remote_functions_are_self_contained_syntax(self):
-            for function in (remote_probe, remote_smoke):
+            for function in (remote_probe, remote_smoke, remote_restart, remote_watch_restart):
                 compile(inspect.getsource(function), "<remote-helper>", "exec")
 
         def test_cleanup_waits_for_volume_detachment(self):
@@ -1194,7 +1784,7 @@ if __name__ == "__main__":
                 raise RepairError("workflow_budget_exhausted" if signum == signal.SIGALRM else "termination_requested")
             signal.signal(signal.SIGTERM, interrupted)
             signal.signal(signal.SIGALRM, interrupted)
-            signal.alarm(35 * 60)
+            signal.alarm(50 * 60)
             deploy(load_manifest(ROOT / "scripts/compass-repair.json"), smoke_only=sys.argv[1:] == ["--smoke-only"])
             signal.alarm(0)
         else:

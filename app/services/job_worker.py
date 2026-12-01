@@ -11,6 +11,7 @@ import math
 from numbers import Integral, Real
 import os
 from pathlib import Path
+import signal
 import sys
 import threading
 import time
@@ -19,8 +20,9 @@ import traceback
 from filelock import FileLock, Timeout
 
 from app.services.bo_runner import (
-    JOB_KINDS, PROJECT_ROOT, _atomic_write_json, _process_token, _read_json,
-    _resolve_batch_strategy, job_directory, jobs_dir,
+    ComputeBusyError, JOB_KINDS, PROJECT_ROOT, _atomic_write_json,
+    _process_token, _read_json, _resolve_batch_strategy, _status_lock,
+    compute_admission, job_directory, jobs_dir, supervise_cancellation,
 )
 
 MAX_DISK_LOG_BYTES = 8 * 1024 * 1024
@@ -184,24 +186,45 @@ def run_job(job_id: str, executor=None) -> int:
 def _run_locked_job(job_id: str, executor=None) -> int:
     directory = job_directory(job_id)
     state_path = directory / "status.json"
-    state = _read_json(state_path)
     request = _read_json(directory / "request.json")
-    if not state.get("running", False):
-        # Replaying a completed request must never repeat an experiment batch.
-        return 0 if state.get("error") is None else 1
     if request.get("kind") not in JOB_KINDS:
         raise ValueError("Invalid compute request.")
+    cancel_path = directory / "cancel.json"
+    with _status_lock(job_id).acquire(timeout=2):
+        state = _read_json(state_path)
+        if not state.get("running", False):
+            # Replaying a completed request must never repeat an experiment batch.
+            return 0 if state.get("error") is None else 1
+        if cancel_path.exists():
+            pinned = _read_json(cancel_path).get("worker_pid")
+            if pinned is not None and pinned != os.getpid():
+                return 0  # Never replace the pinned identity during shutdown.
+        state.update(pid=os.getpid(), process_token=_process_token(os.getpid()),
+                     heartbeat_at=time.time(), phase="Starting...")
+        _atomic_write_json(state_path, state)
     stopped = threading.Event()
-    state_lock = threading.Lock()
-    state.update(pid=os.getpid(), process_token=_process_token(os.getpid()),
-                 heartbeat_at=time.time(), phase="Starting...")
-    _atomic_write_json(state_path, state)
+
+    class JobCancelled(BaseException):
+        pass
+
+    def terminate(signum, frame):
+        if cancel_path.exists():
+            raise JobCancelled()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    previous_handler = signal.signal(signal.SIGTERM, terminate)
 
     def heartbeat():
         while not stopped.wait(2.0):
-            with state_lock:
-                state["heartbeat_at"] = time.time()
-                _atomic_write_json(state_path, state)
+            with _status_lock(job_id).acquire(timeout=2):
+                latest = _read_json(state_path)
+                if not latest.get("running", False):
+                    return
+                latest["heartbeat_at"] = time.time()
+                if cancel_path.exists():
+                    latest.update(cancel_requested=True, phase="Stopping calculation...")
+                _atomic_write_json(state_path, latest)
             _trim_log(directory / "output.log")
             if os.environ.get("COMPASS_PROFILE") == "1":
                 _trim_log(directory / "profile.log")
@@ -211,49 +234,65 @@ def _run_locked_job(job_id: str, executor=None) -> int:
     code = 0
     lock = FileLock(str(jobs_dir() / "compute.lock"), timeout=0)
     profile_context = ExitStack()
+    result = None
+    error = None
     try:
-        with lock:
-            with state_lock:
-                state["phase"] = "Loading data..."
-                _atomic_write_json(state_path, state)
-            print(f"[worker] Started {request['kind']} job {job_id}", flush=True)
-            profile_context.enter_context(_profile_job(directory))
-            result = (executor or _execute)(request["kind"], request["args"])
-            if request["kind"] == "recommend" and isinstance(result, dict) and "meta" in result:
-                result = {**result, "meta": _finite_metadata(result["meta"])}
-            # JSON serializability is part of success. A bad result must not
-            # leave an apparently successful job which cannot be recovered.
-            import json
-            json.dumps(result, allow_nan=False)
-            with state_lock:
-                state.update(result=result, phase="Done", error=None)
-    except Timeout:
+        if cancel_path.exists():
+            raise JobCancelled()
+        with compute_admission():
+            lock.acquire(timeout=0)
+        with _status_lock(job_id).acquire(timeout=2):
+            state = _read_json(state_path)
+            state["phase"] = "Loading data..."
+            _atomic_write_json(state_path, state)
+        print(f"[worker] Started {request['kind']} job {job_id}", flush=True)
+        profile_context.enter_context(_profile_job(directory))
+        result = (executor or _execute)(request["kind"], request["args"])
+        if request["kind"] == "recommend" and isinstance(result, dict) and "meta" in result:
+            result = {**result, "meta": _finite_metadata(result["meta"])}
+        # JSON serializability is part of success. A bad result must not
+        # leave an apparently successful job which cannot be recovered.
+        import json
+        json.dumps(result, allow_nan=False)
+    except JobCancelled:
+        code = 128 + signal.SIGTERM
+    except (Timeout, ComputeBusyError) as exc:
         code = 1
-        with state_lock:
-            state.update(result=None, phase="Failed", error=(
-                "Another compute job is already running. "
-                "Wait for that job to finish before starting another."))
-        print(state["error"], flush=True)
+        error = (str(exc) if isinstance(exc, ComputeBusyError) else
+                 "Another compute job is already running. "
+                 "Wait for that job to finish before starting another.")
+        print(error, flush=True)
     except BaseException as exc:
         code = 1
-        with state_lock:
-            state.update(result=None, phase="Failed", error=f"{type(exc).__name__}: {exc}")
+        error = f"{type(exc).__name__}: {exc}"
         traceback.print_exc()
     finally:
         try:
             stopped.set()
             pulse.join(timeout=3.0)
-            with state_lock:
-                state.update(running=False, finished_at=time.time(), exit_code=code)
+            profile_context.close()
+            with _status_lock(job_id).acquire(timeout=2):
+                state = _read_json(state_path)
+                if cancel_path.exists():
+                    # Only the controller declares cancellation complete after
+                    # the leader and descendants exit and the slot is free.
+                    state.update(cancel_requested=True, phase="Stopping calculation...",
+                                 result=None, error=None, exit_code=code)
+                else:
+                    state.update(running=False, finished_at=time.time(), exit_code=code,
+                                 result=result if code == 0 else None,
+                                 error=error, phase="Done" if code == 0 else "Failed")
                 _atomic_write_json(state_path, state)
             _trim_log(directory / "output.log")
         finally:
-            # Stop the passive sampler after the terminal state is durable.
-            profile_context.close()
+            lock.release()
+            signal.signal(signal.SIGTERM, previous_handler)
     return code
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--cancel":
+        raise SystemExit(supervise_cancellation(sys.argv[2]))
     if len(sys.argv) != 2:
         raise SystemExit("Usage: python -m app.services.job_worker JOB_ID")
     raise SystemExit(run_job(sys.argv[1]))

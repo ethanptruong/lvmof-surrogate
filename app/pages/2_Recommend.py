@@ -35,10 +35,28 @@ page_header(
     caption="Get the next batch of synthesis conditions",
 )
 
+
+def _follow_replacement(current):
+    """Follow only a finite, valid chain of saved recommendation replacements."""
+    original = current
+    seen = {current.job_id}
+    for _ in range(8):
+        if not current.cancelled or not current.restarted_as:
+            return current
+        replacement = bo_runner.load_job(current.restarted_as)
+        if (replacement is None or replacement.kind != "recommend"
+                or replacement.job_id in seen
+                or bo_runner.get_recommend_request(replacement.job_id) is None):
+            return original
+        seen.add(replacement.job_id)
+        current = replacement
+    return original
+
 # Keep a durable job reference in the URL so a refresh or a new Streamlit
 # session reconnects to the same calculation instead of starting another.
 for _key in ("rec_status", "rec_csv", "rec_meta", "rec_finished_job_id"):
     st.session_state.setdefault(_key, None)
+bo_runner.resume_pending_cancellations()
 _job_id = st.query_params.get("job")
 _status = st.session_state.get("rec_status")
 if _job_id and (_status is None or _status.job_id != _job_id):
@@ -53,6 +71,47 @@ if _job_id and (_status is None or _status.job_id != _job_id):
         st.error("Saved run unavailable. Start a new recommendation below.")
 if _status is not None:
     bo_runner.refresh_status(_status)
+    _replacement = _follow_replacement(_status)
+    if _replacement.job_id != _status.job_id:
+        _status = _replacement
+        st.session_state["rec_status"] = _status
+        st.session_state["rec_csv"] = None
+        st.session_state["rec_meta"] = None
+        st.session_state["rec_finished_job_id"] = None
+        st.query_params["job"] = _status.job_id
+
+_surrogate_options = ["rf_mi", "rf_cl_mi", "xgb_mi", "xgb_cl_mi", "rf_cl_only", "xgb_cl_only"]
+_acq_options = ["lfbo", "lfbo_ssl", "ei", "thompson", "consensus", "random"]
+_form_defaults = {
+    "rec_batch_size": int(BO_BATCH_SIZE),
+    "rec_surrogate": BO_DEFAULT_SURROGATE if BO_DEFAULT_SURROGATE in _surrogate_options else "rf_mi",
+    "rec_acquisition": bo_runner.RECOMMEND_DEFAULT_ACQUISITION,
+    "rec_feasibility": False, "rec_observed_pairs": True, "rec_include_mlr": False,
+}
+for _key, _value in _form_defaults.items():
+    st.session_state.setdefault(_key, _value)
+if _status is not None and st.session_state.get("rec_hydrated_job_id") != _status.job_id:
+    _saved = bo_runner.get_recommend_request(_status.job_id)
+    if _saved is not None:
+        for _field, _argument in (("rec_linker", "bo_linker"),
+                                 ("rec_precursor", "bo_precursor"),
+                                 ("rec_modulator", "bo_modulator")):
+            _value = _saved.get(_argument)
+            if _value is None or isinstance(_value, str):
+                st.session_state[_field] = _value or ""
+        _batch = _saved.get("bo_batch_size")
+        if type(_batch) is int and _batch > 0:
+            st.session_state["rec_batch_size"] = _batch
+        for _field, _argument, _options in (("rec_surrogate", "bo_surrogate", _surrogate_options),
+                                            ("rec_acquisition", "bo_acquisition", _acq_options)):
+            if _saved.get(_argument) in _options:
+                st.session_state[_field] = _saved[_argument]
+        for _field, _argument in (("rec_feasibility", "bo_feasibility"),
+                                 ("rec_observed_pairs", "bo_observed_pairs"),
+                                 ("rec_include_mlr", "bo_include_mlr")):
+            if type(_saved.get(_argument)) is bool:
+                st.session_state[_field] = _saved[_argument]
+        st.session_state["rec_hydrated_job_id"] = _status.job_id
 _job_running = _status is not None and _status.running
 
 # -- Step 1: target chemistry ---
@@ -83,8 +142,9 @@ st.divider()
 
 # -- Step 2: batch size ---
 st.subheader("Number of Recommendations")
-batch_size = st.slider("Batch size", min_value=1, max_value=10,
-                       value=int(BO_BATCH_SIZE), step=1,
+batch_size = st.slider("Batch size", min_value=1,
+                       max_value=max(10, st.session_state["rec_batch_size"]),
+                       key="rec_batch_size", step=1,
                        help="The model will recommend this many synthesis "
                             "conditions to try in parallel.")
 
@@ -96,21 +156,13 @@ with st.expander("Advanced Options", expanded=False):
     with col_a:
         surrogate = st.selectbox(
             "Surrogate model",
-            options=["rf_mi", "rf_cl_mi", "xgb_mi", "xgb_cl_mi",
-                     "rf_cl_only", "xgb_cl_only"],
-            index=["rf_mi", "rf_cl_mi", "xgb_mi", "xgb_cl_mi",
-                   "rf_cl_only", "xgb_cl_only"].index(BO_DEFAULT_SURROGATE)
-                  if BO_DEFAULT_SURROGATE in
-                     ["rf_mi", "rf_cl_mi", "xgb_mi", "xgb_cl_mi",
-                      "rf_cl_only", "xgb_cl_only"] else 0,
+            options=_surrogate_options, key="rec_surrogate",
             help="Random forest variants are recommended for ranking quality.",
         )
-        _acq_options = ["lfbo", "lfbo_ssl", "ei", "thompson", "consensus",
-                        "random"]
         acquisition = st.selectbox(
             "Acquisition function",
             options=_acq_options,
-            index=_acq_options.index(bo_runner.RECOMMEND_DEFAULT_ACQUISITION),
+            key="rec_acquisition",
             help="LFBO is the default and trains on observed experiments. "
                  "LFBO-SSL also trains on surrogate-labeled candidates "
                  "and requires more computation.",
@@ -118,19 +170,19 @@ with st.expander("Advanced Options", expanded=False):
     with col_b:
         feasibility = st.checkbox(
             "Use feasibility prior",
-            value=False,
+            key="rec_feasibility",
             help="Penalises recommendations whose temperature exceeds the "
                  "solvent boiling point.",
         )
         observed_pairs = st.checkbox(
             "Restrict to observed solvent pairs",
-            value=True,
+            key="rec_observed_pairs",
             help="Limit the search to solvent pairs that appear together in "
                  "the training data. This is recommended because COMPASS can recommend solvents that we know we have",
         )
         include_mlr = st.checkbox(
             "Include metal:linker ratio in search",
-            value=False,
+            key="rec_include_mlr",
             help="Otherwise the metal:linker ratio is fixed by the SMILES "
                  "phosphine count.",
         )
@@ -178,7 +230,8 @@ if go:
 status: bo_runner.RunStatus | None = st.session_state.get("rec_status")
 
 
-@st.fragment(run_every="2s" if status is not None and status.running else None)
+@st.fragment(run_every=("2s" if status is not None and status.running else
+                        "5s" if status is not None and status.cancelled else None))
 def _render_run_progress() -> None:
     current = st.session_state.get("rec_status")
     if current is None:
@@ -189,6 +242,25 @@ def _render_run_progress() -> None:
     if current.running:
         st.status(current.phase, state="running")
         st.caption("Calculation runs in the background. Refreshing this page reconnects to the same run.")
+        if st.button("Stop calculation", key=f"stop_{current.job_id}",
+                     disabled=current.cancel_requested):
+            try:
+                st.session_state["rec_status"] = bo_runner.cancel_job(current.job_id)
+            except (OSError, ValueError, RuntimeError) as exc:
+                st.error(f"Unable to stop this calculation: {exc}")
+            else:
+                st.rerun()
+        if current.cancel_requested:
+            st.caption("Stopping calculation. A new run becomes available after shutdown.")
+        if current.cancel_error:
+            st.error(current.cancel_error)
+    elif current.cancelled:
+        st.status("Calculation cancelled", state="complete")
+        st.caption("Inputs and the run log are saved. Earlier completed results are preserved.")
+        if current.restarted_as:
+            replacement = _follow_replacement(current)
+            if replacement.job_id != current.job_id:
+                st.rerun()
     elif current.error is None:
         st.status("Recommendations ready", state="complete")
     else:
@@ -198,7 +270,10 @@ def _render_run_progress() -> None:
     show_log_panel(current.log)
 
     if not current.running and st.session_state["rec_finished_job_id"] != current.job_id:
-        if current.error is None and isinstance(current.result, dict):
+        if current.cancelled:
+            st.session_state["rec_csv"] = None
+            st.session_state["rec_meta"] = None
+        elif current.error is None and isinstance(current.result, dict):
             st.session_state["rec_csv"] = current.result.get("csv_path")
             st.session_state["rec_meta"] = current.result.get("meta")
         st.session_state["rec_finished_job_id"] = current.job_id

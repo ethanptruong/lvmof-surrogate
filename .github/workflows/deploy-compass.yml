@@ -29,7 +29,7 @@ jobs:
   repair:
     if: github.ref == 'refs/heads/fix/compass-recommendations-20261130' && (github.event_name == 'push' || inputs.execute)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       FLY_APP: mof-compass
       NO_COLOR: "1"

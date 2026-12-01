@@ -34,7 +34,7 @@ COMMON_DEFINITIONS = {
 BOUNDED_DEFINITIONS = {
     "_bounded_empty", "_row_slice", "_predict_positive_probability",
     "_transform_candidate_matrix",
-    "_stack_acquisition_features", "_log_acquisition_phase",
+    "_log_acquisition_phase",
     "_log_acquisition_labels",
 }
 
@@ -49,7 +49,6 @@ def base_namespace():
         "RankingRegressionSurrogate": type("UnusedRankingSurrogate", (), {}),
         "_MATRIX_RAM_LIMIT_BYTES": 4096,
         "_PREDICTION_BATCH_ROWS": 256,
-        "_ACQUISITION_COPY_COLUMNS": 256,
     })
     return values
 
@@ -94,8 +93,10 @@ class StorageTests(unittest.TestCase):
             with patch.dict(os.environ, {"COMPASS_SCRATCH_DIR": directory}):
                 small = namespace["_bounded_empty"]((2, 3), np.float64)
                 self.assertNotIsInstance(small, np.memmap)
+                self.assertTrue(small.flags.c_contiguous)
                 large = namespace["_bounded_empty"]((300, 10), np.float64)
                 self.assertIsInstance(large, np.memmap)
+                self.assertTrue(large.flags.c_contiguous)
                 large[:] = np.arange(3000).reshape(300, 10) / 7.0
                 large.flush()
                 np.testing.assert_array_equal(

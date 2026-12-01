@@ -70,16 +70,13 @@ from cosmo_features import (
 # This changes storage only, never the candidate count, dtype, or row order.
 _MATRIX_RAM_LIMIT_BYTES = 64 * 1024 * 1024
 _PREDICTION_BATCH_ROWS = 256
-_ACQUISITION_COPY_COLUMNS = 256
 
 
-def _bounded_empty(shape, dtype=float, order="C"):
-    if order not in ("C", "F"):
-        raise ValueError("Matrix order must be 'C' or 'F'.")
+def _bounded_empty(shape, dtype=float):
     dtype = np.dtype(dtype)
     n_bytes = int(np.prod(shape)) * dtype.itemsize
     if n_bytes <= _MATRIX_RAM_LIMIT_BYTES:
-        return np.empty(shape, dtype=dtype, order=order)
+        return np.empty(shape, dtype=dtype)
 
     scratch_dir = os.environ.get("COMPASS_SCRATCH_DIR") or tempfile.gettempdir()
     os.makedirs(scratch_dir, exist_ok=True)
@@ -101,35 +98,11 @@ def _bounded_empty(shape, dtype=float, order="C"):
             except OSError as exc:
                 if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
                     raise
-        return np.memmap(fh, mode="r+", dtype=dtype, shape=shape, order=order)
+        return np.memmap(fh, mode="r+", dtype=dtype, shape=shape)
 
 
 def _row_slice(X, start, stop):
     return X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
-
-
-def _stack_acquisition_features(X_observed, X_candidates):
-    """Keep the exact float32 training rows in column-major storage.
-
-    Tree fitting scans features across rows. Column-major storage keeps those
-    scans together on disk. The outer column loop confines mapped writes to
-    one column window; inner row tiles bound temporary DataFrame conversions.
-    Neither source matrix is modified, and no feature or row is removed.
-    """
-    shape = (len(X_observed) + len(X_candidates), X_candidates.shape[1])
-    combined = _bounded_empty(shape, dtype=np.float32, order="F")
-    for column in range(0, shape[1], _ACQUISITION_COPY_COLUMNS):
-        column_stop = min(column + _ACQUISITION_COPY_COLUMNS, shape[1])
-        for offset, block in ((0, X_observed), (len(X_observed), X_candidates)):
-            for start in range(0, len(block), _PREDICTION_BATCH_ROWS):
-                stop = min(start + _PREDICTION_BATCH_ROWS, len(block))
-                values = (block.iloc[start:stop, column:column_stop]
-                          if hasattr(block, "iloc")
-                          else block[start:stop, column:column_stop])
-                combined[offset + start:offset + stop, column:column_stop] = values
-    if isinstance(combined, np.memmap):
-        combined.flush()
-    return combined
 
 
 def _log_acquisition_phase(phase, shape):
@@ -1276,13 +1249,23 @@ class LFBOSSLAcquisition(LFBOAcquisition):
             pseudo_pos_w = pos_improve / max(pos_improve.mean(), 1e-6) * obs_pos_mean
             pseudo_w[pos_mask] = pseudo_w[pos_mask] * pseudo_pos_w
 
-        # Preserve sklearn's exact float32 values and original row order while
-        # keeping each feature contiguous for the tree splitter's column scans.
         _log_acquisition_phase(
             "acquisition_matrix_prepare",
             (len(X_observed) + len(X_candidates), X_candidates.shape[1]),
         )
-        X_combined = _stack_acquisition_features(X_observed, X_candidates)
+        # RandomForestClassifier already converts every feature to float32.
+        # Fill that exact representation directly, in the original row order,
+        # instead of making a full float64 stack and then a float32 copy.
+        X_combined = _bounded_empty(
+            (len(X_observed) + len(X_candidates), X_candidates.shape[1]),
+            dtype=np.float32,
+        )
+        for offset, block in ((0, X_observed), (len(X_observed), X_candidates)):
+            for start in range(0, len(block), _PREDICTION_BATCH_ROWS):
+                stop = min(start + _PREDICTION_BATCH_ROWS, len(block))
+                X_combined[offset + start:offset + stop] = _row_slice(block, start, stop)
+        if isinstance(X_combined, np.memmap):
+            X_combined.flush()
         y_combined = np.concatenate([labels, pseudo_labels])
         w_combined = np.concatenate([sample_weight, pseudo_w])
 

@@ -19,6 +19,12 @@ class RecommendPageTests(unittest.TestCase):
         self.refresh = patch.object(bo_runner, "refresh_status", side_effect=lambda s: s)
         self.refresh.start()
         self.addCleanup(self.refresh.stop)
+        self.recovery = patch.object(bo_runner, "resume_pending_cancellations")
+        self.recovery.start()
+        self.addCleanup(self.recovery.stop)
+        self.request = patch.object(bo_runner, "get_recommend_request", return_value=None)
+        self.request.start()
+        self.addCleanup(self.request.stop)
 
     def page(self):
         return AppTest.from_file(str(PAGE), default_timeout=10)
@@ -107,6 +113,100 @@ class RecommendPageTests(unittest.TestCase):
             self.assertTrue(app.button[0].disabled)
             app.run()
             start.assert_called_once()
+
+    def test_stop_button_targets_current_job_then_disables_until_terminal(self):
+        current = bo_runner.RunStatus(job_id="e" * 32, kind="recommend", running=True)
+        pending = bo_runner.RunStatus(job_id=current.job_id, kind="recommend", running=True,
+                                      cancel_requested=True, phase="Stopping calculation...")
+        with patch.object(bo_runner, "load_job", return_value=current), \
+             patch.object(bo_runner, "cancel_job", return_value=pending) as stop, \
+             patch.object(bo_runner, "start_recommend") as start:
+            app = self.page()
+            app.query_params["job"] = current.job_id
+            app.run()
+            app.button(key=f"stop_{current.job_id}").click().run()
+            self.assertFalse(app.exception)
+            stop.assert_called_once_with(current.job_id)
+            self.assertTrue(app.button(key=f"stop_{current.job_id}").disabled)
+            self.assertEqual(app.status[0].label, "Stopping calculation...")
+            pending.running = False
+            pending.cancelled = True
+            pending.phase = "Cancelled"
+            pending.finished_at = time.time()
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.status[0].label, "Calculation cancelled")
+            self.assertFalse(any(button.label == "Stop calculation" for button in app.button))
+            self.assertIsNone(app.session_state["rec_csv"])
+            start.assert_not_called()
+
+    def test_recovery_restores_saved_inputs_and_keeps_subsequent_form_edits(self):
+        current = bo_runner.RunStatus(job_id="f" * 32, kind="recommend", running=False,
+                                      cancelled=True, phase="Cancelled")
+        arguments = {"bo_linker": "CC", "bo_precursor": "[Au]", "bo_modulator": "P",
+                     "bo_batch_size": 7, "bo_surrogate": "rf_mi", "bo_acquisition": "lfbo_ssl",
+                     "bo_feasibility": True, "bo_observed_pairs": False, "bo_include_mlr": True}
+        with patch.object(bo_runner, "load_job", return_value=current), \
+             patch.object(bo_runner, "get_recommend_request", return_value=arguments), \
+             patch.object(bo_runner, "start_recommend") as start:
+            app = self.page()
+            app.query_params["job"] = current.job_id
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.text_input(key="rec_linker").value, "CC")
+            self.assertEqual(app.text_input(key="rec_precursor").value, "[Au]")
+            self.assertEqual(app.text_input(key="rec_modulator").value, "P")
+            self.assertEqual(app.slider(key="rec_batch_size").value, 7)
+            self.assertEqual(app.selectbox(key="rec_surrogate").value, "rf_mi")
+            self.assertEqual(app.selectbox(key="rec_acquisition").value, "lfbo_ssl")
+            self.assertTrue(app.checkbox(key="rec_feasibility").value)
+            self.assertFalse(app.checkbox(key="rec_observed_pairs").value)
+            self.assertTrue(app.checkbox(key="rec_include_mlr").value)
+            app.selectbox(key="rec_acquisition").set_value("lfbo").run()
+            self.assertEqual(app.selectbox(key="rec_acquisition").value, "lfbo")
+            start.assert_not_called()
+
+    def test_original_url_follows_valid_replacement_and_restores_lfbo(self):
+        original = bo_runner.RunStatus(job_id="1" * 32, kind="recommend", running=False,
+                                       cancelled=True, restarted_as="2" * 32)
+        replacement = bo_runner.RunStatus(job_id="2" * 32, kind="recommend", running=True)
+        statuses = {original.job_id: original, replacement.job_id: replacement}
+        arguments = {"bo_linker": "C", "bo_precursor": "[Au]", "bo_batch_size": 4,
+                     "bo_surrogate": "rf_mi", "bo_acquisition": "lfbo"}
+        with patch.object(bo_runner, "load_job", side_effect=statuses.get), \
+             patch.object(bo_runner, "get_recommend_request", return_value=arguments), \
+             patch.object(bo_runner, "start_recommend") as start:
+            app = self.page()
+            app.query_params["job"] = original.job_id
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.query_params["job"], [replacement.job_id])
+            self.assertEqual(app.session_state["rec_status"].job_id, replacement.job_id)
+            self.assertEqual(app.selectbox(key="rec_acquisition").value, "lfbo")
+            self.assertEqual(app.slider(key="rec_batch_size").value, 4)
+            self.assertTrue(app.button[0].disabled)
+            start.assert_not_called()
+
+    def test_invalid_or_cyclic_replacement_never_reruns_or_redirects(self):
+        original = bo_runner.RunStatus(job_id="3" * 32, kind="recommend", running=False,
+                                       cancelled=True, restarted_as="4" * 32)
+        for replacement in (
+            bo_runner.RunStatus(job_id="4" * 32, kind="retune"),
+            bo_runner.RunStatus(job_id="4" * 32, kind="recommend", running=False,
+                                cancelled=True, restarted_as=original.job_id),
+        ):
+            statuses = {original.job_id: original, replacement.job_id: replacement}
+            with self.subTest(kind=replacement.kind), \
+                 patch.object(bo_runner, "load_job", side_effect=statuses.get), \
+                 patch.object(bo_runner, "get_recommend_request", return_value={}), \
+                 patch.object(bo_runner, "start_recommend") as start:
+                app = self.page()
+                app.query_params["job"] = original.job_id
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertEqual(app.query_params["job"], [original.job_id])
+                self.assertEqual(app.status[0].label, "Calculation cancelled")
+                start.assert_not_called()
 
 
 if __name__ == "__main__":
