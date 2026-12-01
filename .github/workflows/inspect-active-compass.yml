@@ -32,4 +32,6 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           NO_COLOR: "1"
+          COMPASS_INSPECT_WORKFLOW_RUN: "46570758086"
+          COMPASS_INSPECT_WORKFLOW_ATTEMPT: "1"
         run: python3 scripts/inspect_active_compass.py

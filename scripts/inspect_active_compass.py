@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ APP = "mof-compass"
 MARKER = "COMPASS_ACTIVE_INSPECTION_V1 "
 
 
-def remote_probe():
+def remote_probe(role="production", owner=None):
     import json
     import math
     import os
@@ -24,12 +25,20 @@ def remote_probe():
     import time
     import urllib.request
 
-    phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}
+    phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_matrix_prepare", "acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready"}
     state_phases = {"Starting...", "Loading data...", "Done", "Failed"}
     errors = {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}
     models = {"rf_mi", "rf_cl_mi", "xgb_mi", "xgb_cl_mi", "rf_cl_only", "xgb_cl_only"}
     acquisitions = {"lfbo", "lfbo_ssl", "ei", "thompson", "consensus", "pi", "ucb", "random"}
-    root = Path("/data/checkpoints/jobs")
+    if role == "production" and owner is None:
+        if os.environ.get("COMPASS_REPAIR_SMOKE"): raise ValueError("unexpected_smoke_machine")
+        root = Path("/data/checkpoints/jobs")
+    elif role == "staging" and isinstance(owner, str) and re.fullmatch(r"[a-f0-9]{16}", owner):
+        if os.environ.get("COMPASS_REPAIR_SMOKE") != owner: raise ValueError("staging_owner_mismatch")
+        root = Path("/data/checkpoints/repair-smoke-jobs") / owner
+    else:
+        raise ValueError("invalid_inspection_role")
+    if root.parent.is_symlink(): raise ValueError("unsafe_job_root")
     hz = os.sysconf("SC_CLK_TCK")
 
     def number(value):
@@ -117,10 +126,12 @@ def remote_probe():
             for line in tokens(filename):
                 parts = line.split()
                 if len(parts) == 2 and parts[0] in {"usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "throttled_time"} and parts[1].isdecimal(): row["cgroup_cpu_" + parts[0]] = int(parts[1])
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=3) as response:
-                row["web_health"] = response.status == 200
-        except Exception: row["web_health"] = False
+        row["web_health_expected"] = role == "production"
+        if role == "production":
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=3) as response:
+                    row["web_health"] = response.status == 200
+            except Exception: row["web_health"] = False
         return row
 
     def job(path, index, now):
@@ -140,6 +151,14 @@ def remote_probe():
         if type(pid) is int and 0 < pid < 2**31: row["process"] = proc(pid, state.get("process_token"))
         markers = []
         for line in read(path / "output.log", 262144, tail=True).decode("utf-8", errors="replace").splitlines():
+            if line.startswith("[acquisition_labels] "):
+                values = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
+                if values.get("mode") == "lfbo_ssl":
+                    labels = {"mode": "lfbo_ssl"}
+                    for key in ("observed_rows", "positive_rows"):
+                        if re.fullmatch(r"[0-9]{1,10}", values.get(key, "")): labels[key] = int(values[key])
+                    if values.get("fallback_ei") in {"0", "1"}: labels["fallback_ei"] = int(values["fallback_ei"])
+                    row["acquisition_labels"] = labels
             if line.startswith("[recommend_resource] "):
                 fields = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
                 if fields.get("phase") not in phases: continue
@@ -191,22 +210,14 @@ def remote_probe():
         later = samples[1]["machine"].get(key)
         if (key.startswith("cpu_") and key.endswith("_seconds")) or key.endswith("_usec"):
             if number(value) and number(later) and later >= value: machine_delta[key] = round(later - value, 3)
-    return {"schema_version": 1, "job_records_scanned": len(candidates), "scan_truncated": scanned > 1000,
+    return {"schema_version": 1, "role": role, "job_records_scanned": len(candidates), "scan_truncated": scanned > 1000,
             "reported_jobs": len(selected), "samples": samples, "process_deltas": deltas, "machine_deltas": machine_delta}
 
 
-def main():
-    request = urllib.request.Request("https://api.machines.dev/v1/apps/" + APP + "/machines",
-        headers={"Authorization": "Bearer " + os.environ["FLY_API_TOKEN"]})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        machines = json.loads(response.read(4 * 1024 * 1024 + 1))
-    if not isinstance(machines, list): raise ValueError("invalid_machine_list")
-    targets = [m for m in machines if m.get("state") == "started" and not m.get("config", {}).get("metadata", {}).get("compass-repair-smoke") and any(v.get("path") == "/data" for v in m.get("config", {}).get("mounts", []))]
-    if len(targets) != 1: raise ValueError("production_selection_ambiguous")
-    machine = targets[0]
+def inspect_machine(machine, role="production", owner=None):
     machine_id = machine.get("id", "")
     if not re.fullmatch(r"[a-f0-9]{6,32}", machine_id): raise ValueError("invalid_machine_id")
-    program = inspect.getsource(remote_probe) + "\nimport json\nprint(" + repr(MARKER) + "+json.dumps(remote_probe(),sort_keys=True))\n"
+    program = inspect.getsource(remote_probe) + "\nimport json\nprint(" + repr(MARKER) + "+json.dumps(remote_probe(" + repr(role) + "," + repr(owner) + "),sort_keys=True))\n"
     command = ["flyctl", "ssh", "console", "-a", APP, "--machine", machine_id, "-q", "-C", "python -I -B -c " + shlex.quote(program)]
     result = subprocess.run(command, capture_output=True, timeout=120, check=False)
     if result.returncode: raise ValueError("ssh_failed")
@@ -214,6 +225,7 @@ def main():
     records = [line[len(MARKER):] for line in result.stdout.decode("utf-8", errors="replace").splitlines() if line.startswith(MARKER)]
     if len(records) != 1: raise ValueError("invalid_remote_response")
     report = json.loads(records[0])
+    if report.get("role") != role: raise ValueError("invalid_remote_response")
     guest = machine.get("config", {}).get("guest", {})
     report["machine_started"] = True
     report["machine_cpu_kind"] = guest.get("cpu_kind") if guest.get("cpu_kind") in {"shared", "performance"} else None
@@ -222,12 +234,52 @@ def main():
     print(json.dumps(report, sort_keys=True))
 
 
+def select_machines(machines, run_id=None, attempt="1"):
+    if not isinstance(machines, list): raise ValueError("invalid_machine_list")
+    production = [m for m in machines if m.get("state") == "started" and not m.get("config", {}).get("metadata", {}).get("compass-repair-smoke") and any(v.get("path") == "/data" for v in m.get("config", {}).get("mounts", []))]
+    if len(production) != 1: raise ValueError("production_selection_ambiguous")
+    selected = []
+    if run_id is not None:
+        if not re.fullmatch(r"[0-9]{1,20}", run_id) or not re.fullmatch(r"[0-9]{1,4}", attempt): raise ValueError("invalid_workflow_identity")
+        owner = hashlib.sha256((run_id + "-" + attempt).encode()).hexdigest()[:16]
+        staging = [m for m in machines if m.get("state") == "started" and m.get("config", {}).get("metadata", {}).get("compass-repair-smoke") == owner]
+        if len(staging) > 1: raise ValueError("staging_selection_ambiguous")
+        if staging:
+            config = staging[0].get("config", {})
+            if config.get("env", {}).get("COMPASS_REPAIR_SMOKE") != owner or not any(v.get("path") == "/data" for v in config.get("mounts", [])):
+                raise ValueError("staging_owner_mismatch")
+            selected.append((staging[0], "staging", owner))
+    selected.append((production[0], "production", None))
+    return selected
+
+
+def main():
+    request = urllib.request.Request("https://api.machines.dev/v1/apps/" + APP + "/machines",
+        headers={"Authorization": "Bearer " + os.environ["FLY_API_TOKEN"]})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        machines = json.loads(response.read(4 * 1024 * 1024 + 1))
+    run_id = os.environ.get("COMPASS_INSPECT_WORKFLOW_RUN")
+    selected = select_machines(machines, run_id, os.environ.get("COMPASS_INSPECT_WORKFLOW_ATTEMPT", "1"))
+    if run_id is not None and not any(role == "staging" for _, role, _ in selected):
+        print(json.dumps({"role": "staging", "status": "not_started_or_already_removed"}))
+    for machine, role, owner in selected:
+        if role == "production":
+            inspect_machine(machine, role, owner)
+        else:
+            try:
+                inspect_machine(machine, role, owner)
+            except Exception:
+                # A staging VM may finish and be removed during the probe.
+                # Production inspection must still run, with no raw exception.
+                print(json.dumps({"role": "staging", "status": "inspection_unavailable"}))
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:]: raise ValueError("invalid_arguments")
         main()
     except Exception as exc:
-        allowed = {"invalid_machine_list", "production_selection_ambiguous", "invalid_machine_id", "ssh_failed", "response_too_large", "invalid_remote_response", "invalid_arguments"}
+        allowed = {"invalid_machine_list", "production_selection_ambiguous", "staging_selection_ambiguous", "staging_owner_mismatch", "invalid_workflow_identity", "invalid_machine_id", "ssh_failed", "response_too_large", "invalid_remote_response", "invalid_arguments"}
         code = str(exc) if type(exc) is ValueError and str(exc) in allowed else "inspection_failed"
         print(json.dumps({"status": "failed", "code": code, "exception_type": type(exc).__name__ if type(exc).__name__ in {"ValueError", "TimeoutExpired", "HTTPError", "URLError", "KeyError", "OSError"} else "Exception"}))
         raise SystemExit(1)
