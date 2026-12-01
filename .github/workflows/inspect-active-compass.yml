@@ -2,7 +2,7 @@ name: Inspect active COMPASS job without changes
 
 on:
   push:
-    branches: [diagnostics/compass-active-job-20261130]
+    branches: [diagnostics/compass-lfbo-progress-20261130]
     paths:
       - .github/workflows/inspect-active-compass.yml
       - scripts/inspect_active_compass.py
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   inspect:
-    if: github.ref == 'refs/heads/diagnostics/compass-active-job-20261130'
+    if: github.ref == 'refs/heads/diagnostics/compass-lfbo-progress-20261130'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -32,6 +32,6 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           NO_COLOR: "1"
-          COMPASS_INSPECT_WORKFLOW_RUN: "46570758086"
+          COMPASS_INSPECT_WORKFLOW_RUN: "46572261994"
           COMPASS_INSPECT_WORKFLOW_ATTEMPT: "1"
         run: python3 scripts/inspect_active_compass.py
