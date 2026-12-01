@@ -1,0 +1,44 @@
+name: Validate acquisition on 4 GB
+
+on:
+  push:
+    branches: [diagnostics/compass-acquisition-4gb-20261130]
+    paths:
+      - scripts/compass-repair.json
+      - .github/workflows/validate-acquisition-memory.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-acquisition-4gb
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/diagnostics/compass-acquisition-4gb-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify guarded validation and cleanup
+        run: python3 scripts/deploy_compass.py --self-test
+      - name: Verify source reconciliation
+        run: python3 -m unittest discover -s tests -p test_public_repair_transform.py
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Replay the latest request on an isolated 4 GB machine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --smoke-only
+      - name: Remove temporary validation resources
+        if: always()
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --cleanup

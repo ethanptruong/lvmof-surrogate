@@ -54,5 +54,7 @@
     "bo_core.py"
   ],
   "smoke_timeout_seconds": 1200,
-  "smoke_only": true
+  "smoke_only": true,
+  "smoke_cpus": 4,
+  "smoke_memory_mb": 4096
 }
