@@ -74,8 +74,12 @@ def remote_inventory(request):
                     raise ValueError('curation_source_mismatch')
                 normalized = df['experiment_id'].astype('string').str.strip().str.upper()
                 hashed = normalized.map(lambda x: hashlib.sha256(x.encode()).hexdigest())
+                compact = normalized.map(lambda x: re.sub(r'[^A-Z0-9]', '', x))
+                compact_hashed = compact.map(lambda x: hashlib.sha256(x.encode()).hexdigest())
                 for correction in curation['corrections']:
                     chosen = hashed.eq(correction['normalized_id_sha256'])
+                    if int(chosen.sum()) == 0 and correction.get('alphanumeric_id_sha256'):
+                        chosen = compact_hashed.eq(correction['alphanumeric_id_sha256'])
                     if int(chosen.sum()) == 0:
                         raise ValueError('curation_record_missing')
                     if int(chosen.sum()) != 1:
@@ -209,7 +213,7 @@ def main():
     mounts = live[0].get('config',{}).get('mounts',[])
     if not any(m.get('path')=='/data' and m.get('volume')=='vol_491x968wyd7y8k5r' for m in mounts):
         raise RepairError('production_mount_changed')
-    curation = json.loads((Path(__file__).parent/'science-curation.json').read_text())
+    curation = None  # Record-level curation configuration stays private.
     result = ssh(live[0]['id'], remote_inventory, {'tag':tag,'curation':curation}, timeout=180)
     if result.get('status') != 'inventory_complete':
         print(json.dumps(result,sort_keys=True),flush=True)
