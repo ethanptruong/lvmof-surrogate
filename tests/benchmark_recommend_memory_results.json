@@ -1,0 +1,61 @@
+{
+  "environment": {
+    "python": "3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+    "platform": "Linux-6.18.57-x86_64-with-glibc2.41",
+    "packages": {
+      "numpy": "2.3.5",
+      "scipy": "1.17.0",
+      "scikit-learn": "1.8.0",
+      "joblib": "1.5.3",
+      "threadpoolctl": "3.6.0"
+    },
+    "cpu_count": 9,
+    "cpu_affinity_count": 9,
+    "benchmark_thread_limits": {
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "MKL_NUM_THREADS": "1"
+    }
+  },
+  "results": [
+    {
+      "mode": "full",
+      "train_shape": [256, 4096],
+      "pool_shape": [4096, 4096],
+      "selected_features": 256,
+      "trees": 100,
+      "seconds": [0.7374372669983131, 0.6644837420026306, 0.6676863720022084],
+      "median_seconds": 0.6676863720022084,
+      "baseline_peak_mib": 300.4921875,
+      "peak_mib": 556.41015625,
+      "incremental_peak_mib": 255.91796875,
+      "output_sha256": "291f25a77d59ce3242f9c628bdf009445e334132df2deefb235dc115282b8829"
+    },
+    {
+      "mode": "256",
+      "train_shape": [256, 4096],
+      "pool_shape": [4096, 4096],
+      "selected_features": 256,
+      "trees": 100,
+      "seconds": [0.5653143259987701, 0.579783793000388, 0.5304668940007105],
+      "median_seconds": 0.5653143259987701,
+      "baseline_peak_mib": 301.50390625,
+      "peak_mib": 317.39453125,
+      "incremental_peak_mib": 15.890625,
+      "output_sha256": "291f25a77d59ce3242f9c628bdf009445e334132df2deefb235dc115282b8829"
+    },
+    {
+      "mode": "1024",
+      "train_shape": [256, 4096],
+      "pool_shape": [4096, 4096],
+      "selected_features": 256,
+      "trees": 100,
+      "seconds": [0.6618116699974053, 0.6300819000025513, 0.6435711180020007],
+      "median_seconds": 0.6435711180020007,
+      "baseline_peak_mib": 300.90625,
+      "peak_mib": 376.69921875,
+      "incremental_peak_mib": 75.79296875,
+      "output_sha256": "291f25a77d59ce3242f9c628bdf009445e334132df2deefb235dc115282b8829"
+    }
+  ]
+}
