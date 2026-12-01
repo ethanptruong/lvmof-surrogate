@@ -126,6 +126,17 @@ class BackgroundJobTests(unittest.TestCase):
         self.assertNotIn("main", sys.modules)
         self.assertNotIn("torch", sys.modules)
 
+    def test_recommend_service_defaults_to_lfbo(self):
+        with patch.object(bo_runner, "start_job") as launch:
+            bo_runner.start_recommend(
+                linker_smiles="C", precursor_smiles="[Au]", modulator_smiles=None,
+                batch_size=3,
+            )
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0], "recommend")
+        self.assertEqual(launch.call_args.args[1]["bo_acquisition"], "lfbo")
+        self.assertIsNone(launch.call_args.args[1]["bo_batch_strategy"])
+
     def test_second_job_refused_before_scientific_work(self):
         first = bo_runner.start_job("simulate", {"_test_wait": True})
         first_dir = bo_runner.job_directory(first.job_id)

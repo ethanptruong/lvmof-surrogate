@@ -25,8 +25,7 @@ import streamlit as st  # noqa: E402
 from app.services import bo_runner, data_writer  # noqa: E402
 from app.ui.components import (page_header, render_recommendations_table,
                                 show_log_panel, smiles_input)  # noqa: E402
-from config import (BO_BATCH_SIZE, BO_DEFAULT_ACQUISITION,  # noqa: E402
-                    BO_DEFAULT_SURROGATE)
+from config import BO_BATCH_SIZE, BO_DEFAULT_SURROGATE  # noqa: E402
 
 st.set_page_config(page_title="Recommend \u00b7 COMPASS",
                    layout="wide")
@@ -111,11 +110,10 @@ with st.expander("Advanced Options", expanded=False):
         acquisition = st.selectbox(
             "Acquisition function",
             options=_acq_options,
-            index=_acq_options.index(BO_DEFAULT_ACQUISITION)
-                  if BO_DEFAULT_ACQUISITION in _acq_options else 0,
-            help="LFBO is the default and recovers Expected Improvement. "
-                 "lfbo_ssl pseudo-labels the candidate pool with the surrogate "
-                 "to boost the classifier when observed data is small.",
+            index=_acq_options.index(bo_runner.RECOMMEND_DEFAULT_ACQUISITION),
+            help="LFBO is the default and trains on observed experiments. "
+                 "LFBO-SSL also trains on surrogate-labeled candidates "
+                 "and requires more computation.",
         )
     with col_b:
         feasibility = st.checkbox(

@@ -89,6 +89,10 @@ class RecommendPageTests(unittest.TestCase):
         )
         with patch.object(bo_runner, "start_recommend", return_value=status) as start:
             app = self.page().run()
+            acquisition = next(item for item in app.selectbox
+                               if item.label == "Acquisition function")
+            self.assertEqual(acquisition.value, "lfbo")
+            self.assertIn("lfbo_ssl", acquisition.options)
             app.text_input(key="rec_linker").set_value("C")
             app.text_input(key="rec_precursor").set_value("[Au]")
             app.run()
@@ -98,6 +102,7 @@ class RecommendPageTests(unittest.TestCase):
             start.assert_called_once()
             self.assertEqual(start.call_args.kwargs["linker_smiles"], "C")
             self.assertEqual(start.call_args.kwargs["precursor_smiles"], "[Au]")
+            self.assertEqual(start.call_args.kwargs["acquisition"], "lfbo")
             self.assertEqual(app.query_params["job"], [status.job_id])
             self.assertTrue(app.button[0].disabled)
             app.run()

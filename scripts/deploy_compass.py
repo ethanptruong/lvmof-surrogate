@@ -97,7 +97,7 @@ def save_state(state):
 
 def load_manifest(path):
     plan = json.loads(path.read_bytes())
-    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb"}
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition"}
     if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
         raise RepairError("invalid_manifest")
     if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
@@ -118,6 +118,8 @@ def load_manifest(path):
         raise RepairError("invalid_smoke_timeout")
     if type(plan.get("smoke_only", False)) is not bool:
         raise RepairError("invalid_smoke_only")
+    if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or plan.get("smoke_only") is not True):
+        raise RepairError("invalid_replay_acquisition")
     cpus, memory = plan.get("smoke_cpus", 2), plan.get("smoke_memory_mb", 2048)
     if type(cpus) is not int or type(memory) is not int or (cpus, memory) not in {(2, 2048), (4, 4096)}:
         raise RepairError("unsupported_smoke_resources")
@@ -242,6 +244,33 @@ def remote_smoke(request):
     resource_seen, profile_size, last_sample = set(), 0, -30.0
     profile_pending = b""
     job = None
+    def prepare_replay(saved_request, replay_options):
+        arguments = saved_request.get("args")
+        if not isinstance(arguments, dict) or arguments.get("bo_acquisition") not in {"lfbo", "lfbo_ssl"}:
+            raise ValueError("source_request_acquisition_unsupported")
+        source_mode = arguments["bo_acquisition"]
+        replay_args = dict(arguments)
+        if "replay_acquisition" in replay_options:
+            if replay_options["replay_acquisition"] != "lfbo" or replay_options.get("smoke_only") is not True:
+                raise ValueError("invalid_replay_acquisition")
+            replay_args["bo_acquisition"] = "lfbo"
+        effective_mode = replay_args["bo_acquisition"]
+        return replay_args, {"source_acquisition": source_mode, "effective_acquisition": effective_mode,
+                             "acquisition_overridden": source_mode != effective_mode}
+
+    def require_classifier_route(smoke, expected_mode):
+        labels = smoke.get("acquisition_labels", {})
+        observed, positive = labels.get("observed_rows"), labels.get("positive_rows")
+        if expected_mode not in {"lfbo", "lfbo_ssl"} or labels.get("mode") != expected_mode or type(labels.get("fallback_ei")) is not int or labels["fallback_ei"] != 0 or type(observed) is not int or type(positive) is not int or not 0 < positive < observed:
+            raise ValueError("nondegenerate_acquisition_required")
+        sequence = [row["phase"] for row in smoke["resource_trace"]]
+        required = ["acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready"]
+        if expected_mode == "lfbo_ssl": required.insert(0, "acquisition_matrix_prepare")
+        cursor = -1
+        for phase in required:
+            try: cursor = sequence.index(phase, cursor + 1)
+            except ValueError: raise ValueError("acquisition_classifier_path_missing") from None
+
     def cpu_counters():
         import os
         from pathlib import Path
@@ -277,8 +306,8 @@ def remote_smoke(request):
         for line in lines[-400:]:
             if line.startswith("[acquisition_labels] "):
                 labels = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
-                if labels.get("mode") == "lfbo_ssl":
-                    safe_labels = {"mode": "lfbo_ssl"}
+                if labels.get("mode") in {"lfbo", "lfbo_ssl"}:
+                    safe_labels = {"mode": labels["mode"]}
                     for key in ("observed_rows", "positive_rows"):
                         value = labels.get(key, "")
                         if re.fullmatch(r"[0-9]{1,10}", value): safe_labels[key] = int(value)
@@ -379,7 +408,8 @@ def remote_smoke(request):
         os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + request["owner"]
         os.environ["COMPASS_PROFILE"] = "1"
         # Read the original request only inside the disposable snapshot copy.
-        # Every scientific argument is preserved; no fixture or model override.
+        # Preserve the saved arguments except an explicitly reviewed smoke-only
+        # acquisition override. Chemistry and all other settings stay private.
         original_jobs = Path("/data/checkpoints/jobs")
         if not original_jobs.is_dir() or original_jobs.is_symlink():
             raise ValueError("source_request_missing")
@@ -400,9 +430,8 @@ def remote_smoke(request):
                 if latest is None or stamp > latest[0]: latest = (stamp, saved)
         if latest is None: raise ValueError("source_request_missing")
         saved_request = latest[1]
-        replay_args = saved_request.get("args")
-        if not isinstance(replay_args, dict) or replay_args.get("bo_acquisition") != "lfbo_ssl":
-            raise ValueError("source_request_not_lfbo_ssl")
+        replay_args, replay_metadata = prepare_replay(saved_request, request)
+        result.update(replay_metadata)
         batch_size = replay_args.get("bo_batch_size")
         if type(batch_size) is not int or not 1 <= batch_size <= 10000:
             raise ValueError("source_request_invalid")
@@ -469,21 +498,13 @@ def remote_smoke(request):
         recovered.run()
         if recovered.exception or recovered.session_state["rec_csv"] != str(csv_path) or not any(item.value == "Recommendations" for item in recovered.subheader):
             raise ValueError("ui_recovery_failed")
-        labels = result.get("acquisition_labels", {})
-        if labels.get("mode") != "lfbo_ssl" or labels.get("fallback_ei") != 0 or not 0 < labels.get("positive_rows", 0) < labels.get("observed_rows", 0):
-            raise ValueError("nondegenerate_acquisition_required")
-        sequence = [row["phase"] for row in result["resource_trace"]]
-        required = ["acquisition_matrix_prepare", "acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready"]
-        cursor = -1
-        for phase in required:
-            try: cursor = sequence.index(phase, cursor + 1)
-            except ValueError: raise ValueError("acquisition_classifier_path_missing") from None
+        require_classifier_route(result, result["effective_acquisition"])
         result.update(ok=True, error_category=None, recommendations=batch_size, candidate_pool_rows=count,
                       ui_recovery=True, full_classifier_path=True)
         return result
     except Exception as exc:
         if type(exc).__name__ in exception_types: result["exception_type"] = type(exc).__name__
-        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_not_lfbo_ssl", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed"}
+        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed"}
         result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in known else "smoke_exception"
         return result
     finally:
@@ -764,18 +785,20 @@ def sanitize_smoke(smoke, paths):
         return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e15
     cpu_keys = {"vm_cpu_total_seconds", "vm_cpu_steal_seconds", "vm_cpu_iowait_seconds", "cpu_cgroup_usage_usec", "cpu_cgroup_nr_periods", "cpu_cgroup_nr_throttled", "cpu_cgroup_throttled_usec", "cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}
     cpu_flags = {"cpu_cgroup_throttle_available", "cpu_cgroup_quota_available", "cpu_cgroup_quota_unlimited"}
-    keys = {"ok", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} | cpu_keys | cpu_flags
+    keys = {"ok", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} | cpu_keys | cpu_flags
     safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
+    for key in ("source_acquisition", "effective_acquisition"):
+        if smoke.get(key) in {"lfbo", "lfbo_ssl"}: safe[key] = smoke[key]
     if smoke.get("resource_phase") in RESOURCE_PHASES: safe["resource_phase"] = smoke["resource_phase"]
     if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
     basenames = {Path(path).name for path in paths if path.endswith(".py")}
     if smoke.get("traceback_file") in basenames: safe["traceback_file"] = smoke["traceback_file"]
     safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Preparing surrogate...", "Preparing candidate search...", "Preparing search space...", "Preparing target chemistry...", "Finding similar chemistry...", "Preparing target features...", "Featurizing target chemistry...", "Preparing candidate sampling...", "Sampling candidate conditions...", "Preparing candidate features...", "Featurizing candidate pool...", "Computing acquisition values...", "Preparing acquisition training data...", "Training acquisition model...", "Scoring acquisition values...", "Selecting recommendation batch...", "Working...", "Done", "Failed"} else "Working..."
-    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_not_lfbo_ssl", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "smoke_exception"} else "unknown"
+    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "smoke_exception"} else "unknown"
     safe["resource_trace"] = []
     labels = smoke.get("acquisition_labels")
-    if isinstance(labels, dict) and labels.get("mode") == "lfbo_ssl":
-        safe["acquisition_labels"] = {"mode": "lfbo_ssl"}
+    if isinstance(labels, dict) and labels.get("mode") in {"lfbo", "lfbo_ssl"}:
+        safe["acquisition_labels"] = {"mode": labels["mode"]}
         for key in ("observed_rows", "positive_rows"):
             if type(labels.get(key)) is int and 0 <= labels[key] < 10**10:
                 safe["acquisition_labels"][key] = labels[key]
@@ -806,6 +829,8 @@ def sanitize_smoke(smoke, paths):
 def deploy(plan, *, smoke_only=False):
     global STAGE
     smoke_only = smoke_only or plan.get("smoke_only", False)
+    if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or plan.get("smoke_only") is not True or not smoke_only):
+        raise RepairError("invalid_replay_acquisition")
     if not plan["enabled"]:
         emit("deployment_disabled"); return
     run_id = os.environ["GITHUB_RUN_ID"] + "-" + os.environ.get("GITHUB_RUN_ATTEMPT", "1")
@@ -865,7 +890,9 @@ def deploy(plan, *, smoke_only=False):
         timeout = plan.get("smoke_timeout_seconds", 1200)
         if type(timeout) is not int or not 60 <= timeout <= 1800: raise RepairError("invalid_smoke_timeout")
         try:
-            smoke = ssh(staged["id"], remote_smoke, {"owner": owner, "timeout_seconds": timeout, "source_paths": paths}, timeout=timeout + 240)
+            smoke_request = {"owner": owner, "timeout_seconds": timeout, "source_paths": paths, "smoke_only": smoke_only}
+            if "replay_acquisition" in plan: smoke_request["replay_acquisition"] = plan["replay_acquisition"]
+            smoke = ssh(staged["id"], remote_smoke, smoke_request, timeout=timeout + 240)
         except Exception:
             report_smoke_exit(staged["id"])
             raise
@@ -909,6 +936,54 @@ def self_test():
     from unittest.mock import patch
 
     class RepairTests(unittest.TestCase):
+        def test_replay_override_preserves_every_other_argument(self):
+            import ast
+            tree = ast.parse(inspect.getsource(remote_smoke))
+            function = next(node for node in tree.body[0].body if isinstance(node, ast.FunctionDef) and node.name == "prepare_replay")
+            namespace = {}
+            exec(compile(ast.Module(body=[function], type_ignores=[]), "<replay-test>", "exec"), namespace)
+            saved = {"args": {"bo_acquisition": "lfbo_ssl", "bo_linker": "PRIVATE_TEST_CHEMISTRY", "bo_surrogate": "rf_cl_mi", "bo_batch_size": 3, "extra_settings": [1, 2]}}
+            expected = copy.deepcopy(saved["args"]); expected["bo_acquisition"] = "lfbo"
+            replay, metadata = namespace["prepare_replay"](saved, {"replay_acquisition": "lfbo", "smoke_only": True})
+            self.assertEqual(replay, expected)
+            self.assertEqual(saved["args"]["bo_acquisition"], "lfbo_ssl")
+            self.assertEqual(metadata, {"source_acquisition": "lfbo_ssl", "effective_acquisition": "lfbo", "acquisition_overridden": True})
+            self.assertEqual(namespace["prepare_replay"](saved, {})[0], saved["args"])
+            with self.assertRaisesRegex(ValueError, "invalid_replay_acquisition"):
+                namespace["prepare_replay"](saved, {"replay_acquisition": "lfbo", "smoke_only": False})
+
+        def test_lfbo_and_ssl_classifier_gates_reject_fallback_and_missing_stages(self):
+            import ast
+            tree = ast.parse(inspect.getsource(remote_smoke))
+            function = next(node for node in tree.body[0].body if isinstance(node, ast.FunctionDef) and node.name == "require_classifier_route")
+            namespace = {}
+            exec(compile(ast.Module(body=[function], type_ignores=[]), "<classifier-route-test>", "exec"), namespace)
+            check = namespace["require_classifier_route"]
+            smoke = {"acquisition_labels": {"mode": "lfbo", "observed_rows": 775, "positive_rows": 100, "fallback_ei": 0}, "resource_trace": [{"phase": phase} for phase in ("acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready")]}
+            check(smoke, "lfbo")
+            for replacement in ({"fallback_ei": 1}, {"positive_rows": 0}, {"positive_rows": 775}, {"mode": "lfbo_ssl"}):
+                with self.assertRaisesRegex(ValueError, "nondegenerate_acquisition_required"):
+                    check({**smoke, "acquisition_labels": {**smoke["acquisition_labels"], **replacement}}, "lfbo")
+            with self.assertRaisesRegex(ValueError, "acquisition_classifier_path_missing"):
+                check({**smoke, "resource_trace": smoke["resource_trace"][1:]}, "lfbo")
+            ssl = {**smoke, "acquisition_labels": {**smoke["acquisition_labels"], "mode": "lfbo_ssl"}}
+            with self.assertRaisesRegex(ValueError, "acquisition_classifier_path_missing"): check(ssl, "lfbo_ssl")
+            ssl["resource_trace"] = [{"phase": "acquisition_matrix_prepare"}] + ssl["resource_trace"]
+            check(ssl, "lfbo_ssl")
+
+        def test_replay_mode_is_smoke_only_and_reported_without_private_data(self):
+            plan = {"schema_version": 2, "enabled": True, "baseline_commit": "a" * 40, "paths": ["main.py"], "changed_paths": ["main.py"], "smoke_only": True, "replay_acquisition": "lfbo"}
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "plan.json"; path.write_text(json.dumps(plan))
+                self.assertEqual(load_manifest(path)["replay_acquisition"], "lfbo")
+                for change in ({"smoke_only": False}, {"replay_acquisition": "lfbo_ssl"}, {"replay_acquisition": None}, {"replay_acquisition": True}):
+                    path.write_text(json.dumps({**plan, **change}))
+                    with self.assertRaisesRegex(RepairError, "invalid_replay_acquisition"): load_manifest(path)
+            report = sanitize_smoke({"source_acquisition": "lfbo_ssl", "effective_acquisition": "lfbo", "acquisition_overridden": True, "args": {"smiles": "PRIVATE"}, "acquisition_labels": {"mode": "lfbo", "observed_rows": 775, "positive_rows": 100, "fallback_ei": 0, "tau": "PRIVATE", "gamma": "PRIVATE"}}, ["main.py"])
+            self.assertEqual(report["effective_acquisition"], "lfbo")
+            self.assertEqual(report["acquisition_labels"]["mode"], "lfbo")
+            self.assertNotIn("PRIVATE", json.dumps(report))
+
         def test_smoke_only_is_a_strict_plan_boolean(self):
             plan = {"schema_version": 2, "enabled": True, "baseline_commit": "a" * 40,
                     "paths": ["main.py"], "changed_paths": ["main.py"], "smoke_only": True}

@@ -50,9 +50,13 @@
     "smiles_cache.py"
   ],
   "changed_paths": [
+    "app/pages/2_Recommend.py",
     "app/services/bo_runner.py",
     "bo_core.py"
   ],
   "smoke_timeout_seconds": 1200,
-  "smoke_only": true
+  "smoke_only": true,
+  "replay_acquisition": "lfbo",
+  "smoke_cpus": 2,
+  "smoke_memory_mb": 2048
 }

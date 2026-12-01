@@ -25,6 +25,8 @@ from config import (BO_BATCH_SIZE, BO_DEFAULT_ACQUISITION,
                     BO_DEFAULT_SURROGATE, BO_N_ITERATIONS)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# Website recommendations have a separate default from CLI simulations/evaluation.
+RECOMMEND_DEFAULT_ACQUISITION = "lfbo"
 MAX_LOG_BYTES = 64 * 1024
 MAX_LOG_LINES = 400
 START_GRACE_SECONDS = 30
@@ -371,7 +373,7 @@ def start_recommend(
     modulator_smiles: Optional[str],
     batch_size: int,
     surrogate: str = BO_DEFAULT_SURROGATE,
-    acquisition: str = BO_DEFAULT_ACQUISITION,
+    acquisition: str = RECOMMEND_DEFAULT_ACQUISITION,
     batch_strategy: Optional[str] = None,
     feasibility: bool = False,
     observed_pairs: bool = False,
