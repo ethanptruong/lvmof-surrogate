@@ -76,8 +76,12 @@ def remote_inventory(request):
                 hashed = normalized.map(lambda x: hashlib.sha256(x.encode()).hexdigest())
                 for correction in curation['corrections']:
                     chosen = hashed.eq(correction['normalized_id_sha256'])
-                    if int(chosen.sum()) != 1 or float(df.loc[chosen,'pxrd_score'].iloc[0]) != correction['expected_before']:
-                        raise ValueError('curation_record_mismatch')
+                    if int(chosen.sum()) == 0:
+                        raise ValueError('curation_record_missing')
+                    if int(chosen.sum()) != 1:
+                        raise ValueError('curation_record_ambiguous')
+                    if float(df.loc[chosen,'pxrd_score'].iloc[0]) != correction['expected_before']:
+                        raise ValueError('curation_record_prior_score_differs')
                     corrected.loc[chosen,'pxrd_score'] = correction['after']
                     applied.append({'experiment_id':str(normalized[chosen].iloc[0]), **correction})
                 curated = destination / 'curated-input.xlsx'
@@ -192,7 +196,7 @@ def remote_inventory(request):
             os.chmod(manifest,0o600)
         return result
     except Exception as exc:
-        allowed = {'invalid_inventory_tag', 'curation_record_mismatch', 'curated_readback_failed', 'invalid_data_mount', 'frozen_input_conflict', 'workbook_size', 'source_changed', 'curated_input_conflict', 'freeze_readback_failed', 'curation_source_mismatch'}
+        allowed = {'invalid_inventory_tag', 'curation_record_mismatch', 'curation_record_missing', 'curation_record_ambiguous', 'curation_record_prior_score_differs', 'curated_readback_failed', 'invalid_data_mount', 'frozen_input_conflict', 'workbook_size', 'source_changed', 'curated_input_conflict', 'freeze_readback_failed', 'curation_source_mismatch'}
         code = str(exc) if isinstance(exc, ValueError) and str(exc) in allowed else type(exc).__name__
         return {'schema':1,'status':'inventory_failed','error_code':code}
 
