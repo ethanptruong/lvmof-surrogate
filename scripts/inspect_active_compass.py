@@ -71,6 +71,25 @@ def remote_probe(role="production", owner=None):
     def tokens(path):
         return read(path).decode("ascii", errors="replace").splitlines()
 
+    def final_acquisition(state):
+        # Only terminal method names leave the machine. Thresholds, scores,
+        # chemistry, paths, and every other metadata field stay private.
+        result = state.get("result")
+        meta = result.get("meta") if isinstance(result, dict) else None
+        fallback = meta.get("acq_fallback") if isinstance(meta, dict) else None
+        if not isinstance(fallback, dict): return {"available": False}
+        primary, final = fallback.get("primary"), fallback.get("final")
+        chain = fallback.get("chain")
+        if not isinstance(primary, str) or primary not in acquisitions or not isinstance(final, str) or final not in acquisitions or type(fallback.get("triggered")) is not bool or not isinstance(chain, list) or not 1 <= len(chain) <= 8:
+            return {"available": False}
+        names = []
+        for item in chain:
+            name = item.get("name") if isinstance(item, dict) else None
+            if not isinstance(name, str) or name not in acquisitions: return {"available": False}
+            names.append(name)
+        return {"available": True, "requested": primary, "final": final,
+                "triggered": fallback["triggered"], "chain": names}
+
     def proc(pid, expected_token=None):
         row = {"pid": pid, "alive": False, "identity_matches": False}
         try:
@@ -153,8 +172,8 @@ def remote_probe(role="production", owner=None):
         for line in read(path / "output.log", 262144, tail=True).decode("utf-8", errors="replace").splitlines():
             if line.startswith("[acquisition_labels] "):
                 values = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
-                if values.get("mode") == "lfbo_ssl":
-                    labels = {"mode": "lfbo_ssl"}
+                if values.get("mode") in {"lfbo", "lfbo_ssl"}:
+                    labels = {"mode": values["mode"]}
                     for key in ("observed_rows", "positive_rows"):
                         if re.fullmatch(r"[0-9]{1,10}", values.get(key, "")): labels[key] = int(values[key])
                     if values.get("fallback_ei") in {"0", "1"}: labels["fallback_ei"] = int(values["fallback_ei"])
@@ -192,13 +211,66 @@ def remote_probe(role="production", owner=None):
     selected = [item[2] for item in candidates[:8]]
     samples = []
     start = time.monotonic()
-    for iteration in range(2):
-        if iteration: time.sleep(15)
-        now = time.time()
-        samples.append({"elapsed_seconds": round(time.monotonic() - start, 3), "machine": machine(),
-                        "jobs": [job(path, index, now) for index, path in enumerate(selected)]})
+    terminal_watch = None
+    if role == "staging":
+        # The owner directory belongs to exactly one smoke run. Never switch
+        # targets after choosing its sole job, and never watch production.
+        if len(selected) > 1:
+            terminal_watch = {"status": "ambiguous_job", "captured": False}
+        else:
+            watched = selected[0] if selected else None
+            deadline = start + 900
+            next_sample = start
+            while time.monotonic() < deadline:
+                if watched is None and root.is_dir() and not root.is_symlink():
+                    entries = []
+                    with os.scandir(root) as directory_entries:
+                        for count, entry in enumerate(directory_entries, 1):
+                            if count > 1000:
+                                terminal_watch = {"status": "scan_limit", "captured": False}; break
+                            if re.fullmatch(r"[a-f0-9]{32}", entry.name) and entry.is_dir(follow_symlinks=False):
+                                entries.append(entry)
+                                if len(entries) > 1: break
+                    if terminal_watch is not None: break
+                    if len(entries) > 1:
+                        terminal_watch = {"status": "ambiguous_job", "captured": False}; break
+                    if entries:
+                        watched = Path(entries[0].path)
+                        selected = [watched]
+                if watched is not None:
+                    state = record(watched / "status.json")
+                    if state.get("running") is False:
+                        terminal_watch = {"status": "terminal", "captured": True,
+                            "waited_seconds": round(time.monotonic() - start, 3),
+                            "has_error": bool(state.get("error")),
+                            "has_result": state.get("result") is not None,
+                            "acquisition": final_acquisition(state)}
+                        if type(state.get("exit_code")) is int: terminal_watch["exit_code"] = state["exit_code"]
+                        break
+                now = time.monotonic()
+                if now >= next_sample:
+                    wall = time.time()
+                    samples.append({"elapsed_seconds": round(now - start, 3), "machine": machine(),
+                                    "jobs": [job(path, index, wall) for index, path in enumerate(selected)]})
+                    # Preserve the first two and the six most recent samples.
+                    if len(samples) > 8: samples.pop(2)
+                    next_sample = now + 15
+                time.sleep(1.5)
+            if terminal_watch is None:
+                terminal_watch = {"status": "timeout", "captured": False,
+                                  "waited_seconds": round(time.monotonic() - start, 3)}
+    else:
+        for iteration in range(2):
+            if iteration: time.sleep(15)
+            now = time.time()
+            samples.append({"elapsed_seconds": round(time.monotonic() - start, 3), "machine": machine(),
+                            "jobs": [job(path, index, now) for index, path in enumerate(selected)]})
+    # A job already complete on arrival returns its final method immediately.
+    # No extra sleep, process inspection, or log read delays that capture.
+    first = samples[0] if samples else {"elapsed_seconds": 0, "machine": {}, "jobs": []}
+    last = samples[-1] if samples else first
     deltas = []
-    for before, after in zip(samples[0]["jobs"], samples[1]["jobs"]):
+    for before, after in zip(first["jobs"], last["jobs"]):
         one, two = before.get("process", {}), after.get("process", {})
         row = {"job_index": before["job_index"], "same_live_process": one.get("identity_matches") is True and two.get("identity_matches") is True and one.get("pid") == two.get("pid")}
         if row["same_live_process"]:
@@ -206,12 +278,14 @@ def remote_probe(role="production", owner=None):
                 if number(one.get(key)) and number(two.get(key)) and two[key] >= one[key]: row[key] = round(two[key] - one[key], 3)
         deltas.append(row)
     machine_delta = {}
-    for key, value in samples[0]["machine"].items():
-        later = samples[1]["machine"].get(key)
+    for key, value in first["machine"].items():
+        later = last["machine"].get(key)
         if (key.startswith("cpu_") and key.endswith("_seconds")) or key.endswith("_usec"):
             if number(value) and number(later) and later >= value: machine_delta[key] = round(later - value, 3)
     return {"schema_version": 1, "role": role, "job_records_scanned": len(candidates), "scan_truncated": scanned > 1000,
-            "reported_jobs": len(selected), "samples": samples, "process_deltas": deltas, "machine_deltas": machine_delta}
+            "reported_jobs": len(selected), "samples": samples, "process_deltas": deltas, "machine_deltas": machine_delta,
+            "delta_interval_seconds": round(last["elapsed_seconds"] - first["elapsed_seconds"], 3),
+            "terminal_watch": terminal_watch}
 
 
 def inspect_machine(machine, role="production", owner=None):
@@ -219,11 +293,11 @@ def inspect_machine(machine, role="production", owner=None):
     if not re.fullmatch(r"[a-f0-9]{6,32}", machine_id): raise ValueError("invalid_machine_id")
     program = inspect.getsource(remote_probe) + "\nimport json\nprint(" + repr(MARKER) + "+json.dumps(remote_probe(" + repr(role) + "," + repr(owner) + "),sort_keys=True))\n"
     command = ["flyctl", "ssh", "console", "-a", APP, "--machine", machine_id, "-q", "-C", "python -I -B -c " + shlex.quote(program)]
-    result = subprocess.run(command, capture_output=True, timeout=120, check=False)
-    if result.returncode: raise ValueError("ssh_failed")
+    result = subprocess.run(command, capture_output=True, timeout=960 if role == "staging" else 120, check=False)
     if len(result.stdout) > 1024 * 1024: raise ValueError("response_too_large")
     records = [line[len(MARKER):] for line in result.stdout.decode("utf-8", errors="replace").splitlines() if line.startswith(MARKER)]
-    if len(records) != 1: raise ValueError("invalid_remote_response")
+    if len(records) != 1:
+        raise ValueError("ssh_failed" if result.returncode else "invalid_remote_response")
     report = json.loads(records[0])
     if report.get("role") != role: raise ValueError("invalid_remote_response")
     guest = machine.get("config", {}).get("guest", {})
