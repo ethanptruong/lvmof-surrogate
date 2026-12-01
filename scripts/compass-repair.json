@@ -62,5 +62,5 @@
     "featurization.py",
     "main.py"
   ],
-  "smoke_timeout_seconds": 1200
+  "smoke_timeout_seconds": 300
 }

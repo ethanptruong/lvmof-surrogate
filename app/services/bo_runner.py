@@ -199,6 +199,25 @@ def _resolve_batch_strategy(args: argparse.Namespace) -> None:
 # Map characteristic substrings printed by _run_recommend → friendly phases.
 # These are best-effort heuristics; the runner falls back to "Working..."
 # when none match.
+_RESOURCE_PHASES: dict[str, str] = {
+    "load_features": "Loading features...",
+    "features_ready": "Preparing surrogate...",
+    "fit_surrogate": "Fitting surrogate...",
+    "surrogate_ready": "Preparing candidate search...",
+    "catalog_ready": "Preparing search space...",
+    "search_space_ready": "Preparing target chemistry...",
+    "neighborhood_select": "Finding similar chemistry...",
+    "neighborhood_ready": "Preparing target features...",
+    "target_features": "Featurizing target chemistry...",
+    "target_features_ready": "Preparing candidate sampling...",
+    "sample_candidates": "Sampling candidate conditions...",
+    "candidates_ready": "Preparing candidate features...",
+    "candidate_featurization": "Featurizing candidate pool...",
+    "candidate_features_ready": "Scoring candidates...",
+    "surrogate_predictions_ready": "Computing acquisition values...",
+    "acquisition_ready": "Selecting recommendation batch...",
+}
+
 _PHASE_PATTERNS: list[tuple[str, str]] = [
     ("[features]",                  "Loading features..."),
     ("Featurizing from data file",  "Featurizing dataset..."),
@@ -216,6 +235,12 @@ _PHASE_PATTERNS: list[tuple[str, str]] = [
 
 
 def _phase_from_line(line: str) -> Optional[str]:
+    if line.startswith("[recommend_resource] "):
+        marker = re.search(r"(?:^|\s)phase=([a-z_]+)(?=\s|$)", line)
+        if marker:
+            # New phases must not leave an earlier feature-loading label up.
+            return _RESOURCE_PHASES.get(marker.group(1), "Working...")
+        return None
     for needle, phase in _PHASE_PATTERNS:
         if needle in line:
             return phase

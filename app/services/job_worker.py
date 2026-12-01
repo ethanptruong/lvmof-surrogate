@@ -6,6 +6,7 @@ the existing feature caches and recommendation history from concurrent runs.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import math
 from numbers import Integral, Real
 import os
@@ -23,6 +24,36 @@ from app.services.bo_runner import (
 )
 
 MAX_DISK_LOG_BYTES = 8 * 1024 * 1024
+PROFILE_INTERVAL_SECONDS = 60
+
+
+@contextmanager
+def _profile_job(directory: Path):
+    """Collect private Python stacks only for an explicitly profiled smoke.
+
+    Neither source lines nor local values are collected by faulthandler.
+    Raw frame paths stay in this separate file, outside the UI run log.
+    """
+    if os.environ.get("COMPASS_PROFILE") != "1":
+        yield
+        return
+    import faulthandler
+    import signal
+
+    with ExitStack() as cleanup:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(directory / "profile.log", flags, 0o600)
+        profile = cleanup.enter_context(os.fdopen(fd, "ab", buffering=0))
+        if hasattr(signal, "SIGUSR1"):
+            faulthandler.register(signal.SIGUSR1, file=profile, all_threads=True, chain=False)
+            cleanup.callback(faulthandler.unregister, signal.SIGUSR1)
+        faulthandler.dump_traceback_later(
+            PROFILE_INTERVAL_SECONDS, repeat=True, file=profile, exit=False,
+        )
+        cleanup.callback(faulthandler.cancel_dump_traceback_later)
+        print(f"[worker_profile] enabled=1 interval_seconds={PROFILE_INTERVAL_SECONDS}", flush=True)
+        yield
 
 
 def _finite_metadata(value):
@@ -140,17 +171,21 @@ def _run_locked_job(job_id: str, executor=None) -> int:
                 state["heartbeat_at"] = time.time()
                 _atomic_write_json(state_path, state)
             _trim_log(directory / "output.log")
+            if os.environ.get("COMPASS_PROFILE") == "1":
+                _trim_log(directory / "profile.log")
 
     pulse = threading.Thread(target=heartbeat, daemon=True)
     pulse.start()
     code = 0
     lock = FileLock(str(jobs_dir() / "compute.lock"), timeout=0)
+    profile_context = ExitStack()
     try:
         with lock:
             with state_lock:
                 state["phase"] = "Loading data..."
                 _atomic_write_json(state_path, state)
             print(f"[worker] Started {request['kind']} job {job_id}", flush=True)
+            profile_context.enter_context(_profile_job(directory))
             result = (executor or _execute)(request["kind"], request["args"])
             if request["kind"] == "recommend" and isinstance(result, dict) and "meta" in result:
                 result = {**result, "meta": _finite_metadata(result["meta"])}
@@ -173,12 +208,17 @@ def _run_locked_job(job_id: str, executor=None) -> int:
             state.update(result=None, phase="Failed", error=f"{type(exc).__name__}: {exc}")
         traceback.print_exc()
     finally:
-        stopped.set()
-        pulse.join(timeout=3.0)
-        with state_lock:
-            state.update(running=False, finished_at=time.time(), exit_code=code)
-            _atomic_write_json(state_path, state)
-        _trim_log(directory / "output.log")
+        try:
+            stopped.set()
+            pulse.join(timeout=3.0)
+            with state_lock:
+                state.update(running=False, finished_at=time.time(), exit_code=code)
+                _atomic_write_json(state_path, state)
+            _trim_log(directory / "output.log")
+        finally:
+            # Keep the sampling signal installed until the terminal state is
+            # durable, so a final smoke sample cannot interrupt publication.
+            profile_context.close()
     return code
 
 

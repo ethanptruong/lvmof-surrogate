@@ -1820,6 +1820,7 @@ def _run_recommend(args):
             "checkpoints/features.pkl, then run `python main.py`."
         )
 
+    _log_recommend_phase("catalog_ready")
     X_names  = list(X_names)
     X_groups = list(X_groups)
 
@@ -1844,6 +1845,7 @@ def _run_recommend(args):
         linker_umol_bounds=BO_LINKER_UMOL_BOUNDS,
         total_volume_ml=TOTAL_VOLUME_ML,
     )
+    _log_recommend_phase("search_space_ready")
 
     # -- Chemistry template + trust region logic ---
     # Chemistry template: find the nearest-neighbor row in the dataset whenever
@@ -1888,6 +1890,7 @@ def _run_recommend(args):
                 print(f"  [Chemistry] Fixed metal/linker ratio = {fixed_ratio:.4g} "
                       f"(from SMILES phosphine counts)")
 
+        _log_recommend_phase("neighborhood_select")
         selector = NeighborhoodTemplateSelector(
             df_train=df_merged[mask],
             X_cv=X_cv,
@@ -1902,6 +1905,7 @@ def _run_recommend(args):
             search_bounds=search_space.bounds,
             target_modulator_smiles=modulator_str,
         )
+        _log_recommend_phase("neighborhood_ready")
 
         # -- Scope acquisition to the chemistry neighborhood ---
         # When both precursor + linker are provided, the user is asking
@@ -2103,6 +2107,7 @@ def _run_recommend(args):
     #   - Required cache entries (df_inventory, fitted_vt) are absent (older cache)
     template_row = None
     used_refeat  = False
+    _log_recommend_phase("target_features")
     if (args.bo_precursor is not None and args.bo_linker is not None):
         _ck_features = _load(FEATURES_CKPT) or {}
         _df_inventory = _ck_features.get("df_inventory")
@@ -2170,6 +2175,7 @@ def _run_recommend(args):
             template_row = np.nanmedian(X_cv, axis=0)
             print("  [Template] Using dataset-median template (no chemistry SMILES provided).")
 
+    _log_recommend_phase("target_features_ready")
     # -- Resolve fixed metal/linker ratio (when not a BO parameter) ---
     # Fallback chain: explicit SMILES → ref row SMILES → ref row data → median
     if not args.bo_include_mlr and fixed_ratio is None:
@@ -2195,6 +2201,7 @@ def _run_recommend(args):
                   f"(dataset median)")
 
     # 5. Generate candidates (within trust region if active)
+    _log_recommend_phase("sample_candidates")
     candidates = search_space.generate_lhs_candidates(
         seed=RANDOM_STATE + iteration,
         override_bounds=override_bounds,
@@ -2275,6 +2282,8 @@ def _run_recommend(args):
         cosmo_mixer=cosmo_mixer,
         total_volume_ml=TOTAL_VOLUME_ML,
     )
+    _log_recommend_phase("candidates_ready")
+    _log_recommend_phase("candidate_featurization")
     X_candidates = featurizer.featurize(candidates)
     _log_recommend_phase("candidate_features_ready", X_candidates)
 

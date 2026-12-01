@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKER = "COMPASS_REPAIR_V1 "
 STAGE = "initialization"
 OWNER_KEY = "compass-repair-smoke"
+RESOURCE_PHASES = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}
+DEPENDENCY_FRAME = r"(?:morfeus|sklearn|scipy|numpy|torch|transformers|requests|urllib3|rdkit|pandas|mendeleev|sqlalchemy)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.py"
 
 
 class RepairError(Exception):
@@ -41,10 +44,20 @@ def emit(status, **fields):
 
 
 def capture(command, *, input_bytes=None, timeout=60, cwd=None):
-    result = subprocess.run(command, input=input_bytes, capture_output=True,
-                            timeout=timeout, cwd=cwd, check=False)
+    contexts = {("flyctl", "auth", "docker"): "registry_auth", ("docker", "pull"): "image_pull", ("docker", "run"): "image_probe", ("git", "ls-tree"): "public_baseline_inventory", ("git", "show"): "public_baseline_read", ("docker", "build"): "image_build", ("docker", "push"): "image_push", ("docker", "image", "inspect"): "image_digest", ("flyctl", "ssh", "console"): "remote_python"}
+    context = next((name for prefix, name in contexts.items() if tuple(command[:len(prefix)]) == prefix), "unknown")
+    try:
+        result = subprocess.run(command, input=input_bytes, capture_output=True,
+                                timeout=timeout, cwd=cwd, check=False)
+    except subprocess.TimeoutExpired:
+        emit("command_timeout", context=context, timeout_seconds=timeout)
+        raise RepairError("command_" + context + "_timeout") from None
+    except OSError:
+        emit("command_unavailable", context=context)
+        raise RepairError("command_" + context + "_unavailable") from None
     if result.returncode:
-        raise RepairError("command_failed")
+        emit("command_failed", context=context, exit_code=result.returncode)
+        raise RepairError("command_" + context + "_failed")
     if len(result.stdout) > 8 * 1024 * 1024:
         raise RepairError("command_output_too_large")
     return result.stdout
@@ -147,6 +160,7 @@ def remote_smoke(request):
     import ast
     import csv
     import gc
+    import importlib.util
     import json
     import math
     import os
@@ -154,6 +168,7 @@ def remote_smoke(request):
     import re
     import resource
     import shutil
+    import signal
     import subprocess
     import sys
     import time
@@ -165,30 +180,83 @@ def remote_smoke(request):
     log_fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.dup2(log_fd, 1); os.dup2(log_fd, 2); os.close(log_fd)
     result = {"ok": False, "phase": "Starting...", "error_category": "smoke_failed", "fixture_selected": False}
-    start = time.monotonic()
+    start = time.monotonic(); wall_start = time.time()
     initial_free = os.statvfs("/tmp").f_bavail * os.statvfs("/tmp").f_frsize
     minimum_free = initial_free
-    resource_phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}
+    resource_phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}
     exception_types = {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}
     source_paths = set(request.get("source_paths", []))
+    result.update(resource_trace=[], worker_samples=[], stack_samples=[])
+    resource_seen, profile_size, last_sample = set(), 0, -30.0
+    job = None
     def diagnose(lines):
         for line in lines[-400:]:
             if "[recommend_resource]" in line:
                 fields = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
                 if fields.get("phase") in resource_phases:
                     result["resource_phase"] = fields["phase"]
+                    event = {"phase": fields["phase"]}
                     for key in ("rss_mib", "peak_mib", "rows", "columns"):
                         raw = fields.get(key, "")
                         if re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,3})?", raw):
-                            result["resource_" + key] = float(raw) if "." in raw else int(raw)
+                            result["resource_" + key] = event[key] = float(raw) if "." in raw else int(raw)
+                    stamp = fields.get("time", "")
+                    if re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,3})?", stamp):
+                        elapsed = float(stamp) - wall_start
+                        identity = (fields["phase"], stamp)
+                        if -5 <= elapsed <= int(request["timeout_seconds"]) + 180 and identity not in resource_seen and len(result["resource_trace"]) < 40:
+                            resource_seen.add(identity)
+                            event["elapsed_seconds"] = round(max(0.0, elapsed), 3)
+                            result["resource_trace"].append(event)
             trace = re.match(r'^\s*File "(/app/[^"\n]+)", line ([0-9]{1,8}),', line)
             if trace and trace[1][5:] in source_paths:
                 result["traceback_file"] = Path(trace[1]).name
                 result["traceback_line"] = int(trace[2])
             error = re.match(r"^([A-Za-z][A-Za-z0-9_]*):", line)
             if error and error[1] in exception_types: result["exception_type"] = error[1]
+    def sample_worker(force=False):
+        nonlocal last_sample, profile_size
+        elapsed = time.monotonic() - start
+        if not job or (not force and elapsed - last_sample < 30): return
+        last_sample = elapsed
+        process = bo_runner._PROCESSES.get(job)
+        if process is not None:
+            try:
+                stat = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                cpu = (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
+                memory = {}
+                for line in Path(f"/proc/{process.pid}/status").read_text().splitlines():
+                    key, _, raw = line.partition(":")
+                    if key in {"VmRSS", "VmHWM"}: memory[key] = int(raw.split()[0])
+                sample = {"elapsed_seconds": round(elapsed, 2), "cpu_seconds": round(cpu, 2), "rss_kib": memory.get("VmRSS", 0), "peak_rss_kib": memory.get("VmHWM", 0)}
+                result["worker_cpu_seconds"] = sample["cpu_seconds"]
+                result["worker_current_rss_kib"] = sample["rss_kib"]
+                result["worker_peak_rss_kib"] = max(result.get("worker_peak_rss_kib", 0), sample["peak_rss_kib"])
+                if len(result["worker_samples"]) < 64: result["worker_samples"].append(sample)
+            except (OSError, ValueError, IndexError): pass
+        profile = bo_runner.job_directory(job) / "profile.log"
+        try:
+            size = profile.stat().st_size
+            if size <= profile_size: return
+            with profile.open("rb") as handle:
+                handle.seek(max(profile_size, size - 262144))
+                raw = handle.read(262144).decode("utf-8", errors="replace")
+            profile_size = size
+            frames = []
+            for name, number in re.findall(r'File "(/[^"\n]{1,500})", line ([0-9]{1,8})', raw):
+                if name.startswith("/app/") and name[5:] in source_paths:
+                    filename = Path(name).name
+                else:
+                    filename = name.rsplit("/site-packages/", 1)[-1]
+                    pattern = r"(?:morfeus|sklearn|scipy|numpy|torch|transformers|requests|urllib3|rdkit|pandas|mendeleev|sqlalchemy)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.py"
+                    if not re.fullmatch(pattern, filename) or ".." in filename.split("/"): continue
+                frames.append({"file": filename, "line": int(number)})
+            if frames and len(result["stack_samples"]) < 32:
+                result["stack_samples"].append({"elapsed_seconds": round(elapsed, 2), "frames": frames[-64:]})
+        except OSError: pass
     try:
         os.chdir("/app"); sys.path.insert(0, "/app")
+        result["libconeangle_available"] = importlib.util.find_spec("libconeangle") is not None
         for name in ("data", "checkpoints", "docs"):
             target = Path("/data") / name
             if not target.is_dir():
@@ -198,6 +266,7 @@ def remote_smoke(request):
             elif path.exists(): shutil.rmtree(path)
             path.symlink_to(target, target_is_directory=True)
         os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + request["owner"]
+        os.environ["COMPASS_PROFILE"] = "1"
         selection = '''import json
 from collections import Counter
 import pandas as pd
@@ -241,11 +310,13 @@ print(json.dumps({"linker":chemistry[0],"precursor":chemistry[1],"modulator":che
         if not job: raise ValueError("job_reference_missing")
         deadline = time.monotonic() + int(request["timeout_seconds"])
         phases = {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Working...", "Done", "Failed"}
+        phases |= set(bo_runner._RESOURCE_PHASES.values())
         while time.monotonic() < deadline:
             status = bo_runner.load_job(job)
             if status is None: raise ValueError("job_record_missing")
             bo_runner.refresh_status(status)
             diagnose(status.log)
+            sample_worker()
             result["phase"] = status.phase if status.phase in phases else "Working..."
             space = os.statvfs("/tmp"); minimum_free = min(minimum_free, space.f_bavail * space.f_frsize)
             if not status.running: break
@@ -253,6 +324,14 @@ print(json.dumps({"linker":chemistry[0],"precursor":chemistry[1],"modulator":che
             if app.exception: raise ValueError("ui_exception")
             time.sleep(5)
         else:
+            process = bo_runner._PROCESSES.get(job)
+            profile = bo_runner.job_directory(job) / "profile.log"
+            if process is not None and process.poll() is None and profile.is_file():
+                try:
+                    os.kill(process.pid, signal.SIGUSR1)
+                    time.sleep(0.5)
+                except ProcessLookupError: pass
+            sample_worker(force=True)
             result["error_category"] = "recommendation_timeout"
             return result
         result["worker_exit_code"] = status.exit_code
@@ -291,7 +370,7 @@ print(json.dumps({"linker":chemistry[0],"precursor":chemistry[1],"modulator":che
         return result
     finally:
         result["elapsed_seconds"] = round(time.monotonic() - start, 2)
-        result["worker_peak_rss_kib"] = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+        result["worker_peak_rss_kib"] = max(result.get("worker_peak_rss_kib", 0), int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss))
         result["parent_peak_rss_kib"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         result["scratch_bytes_used_peak"] = max(0, initial_free - minimum_free)
         for name, path in (("cgroup_current_bytes", "/sys/fs/cgroup/memory.current"), ("cgroup_peak_bytes", "/sys/fs/cgroup/memory.peak")):
@@ -550,6 +629,40 @@ def cleanup(state):
     emit("temporary_resources_removed")
 
 
+def sanitize_smoke(smoke, paths):
+    def numeric(value):
+        return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e15
+    keys = {"ok", "fixture_selected", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"}
+    safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
+    if smoke.get("resource_phase") in RESOURCE_PHASES: safe["resource_phase"] = smoke["resource_phase"]
+    if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
+    basenames = {Path(path).name for path in paths if path.endswith(".py")}
+    if smoke.get("traceback_file") in basenames: safe["traceback_file"] = smoke["traceback_file"]
+    safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Preparing surrogate...", "Preparing candidate search...", "Preparing search space...", "Preparing target chemistry...", "Finding similar chemistry...", "Preparing target features...", "Featurizing target chemistry...", "Preparing candidate sampling...", "Sampling candidate conditions...", "Preparing candidate features...", "Featurizing candidate pool...", "Computing acquisition values...", "Selecting recommendation batch...", "Working...", "Done", "Failed"} else "Working..."
+    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "smoke_exception"} else "unknown"
+    safe["resource_trace"] = []
+    for item in smoke.get("resource_trace", [])[:40]:
+        if not isinstance(item, dict) or item.get("phase") not in RESOURCE_PHASES or not numeric(item.get("elapsed_seconds")): continue
+        event = {key: value for key, value in item.items() if key in {"elapsed_seconds", "rss_mib", "peak_mib", "rows", "columns"} and numeric(value)}
+        event["phase"] = item["phase"]; safe["resource_trace"].append(event)
+    safe["worker_samples"] = []
+    for item in smoke.get("worker_samples", [])[:64]:
+        if not isinstance(item, dict) or not numeric(item.get("elapsed_seconds")): continue
+        safe["worker_samples"].append({key: value for key, value in item.items() if key in {"elapsed_seconds", "cpu_seconds", "rss_kib", "peak_rss_kib"} and numeric(value)})
+    safe["stack_samples"] = []
+    for item in smoke.get("stack_samples", [])[:32]:
+        if not isinstance(item, dict) or not numeric(item.get("elapsed_seconds")): continue
+        frames = []
+        for frame in item.get("frames", [])[:64]:
+            if not isinstance(frame, dict): continue
+            name, line = frame.get("file"), frame.get("line")
+            if not isinstance(name, str) or type(line) is not int or not 1 <= line <= 100000000: continue
+            if name not in basenames and (not re.fullmatch(DEPENDENCY_FRAME, name) or ".." in name.split("/")): continue
+            frames.append({"file": name, "line": line})
+        if frames: safe["stack_samples"].append({"elapsed_seconds": item["elapsed_seconds"], "frames": frames})
+    return safe
+
+
 def deploy(plan):
     global STAGE
     if not plan["enabled"]:
@@ -606,13 +719,7 @@ def deploy(plan):
         except Exception:
             report_smoke_exit(staged["id"])
             raise
-        safe = {key: value for key, value in smoke.items() if key in {"ok", "fixture_selected", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} and (type(value) in (int, float, bool) or value is None)}
-        if smoke.get("resource_phase") in {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}: safe["resource_phase"] = smoke["resource_phase"]
-        if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
-        if smoke.get("traceback_file") in {Path(path).name for path in paths if path.endswith(".py")}: safe["traceback_file"] = smoke["traceback_file"]
-        safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Working...", "Done", "Failed"} else "Working..."
-        safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "smoke_exception"} else "unknown"
-        emit("smoke_result", **safe)
+        emit("smoke_result", **sanitize_smoke(smoke, paths))
         if smoke.get("ok") is not True or smoke.get("ui_recovery") is not True or smoke.get("oom_kill_count", 0) != 0: raise RepairError("smoke_failed")
         STAGE = "predeployment_snapshot"
         current = api("GET", "/machines/" + production["id"])
@@ -679,6 +786,32 @@ def self_test():
             self.assertEqual(source_state({"hashes": {"main.py": "a"}}, manifest), "before")
             self.assertEqual(source_state({"hashes": {"main.py": "b"}}, manifest), "after")
             with self.assertRaises(RepairError): source_state({"hashes": {"main.py": "c"}}, manifest)
+
+        def test_smoke_diagnostics_exclude_private_strings_and_unknown_paths(self):
+            secret = "private-chemistry-or-credential"
+            smoke = {"ok": False, "worker_cpu_seconds": 12.3, "phase": secret,
+                "resource_trace": [{"phase": "target_features", "elapsed_seconds": 3, "rows": 775, "raw": secret}, {"phase": secret, "elapsed_seconds": 4}],
+                "worker_samples": [{"elapsed_seconds": 30, "cpu_seconds": 40, "rss_kib": 500000, "secret": secret}],
+                "stack_samples": [{"elapsed_seconds": 60, "frames": [{"file": "main.py", "line": 120}, {"file": "sklearn/feature_selection/_mutual_info.py", "line": 320}, {"file": "sklearn/../private.py", "line": 1}, {"file": "/data/" + secret, "line": 1}, {"file": secret + ".py", "line": 2}], "raw": secret}]}
+            safe = sanitize_smoke(smoke, ["main.py"])
+            self.assertNotIn(secret, json.dumps(safe))
+            self.assertEqual(safe["phase"], "Working...")
+            self.assertEqual(len(safe["resource_trace"]), 1)
+            self.assertEqual([frame["file"] for frame in safe["stack_samples"][0]["frames"]], ["main.py", "sklearn/feature_selection/_mutual_info.py"])
+            self.assertEqual(safe["worker_samples"][0]["cpu_seconds"], 40)
+
+        def test_command_failures_report_context_without_captured_output(self):
+            import contextlib
+            import io
+            secret = "private-command-output"
+            result = subprocess.CompletedProcess(["docker", "pull"], 17, stdout=secret.encode(), stderr=secret.encode())
+            output = io.StringIO()
+            with patch(__name__ + ".subprocess.run", return_value=result), contextlib.redirect_stdout(output):
+                with self.assertRaisesRegex(RepairError, "command_image_pull_failed"):
+                    capture(["docker", "pull", "private-image"])
+            self.assertNotIn(secret, output.getvalue())
+            self.assertNotIn("private-image", output.getvalue())
+            self.assertEqual(json.loads(output.getvalue())["context"], "image_pull")
 
         def test_cleanup_never_deletes_production(self):
             state = {"owner": "test", "production_id": "prod", "production_volume": "prodvol", "volume_name": "temporary"}

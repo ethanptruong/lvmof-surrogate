@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,9 @@ job_id = sys.argv[1]
 directory = job_directory(job_id)
 def execute(kind, args):
     print("Scoring candidates...", flush=True)
+    if args.get("_test_resource_phase"):
+        print("[features] Cache hit - unchanged data.", flush=True)
+        print("[recommend_resource] time=1234.5 phase=" + args["_test_resource_phase"] + " rss_mib=1000.0 peak_mib=1492.0", flush=True)
     (directory / "entered").touch()
     if args.get("_test_wait"):
         deadline = time.monotonic() + 15
@@ -133,6 +137,77 @@ class BackgroundJobTests(unittest.TestCase):
         (first_dir / "release").touch()
         self.finish(first)
         self.assertIsNone(first.error)
+
+    def test_resource_phase_supersedes_stale_feature_loading_on_reconnect(self):
+        status = bo_runner.start_job("recommend", {
+            "_test_wait": True, "_test_resource_phase": "surrogate_ready",
+        })
+        directory = bo_runner.job_directory(status.job_id)
+        self.until(lambda: (directory / "entered").exists())
+        self.assertEqual(bo_runner.load_job(status.job_id).phase, "Preparing candidate search...")
+        for phase in ("catalog_ready", "search_space_ready", "neighborhood_select",
+                      "neighborhood_ready", "target_features", "target_features_ready",
+                      "sample_candidates", "candidates_ready", "candidate_featurization"):
+            label = bo_runner._phase_from_line(f"[recommend_resource] time=1234.5 phase={phase} rss_mib=1000.0")
+            self.assertIsNotNone(label)
+            self.assertNotIn(label, ("Loading features...", "Working..."))
+        self.assertEqual(bo_runner._phase_from_line("[recommend_resource] phase=future_phase"), "Working...")
+        (directory / "release").touch()
+        self.finish(status)
+        self.assertEqual(status.phase, "Done")
+
+    def test_stack_profiling_is_disabled_without_explicit_flag(self):
+        with patch.dict(os.environ, {"COMPASS_PROFILE": "0"}):
+            status = bo_runner.start_job("recommend", {})
+            self.finish(status)
+        directory = bo_runner.job_directory(status.job_id)
+        self.assertIsNone(status.error)
+        self.assertFalse((directory / "profile.log").exists())
+        self.assertFalse(any("worker_profile" in line for line in status.log))
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(signal, "SIGUSR1"), "requires user signals")
+    def test_opt_in_signal_profile_stays_out_of_ui_log(self):
+        sentinel = "SYNTHETIC_PROFILE_LOCAL_VALUE"
+        with patch.dict(os.environ, {"COMPASS_PROFILE": "1"}):
+            status = bo_runner.start_job("recommend", {
+                "_test_wait": True, "_test_private_value": sentinel,
+            })
+        directory = bo_runner.job_directory(status.job_id)
+        self.until(lambda: (directory / "entered").exists())
+        profile = directory / "profile.log"
+        self.assertEqual(stat.S_IMODE(profile.stat().st_mode), 0o600)
+        self.children[-1].send_signal(signal.SIGUSR1)
+        self.until(lambda: 'File "' in profile.read_text())
+        raw = profile.read_text()
+        self.assertIn("job_worker.py", raw)
+        self.assertNotIn(sentinel, raw)
+        self.assertNotIn('File "', (directory / "output.log").read_text())
+        self.assertFalse(any('File "' in line for line in bo_runner.load_job(status.job_id).log))
+        (directory / "release").touch()
+        self.finish(status)
+        self.assertIsNone(status.error)
+
+    def test_profile_timer_is_cancelled_and_file_closed_on_failure(self):
+        import faulthandler
+        from app.services import job_worker
+        directory = Path(self.directory.name)
+        with patch.dict(os.environ, {"COMPASS_PROFILE": "1"}), \
+                patch.object(faulthandler, "register", create=True) as register, \
+                patch.object(faulthandler, "unregister", create=True) as unregister, \
+                patch.object(faulthandler, "dump_traceback_later") as timer, \
+                patch.object(faulthandler, "cancel_dump_traceback_later") as cancel:
+            with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
+                with job_worker._profile_job(directory):
+                    raise RuntimeError("synthetic failure")
+            timer.assert_called_once()
+            self.assertEqual(timer.call_args.args, (60,))
+            self.assertTrue(timer.call_args.kwargs["repeat"])
+            self.assertFalse(timer.call_args.kwargs["exit"])
+            self.assertTrue(timer.call_args.kwargs["file"].closed)
+            cancel.assert_called_once_with()
+            if hasattr(signal, "SIGUSR1"):
+                register.assert_called_once()
+                unregister.assert_called_once_with(signal.SIGUSR1)
 
     def test_worker_exception_does_not_publish_old_result(self):
         completed = bo_runner.start_job("recommend", {})
