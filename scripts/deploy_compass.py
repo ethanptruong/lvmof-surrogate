@@ -189,6 +189,37 @@ def remote_smoke(request):
     resource_seen, profile_size, last_sample = set(), 0, -30.0
     profile_pending = b""
     job = None
+    def cpu_counters():
+        import os
+        from pathlib import Path
+        counters = {"cpu_cgroup_throttle_available": False, "cpu_cgroup_quota_available": False}
+        try:
+            values = next(line for line in Path("/proc/stat").read_text().splitlines() if line.startswith("cpu ")).split()[1:9]
+            ticks = [int(value) for value in values]
+            if len(ticks) == 8:
+                hz = os.sysconf("SC_CLK_TCK")
+                counters.update(vm_cpu_total_seconds=sum(ticks) / hz,
+                                vm_cpu_steal_seconds=ticks[7] / hz,
+                                vm_cpu_iowait_seconds=ticks[4] / hz)
+        except (OSError, ValueError, StopIteration): pass
+        for stat_path, quota_path, period_path in (("/sys/fs/cgroup/cpu.stat", "/sys/fs/cgroup/cpu.max", None), ("/sys/fs/cgroup/cpu/cpu.stat", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us"), ("/sys/fs/cgroup/cpu,cpuacct/cpu.stat", "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us")):
+            try:
+                values = dict(line.split() for line in Path(stat_path).read_text().splitlines())
+                for key in ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec"):
+                    if values.get(key, "").isdecimal(): counters["cpu_cgroup_" + key] = int(values[key])
+                if values.get("throttled_time", "").isdecimal(): counters["cpu_cgroup_throttled_usec"] = int(values["throttled_time"]) / 1000
+                counters["cpu_cgroup_throttle_available"] = "cpu_cgroup_throttled_usec" in counters
+                try:
+                    quota = Path(quota_path).read_text().split()
+                    period = int(Path(period_path).read_text()) if period_path else int(quota[1])
+                    counters["cpu_cgroup_quota_available"] = True
+                    counters["cpu_cgroup_quota_unlimited"] = quota[0] in ("max", "-1")
+                    counters["cpu_cgroup_period_usec"] = period
+                    if quota[0].isdecimal(): counters["cpu_cgroup_quota_usec"] = int(quota[0])
+                except (OSError, ValueError, IndexError): pass
+                break
+            except (OSError, ValueError): continue
+        return counters
     def diagnose(lines):
         for line in lines[-400:]:
             if "[recommend_resource]" in line:
@@ -229,6 +260,8 @@ def remote_smoke(request):
                     key, _, raw = line.partition(":")
                     if key in {"VmRSS", "VmHWM"}: memory[key] = int(raw.split()[0])
                 sample = {"elapsed_seconds": round(elapsed, 2), "cpu_seconds": round(cpu, 2), "rss_kib": memory.get("VmRSS", 0), "peak_rss_kib": memory.get("VmHWM", 0)}
+                limits = cpu_counters()
+                sample.update(limits); result.update(limits)
                 result["worker_cpu_seconds"] = sample["cpu_seconds"]
                 result["worker_current_rss_kib"] = sample["rss_kib"]
                 result["worker_peak_rss_kib"] = max(result.get("worker_peak_rss_kib", 0), sample["peak_rss_kib"])
@@ -641,7 +674,9 @@ def cleanup(state):
 def sanitize_smoke(smoke, paths):
     def numeric(value):
         return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e15
-    keys = {"ok", "fixture_selected", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"}
+    cpu_keys = {"vm_cpu_total_seconds", "vm_cpu_steal_seconds", "vm_cpu_iowait_seconds", "cpu_cgroup_usage_usec", "cpu_cgroup_nr_periods", "cpu_cgroup_nr_throttled", "cpu_cgroup_throttled_usec", "cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}
+    cpu_flags = {"cpu_cgroup_throttle_available", "cpu_cgroup_quota_available", "cpu_cgroup_quota_unlimited"}
+    keys = {"ok", "fixture_selected", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} | cpu_keys | cpu_flags
     safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
     if smoke.get("resource_phase") in RESOURCE_PHASES: safe["resource_phase"] = smoke["resource_phase"]
     if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
@@ -657,7 +692,7 @@ def sanitize_smoke(smoke, paths):
     safe["worker_samples"] = []
     for item in smoke.get("worker_samples", [])[:64]:
         if not isinstance(item, dict) or not numeric(item.get("elapsed_seconds")): continue
-        safe["worker_samples"].append({key: value for key, value in item.items() if key in {"elapsed_seconds", "cpu_seconds", "rss_kib", "peak_rss_kib"} and numeric(value)})
+        safe["worker_samples"].append({key: value for key, value in item.items() if (key in ({"elapsed_seconds", "cpu_seconds", "rss_kib", "peak_rss_kib"} | cpu_keys) and numeric(value)) or (key in cpu_flags and type(value) is bool)})
     safe["stack_samples"] = []
     for item in smoke.get("stack_samples", [])[:32]:
         if not isinstance(item, dict) or not numeric(item.get("elapsed_seconds")): continue
@@ -821,6 +856,27 @@ def self_test():
             self.assertNotIn(secret, output.getvalue())
             self.assertNotIn("private-image", output.getvalue())
             self.assertEqual(json.loads(output.getvalue())["context"], "image_pull")
+
+        def test_cpu_counters_are_numeric_and_distinguish_unlimited_quota(self):
+            import ast
+            tree = ast.parse(inspect.getsource(remote_smoke))
+            function = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "cpu_counters")
+            namespace = {}
+            exec(compile(ast.Module(body=[function], type_ignores=[]), "<cpu-counters>", "exec"), namespace)
+            files = {"/proc/stat": "cpu  100 0 50 200 20 0 10 60 20 0\n",
+                     "/sys/fs/cgroup/cpu.stat": "usage_usec 1000000\nnr_periods 100\nnr_throttled 40\nthrottled_usec 500000\n",
+                     "/sys/fs/cgroup/cpu.max": "max 100000\n"}
+            def read(path, *args, **kwargs):
+                if str(path) not in files: raise FileNotFoundError
+                return files[str(path)]
+            with patch("pathlib.Path.read_text", read), patch("os.sysconf", return_value=100):
+                counters = namespace["cpu_counters"]()
+            self.assertEqual(counters["vm_cpu_steal_seconds"], 0.6)
+            self.assertEqual(counters["vm_cpu_total_seconds"], 4.4)
+            self.assertEqual(counters["cpu_cgroup_throttled_usec"], 500000)
+            self.assertTrue(counters["cpu_cgroup_quota_unlimited"])
+            self.assertNotIn("cpu_cgroup_quota_usec", counters)
+            self.assertTrue(all(type(value) in (int, float, bool) for value in counters.values()))
 
         def test_cleanup_never_deletes_production(self):
             state = {"owner": "test", "production_id": "prod", "production_volume": "prodvol", "volume_name": "temporary"}

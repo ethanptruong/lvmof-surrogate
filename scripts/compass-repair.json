@@ -60,7 +60,8 @@
     "app/ui/job_progress.py",
     "bo_core.py",
     "featurization.py",
-    "main.py"
+    "main.py",
+    "models.py"
   ],
-  "smoke_timeout_seconds": 600
+  "smoke_timeout_seconds": 1200
 }

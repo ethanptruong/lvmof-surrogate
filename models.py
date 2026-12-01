@@ -478,6 +478,128 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
 # ---
 # 4.  AdaptiveSelectKBest
 # ---
+def _mutual_info_classif_exact(X, y, *, discrete_features, random_state):
+    """Score dense features with sklearn's MI arithmetic and ordered RNG draws.
+
+    Discrete features share target validation and encoding. Binary contingency
+    counts are prepared in bounded blocks; other discrete values retain their
+    sorted category order. The nonzero-cell arithmetic follows sklearn 1.8's
+    ``mutual_info_score``, including its near-zero threshold and summation order,
+    so tied scores keep the selector's existing behavior.
+
+    Continuous columns go through one unchanged ``mutual_info_classif`` call.
+    This retains the original scaling and random-noise draw shape and order.
+    Sparse inputs use sklearn directly.
+    """
+    from math import log
+    from scipy.sparse import issparse
+    from sklearn.utils import check_random_state
+    from sklearn.utils.multiclass import check_classification_targets
+
+    check_classification_targets(y)
+    X, y = check_X_y(X, y, accept_sparse="csc", y_numeric=False)
+    if issparse(X):
+        return mutual_info_classif(
+            X, y, discrete_features=discrete_features, random_state=random_state
+        )
+
+    n_samples, n_features = X.shape
+    if isinstance(discrete_features, (str, bool)):
+        if isinstance(discrete_features, str):
+            if discrete_features != "auto":
+                raise ValueError("Invalid string value for discrete_features.")
+            discrete_features = False
+        discrete_mask = np.full(n_features, discrete_features, dtype=bool)
+    else:
+        discrete_features = check_array(discrete_features, ensure_2d=False)
+        if discrete_features.dtype != "bool":
+            discrete_mask = np.zeros(n_features, dtype=bool)
+            discrete_mask[discrete_features] = True
+        else:
+            discrete_mask = discrete_features
+
+    continuous_mask = ~discrete_mask
+    discrete_indices = np.arange(n_features)[discrete_mask]
+    has_continuous = bool(np.any(continuous_mask))
+    rng = check_random_state(random_state)
+    scores = np.empty(n_features, dtype=float)
+    if has_continuous:
+        scores[continuous_mask] = mutual_info_classif(
+            X[:, continuous_mask], y,
+            discrete_features=False,
+            random_state=rng,
+        )
+    if len(discrete_indices) == 0:
+        return scores
+
+    _, y_inverse, y_counts = np.unique(
+        y, return_inverse=True, return_counts=True
+    )
+    n_labels = len(y_counts)
+    if n_labels == 1:
+        scores[discrete_indices] = 0.0
+        return scores
+
+    log_n = log(n_samples)
+    eps = np.finfo(float).eps
+
+    def score_counts(nz_val, x_counts, y_index):
+        probability = nz_val / n_samples
+        outer = x_counts.astype(np.int64, copy=False) * y_counts[y_index].astype(
+            np.int64, copy=False
+        )
+        log_outer = -np.log(outer) + log_n + log_n
+        terms = (
+            probability * (np.log(nz_val) - log_n)
+            + probability * log_outer
+        )
+        terms = np.where(np.abs(terms) < eps, 0.0, terms)
+        return float(np.clip(terms.sum(), 0.0, None))
+
+    for start in range(0, len(discrete_indices), 256):
+        indices = discrete_indices[start:start + 256]
+        block = X[:, indices]
+        if has_continuous:
+            # sklearn casts every column when any continuous feature is present.
+            # Preserve even large-integer category rounding without a full copy.
+            block = block.astype(np.float64, copy=False)
+        binary_mask = np.all((block == 0) | (block == 1), axis=0)
+        binary_indices = np.flatnonzero(binary_mask)
+        if len(binary_indices):
+            bits = block[:, binary_indices] == 1
+            ones = np.empty((len(binary_indices), n_labels), dtype=np.int64)
+            for label in range(n_labels):
+                ones[:, label] = np.count_nonzero(
+                    bits[y_inverse == label], axis=0
+                )
+            for pos, column in enumerate(binary_indices):
+                count_1 = ones[pos]
+                total_1 = count_1.sum()
+                pi = np.array([n_samples - total_1, total_1], dtype=np.int64)
+                if 0 in pi:
+                    scores[indices[column]] = 0.0
+                    continue
+                contingency = np.stack((y_counts - count_1, count_1))
+                nzx, nzy = np.nonzero(contingency)
+                scores[indices[column]] = score_counts(
+                    contingency[nzx, nzy], pi[nzx], nzy
+                )
+
+        for column in np.flatnonzero(~binary_mask):
+            values, inverse = np.unique(block[:, column], return_inverse=True)
+            if len(values) == 1:
+                scores[indices[column]] = 0.0
+                continue
+            # Sorted joint codes match scipy's row-major nonzero-cell ordering.
+            joint, nz_val = np.unique(
+                inverse * n_labels + y_inverse, return_counts=True
+            )
+            nzx, nzy = np.divmod(joint, n_labels)
+            pi = np.bincount(inverse)
+            scores[indices[column]] = score_counts(nz_val, pi[nzx], nzy)
+    return scores
+
+
 class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
     """
     SelectKBest that:
@@ -570,7 +692,7 @@ class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
         disc = self._disc_mask(X.shape[1])
 
         # Compute MI scores first
-        mi_scores = mutual_info_classif(
+        mi_scores = _mutual_info_classif_exact(
             X, y,
             discrete_features=disc,
             random_state=self.random_state,
