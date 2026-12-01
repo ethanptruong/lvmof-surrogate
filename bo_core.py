@@ -70,13 +70,16 @@ from cosmo_features import (
 # This changes storage only, never the candidate count, dtype, or row order.
 _MATRIX_RAM_LIMIT_BYTES = 64 * 1024 * 1024
 _PREDICTION_BATCH_ROWS = 256
+_ACQUISITION_COPY_COLUMNS = 256
 
 
-def _bounded_empty(shape, dtype=float):
+def _bounded_empty(shape, dtype=float, order="C"):
+    if order not in ("C", "F"):
+        raise ValueError("Matrix order must be 'C' or 'F'.")
     dtype = np.dtype(dtype)
     n_bytes = int(np.prod(shape)) * dtype.itemsize
     if n_bytes <= _MATRIX_RAM_LIMIT_BYTES:
-        return np.empty(shape, dtype=dtype)
+        return np.empty(shape, dtype=dtype, order=order)
 
     scratch_dir = os.environ.get("COMPASS_SCRATCH_DIR") or tempfile.gettempdir()
     os.makedirs(scratch_dir, exist_ok=True)
@@ -98,11 +101,59 @@ def _bounded_empty(shape, dtype=float):
             except OSError as exc:
                 if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
                     raise
-        return np.memmap(fh, mode="r+", dtype=dtype, shape=shape)
+        return np.memmap(fh, mode="r+", dtype=dtype, shape=shape, order=order)
 
 
 def _row_slice(X, start, stop):
     return X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
+
+
+def _stack_acquisition_features(X_observed, X_candidates):
+    """Keep the exact float32 training rows in column-major storage.
+
+    Tree fitting scans features across rows. Column-major storage keeps those
+    scans together on disk. The outer column loop confines mapped writes to
+    one column window; inner row tiles bound temporary DataFrame conversions.
+    Neither source matrix is modified, and no feature or row is removed.
+    """
+    shape = (len(X_observed) + len(X_candidates), X_candidates.shape[1])
+    combined = _bounded_empty(shape, dtype=np.float32, order="F")
+    for column in range(0, shape[1], _ACQUISITION_COPY_COLUMNS):
+        column_stop = min(column + _ACQUISITION_COPY_COLUMNS, shape[1])
+        for offset, block in ((0, X_observed), (len(X_observed), X_candidates)):
+            for start in range(0, len(block), _PREDICTION_BATCH_ROWS):
+                stop = min(start + _PREDICTION_BATCH_ROWS, len(block))
+                values = (block.iloc[start:stop, column:column_stop]
+                          if hasattr(block, "iloc")
+                          else block[start:stop, column:column_stop])
+                combined[offset + start:offset + stop, column:column_stop] = values
+    if isinstance(combined, np.memmap):
+        combined.flush()
+    return combined
+
+
+def _log_acquisition_phase(phase, shape):
+    """Emit coarse resource markers without input structures or source text."""
+    import time
+    try:
+        import resource
+        peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            resident_pages = int(fh.read().split()[1])
+        rss_mib = resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024.0 ** 2)
+        usage = f" rss_mib={rss_mib:.1f} peak_mib={peak_mib:.1f}"
+    except (ImportError, OSError, ValueError, IndexError):
+        usage = ""
+    print(f"[recommend_resource] time={time.time():.3f} phase={phase}"
+          f"{usage} rows={shape[0]} columns={shape[1]}", flush=True)
+
+
+def _log_acquisition_labels(mode, labels, tau, gamma, *, fallback_ei):
+    """Record label counts and the effective EI branch in the private job log."""
+    print(f"[acquisition_labels] mode={mode} observed_rows={len(labels)}"
+          f" positive_rows={int(labels.sum())} tau={float(tau):.12g}"
+          f" gamma={float(gamma):.12g} fallback_ei={int(fallback_ei)}",
+          flush=True)
 
 
 def _predict_positive_probability(classifier, X, positive_index):
@@ -1089,7 +1140,12 @@ class LFBOAcquisition:
         objective = OrdinalBOObjective(gamma=gamma_t)
         labels, tau, sample_weight = objective.get_lfbo_labels(y_observed)
 
-        if objective.is_degenerate(labels):
+        degenerate = objective.is_degenerate(labels)
+        _log_acquisition_labels(
+            "lfbo", labels, tau, gamma_t,
+            fallback_ei=degenerate and surrogate is not None,
+        )
+        if degenerate:
             if surrogate is not None:
                 mu, sigma = (surrogate.predict(X_candidates)
                              if predictions is None else predictions)
@@ -1098,10 +1154,12 @@ class LFBOAcquisition:
                 size=len(X_candidates)
             )
 
+        _log_acquisition_phase("acquisition_classifier_fit", X_observed.shape)
         self.clf.fit(X_observed, labels, sample_weight=sample_weight)
 
         pos_idx = list(self.clf.classes_).index(1)
 
+        _log_acquisition_phase("acquisition_classifier_predict", X_candidates.shape)
         return _predict_positive_probability(self.clf, X_candidates, pos_idx)
 
 
@@ -1176,7 +1234,11 @@ class LFBOSSLAcquisition(LFBOAcquisition):
         objective = OrdinalBOObjective(gamma=gamma_t)
         labels, tau, sample_weight = objective.get_lfbo_labels(y_observed)
 
-        if objective.is_degenerate(labels):
+        degenerate = objective.is_degenerate(labels)
+        _log_acquisition_labels(
+            "lfbo_ssl", labels, tau, gamma_t, fallback_ei=degenerate,
+        )
+        if degenerate:
             return super().score(
                 X_observed, y_observed, X_candidates, surrogate=surrogate,
                 predictions=predictions,
@@ -1214,19 +1276,13 @@ class LFBOSSLAcquisition(LFBOAcquisition):
             pseudo_pos_w = pos_improve / max(pos_improve.mean(), 1e-6) * obs_pos_mean
             pseudo_w[pos_mask] = pseudo_w[pos_mask] * pseudo_pos_w
 
-        # RandomForestClassifier already converts every feature to float32.
-        # Fill that exact representation directly, in the original row order,
-        # instead of making a full float64 stack and then a float32 copy.
-        X_combined = _bounded_empty(
+        # Preserve sklearn's exact float32 values and original row order while
+        # keeping each feature contiguous for the tree splitter's column scans.
+        _log_acquisition_phase(
+            "acquisition_matrix_prepare",
             (len(X_observed) + len(X_candidates), X_candidates.shape[1]),
-            dtype=np.float32,
         )
-        for offset, block in ((0, X_observed), (len(X_observed), X_candidates)):
-            for start in range(0, len(block), _PREDICTION_BATCH_ROWS):
-                stop = min(start + _PREDICTION_BATCH_ROWS, len(block))
-                X_combined[offset + start:offset + stop] = _row_slice(block, start, stop)
-        if isinstance(X_combined, np.memmap):
-            X_combined.flush()
+        X_combined = _stack_acquisition_features(X_observed, X_candidates)
         y_combined = np.concatenate([labels, pseudo_labels])
         w_combined = np.concatenate([sample_weight, pseudo_w])
 
@@ -1254,9 +1310,11 @@ class LFBOSSLAcquisition(LFBOAcquisition):
                 predictions=predictions,
             )
 
+        _log_acquisition_phase("acquisition_classifier_fit", X_combined.shape)
         self.clf.fit(X_combined, y_combined, sample_weight=w_combined)
         del X_combined
         pos_idx = list(self.clf.classes_).index(1)
+        _log_acquisition_phase("acquisition_classifier_predict", X_candidates.shape)
         return _predict_positive_probability(self.clf, X_candidates, pos_idx)
 
 

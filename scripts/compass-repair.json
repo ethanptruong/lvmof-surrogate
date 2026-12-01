@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "enabled": true,
-  "baseline_commit": "178d8e3bd2de1b90d1d57acd50e505accd0ba0de",
+  "baseline_commit": "1a470916b7157c4108b801f7fa70fb961af5ef7d",
   "paths": [
     ".streamlit/config.toml",
     "Dockerfile",
@@ -50,18 +50,9 @@
     "smiles_cache.py"
   ],
   "changed_paths": [
-    "app/pages/2_Recommend.py",
-    "app/pages/5_BO_Tools.py",
-    "app/pages/6_Retrain_Model.py",
     "app/services/bo_runner.py",
-    "app/services/data_writer.py",
-    "app/services/job_worker.py",
-    "app/services/trainer.py",
-    "app/ui/job_progress.py",
-    "bo_core.py",
-    "featurization.py",
-    "main.py",
-    "models.py"
+    "bo_core.py"
   ],
-  "smoke_timeout_seconds": 1200
+  "smoke_timeout_seconds": 1200,
+  "smoke_only": true
 }

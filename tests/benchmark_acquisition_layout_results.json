@@ -1,0 +1,1440 @@
+{
+  "data": "public synthetic only",
+  "seed": 6501,
+  "baseline_public_revision": "1a470916b7157c4108b801f7fa70fb961af5ef7d",
+  "limits": "The local host was not restricted to 2 GB RAM. Both full runs peaked near 3703 MiB RSS and had zero classifier-fit read_bytes and major page faults. Exact hashes and local elapsed-time improvements do not establish 2 GB Fly paging performance or full recommendation runtime.",
+  "cases": [
+    {
+      "case": "small",
+      "runs": {
+        "legacy_C": {
+          "status": "complete",
+          "mode": "legacy_C",
+          "case": "small",
+          "shape": {
+            "observed": 96,
+            "candidates": 400,
+            "features": 513,
+            "process": 12
+          },
+          "source_sha256": "43893e0d0dc5b2d2d38452299db5f1b7b5d35c4715320bcca9e30addd1726d32",
+          "baseline_public_revision": "1a470916b7157c4108b801f7fa70fb961af5ef7d",
+          "versions": {
+            "python": "3.12.14",
+            "numpy": "2.0.2",
+            "scipy": "1.17.0",
+            "sklearn": "1.8.0"
+          },
+          "effective_joblib_cpus": 1,
+          "configured_n_jobs": -1,
+          "tree_count": 100,
+          "snapshots": {
+            "input_begin": {
+              "wall": 34366.426284266,
+              "cpu": 1.236880331,
+              "user_cpu": 0.875695,
+              "system_cpu": 0.361178,
+              "peak_rss_mib": 169.69921875,
+              "minor_faults": 40044,
+              "major_faults": 0,
+              "rss_mib": 167.00390625,
+              "io": {
+                "rchar": 32279154,
+                "wchar": 127651,
+                "syscr": 2778,
+                "syscw": 12,
+                "read_bytes": 0,
+                "write_bytes": 0,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "input_ready": {
+              "wall": 34366.431347045,
+              "cpu": 1.24000518,
+              "user_cpu": 0.875695,
+              "system_cpu": 0.36430399999999996,
+              "peak_rss_mib": 169.69921875,
+              "minor_faults": 40528,
+              "major_faults": 1,
+              "rss_mib": 169.03515625,
+              "io": {
+                "rchar": 32280402,
+                "wchar": 128781,
+                "syscr": 2782,
+                "syscw": 14,
+                "read_bytes": 0,
+                "write_bytes": 1650688,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_begin": {
+              "wall": 34366.431674379,
+              "cpu": 1.240331736,
+              "user_cpu": 0.875695,
+              "system_cpu": 0.364633,
+              "peak_rss_mib": 169.69921875,
+              "minor_faults": 40528,
+              "major_faults": 1,
+              "rss_mib": 169.03515625,
+              "io": {
+                "rchar": 32281656,
+                "wchar": 130395,
+                "syscr": 2786,
+                "syscw": 16,
+                "read_bytes": 0,
+                "write_bytes": 1654784,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "allocation_begin": {
+              "wall": 34366.432463897,
+              "cpu": 1.241045849,
+              "user_cpu": 0.876409,
+              "system_cpu": 0.364633,
+              "peak_rss_mib": 169.69921875,
+              "minor_faults": 40540,
+              "major_faults": 1,
+              "rss_mib": 169.484375,
+              "io": {
+                "rchar": 32282913,
+                "wchar": 132498,
+                "syscr": 2790,
+                "syscw": 18,
+                "read_bytes": 0,
+                "write_bytes": 1658880,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "allocation_end": {
+              "wall": 34366.432725463,
+              "cpu": 1.241307378,
+              "user_cpu": 0.876671,
+              "system_cpu": 0.364633,
+              "peak_rss_mib": 169.69921875,
+              "minor_faults": 40541,
+              "major_faults": 1,
+              "rss_mib": 169.48828125,
+              "io": {
+                "rchar": 32284170,
+                "wchar": 135078,
+                "syscr": 2794,
+                "syscw": 20,
+                "read_bytes": 0,
+                "write_bytes": 1662976,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "fit_begin": {
+              "wall": 34366.437234233,
+              "cpu": 1.245802065,
+              "user_cpu": 0.877583,
+              "system_cpu": 0.368216,
+              "peak_rss_mib": 171.515625,
+              "minor_faults": 41044,
+              "major_faults": 1,
+              "rss_mib": 170.59375,
+              "io": {
+                "rchar": 32285427,
+                "wchar": 138138,
+                "syscr": 2798,
+                "syscw": 22,
+                "read_bytes": 0,
+                "write_bytes": 1667072,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "fit_end": {
+              "wall": 34366.553561905,
+              "cpu": 1.362122364,
+              "user_cpu": 0.989285,
+              "system_cpu": 0.37282899999999997,
+              "peak_rss_mib": 171.515625,
+              "minor_faults": 41096,
+              "major_faults": 1,
+              "rss_mib": 171.03125,
+              "io": {
+                "rchar": 32288142,
+                "wchar": 142152,
+                "syscr": 2804,
+                "syscw": 24,
+                "read_bytes": 0,
+                "write_bytes": 1671168,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "predict_begin": {
+              "wall": 34366.554134101,
+              "cpu": 1.362693023,
+              "user_cpu": 0.989703,
+              "system_cpu": 0.37298699999999996,
+              "peak_rss_mib": 171.515625,
+              "minor_faults": 41096,
+              "major_faults": 1,
+              "rss_mib": 170.05859375,
+              "io": {
+                "rchar": 32289399,
+                "wchar": 146643,
+                "syscr": 2808,
+                "syscw": 26,
+                "read_bytes": 0,
+                "write_bytes": 1679360,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "predict_end": {
+              "wall": 34366.564482929,
+              "cpu": 1.372980828,
+              "user_cpu": 0.9999889999999999,
+              "system_cpu": 0.37298699999999996,
+              "peak_rss_mib": 171.515625,
+              "minor_faults": 41228,
+              "major_faults": 1,
+              "rss_mib": 170.57421875,
+              "io": {
+                "rchar": 32293572,
+                "wchar": 151631,
+                "syscr": 2816,
+                "syscw": 28,
+                "read_bytes": 0,
+                "write_bytes": 1687552,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "acquisition_end": {
+              "wall": 34366.564947296,
+              "cpu": 1.373443807,
+              "user_cpu": 1.000454,
+              "system_cpu": 0.37298699999999996,
+              "peak_rss_mib": 171.515625,
+              "minor_faults": 41228,
+              "major_faults": 1,
+              "rss_mib": 170.57421875,
+              "io": {
+                "rchar": 32294829,
+                "wchar": 157113,
+                "syscr": 2820,
+                "syscw": 30,
+                "read_bytes": 0,
+                "write_bytes": 1695744,
+                "cancelled_write_bytes": 4096
+              }
+            }
+          },
+          "startup_seconds": 1.2137287279983866,
+          "training_matrix": {
+            "shape": [
+              496,
+              513
+            ],
+            "dtype": "float32",
+            "c_contiguous": true,
+            "f_contiguous": false,
+            "memmap": false,
+            "mib": 0.97064208984375
+          },
+          "training_labels_sha256": "aa137b565ea76ac9829836c7f2357e1951d1ceb3f47dd05a9ff8fe0e16824b56",
+          "training_weights_sha256": "687c94da83c3d31c0df2b2c6592752d22eec6dce31a033ec7dd866e377a87226",
+          "small_training_values_sha256": "392530f72c7a1c4dd959e769c39ae07331d22ce87220a226a5da691f2a1dfd0e",
+          "diagnostics": {
+            "n_observed": 96,
+            "n_observed_pos": 34,
+            "n_pseudo": 400,
+            "n_pseudo_pos": 140,
+            "frac_pseudo_pos": 0.35,
+            "sigma_median": 0.8984370873630709,
+            "sigma_p90": 1.3818925405465068,
+            "tau": 6.0,
+            "gamma_t": 0.15
+          },
+          "fitted_trees_sha256": "1b5860f57110689cc1e240960a90ebe6e8d126e9bee1dda0c2f86e3144165ac8",
+          "acquisition_scores_sha256": "3336b21fef222478decf0b6726623da32a5942a69c9461a7898ccf5a2dc8b7f0",
+          "unique_acquisition_values": 400,
+          "peak_rss_mib": 171.515625,
+          "phases": {
+            "input_generation": {
+              "wall_seconds": 0.005062778996943962,
+              "cpu_seconds": 0.003124848999999985,
+              "user_cpu_seconds": 0.0,
+              "system_cpu_seconds": 0.003125999999999962,
+              "minor_faults": 484,
+              "major_faults": 1,
+              "io_bytes_or_calls": {
+                "rchar": 1248,
+                "wchar": 1130,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 1650688,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_allocation": {
+              "wall_seconds": 0.00026156599778914824,
+              "cpu_seconds": 0.00026152899999987156,
+              "user_cpu_seconds": 0.00026199999999998447,
+              "system_cpu_seconds": 0.0,
+              "minor_faults": 1,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 1257,
+                "wchar": 2580,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_fill_and_labels": {
+              "wall_seconds": 0.00450877000548644,
+              "cpu_seconds": 0.004494686999999997,
+              "user_cpu_seconds": 0.0009120000000000239,
+              "system_cpu_seconds": 0.003583000000000003,
+              "minor_faults": 503,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 1257,
+                "wchar": 3060,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_fit": {
+              "wall_seconds": 0.1163276719962596,
+              "cpu_seconds": 0.11632029900000007,
+              "user_cpu_seconds": 0.11170199999999997,
+              "system_cpu_seconds": 0.004612999999999978,
+              "minor_faults": 52,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 2715,
+                "wchar": 4014,
+                "syscr": 6,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_predict": {
+              "wall_seconds": 0.010348828000132926,
+              "cpu_seconds": 0.010287804999999928,
+              "user_cpu_seconds": 0.010285999999999906,
+              "system_cpu_seconds": 0.0,
+              "minor_faults": 132,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 4173,
+                "wchar": 4988,
+                "syscr": 8,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 8192,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_total": {
+              "wall_seconds": 0.13327291700261412,
+              "cpu_seconds": 0.133112071,
+              "user_cpu_seconds": 0.12475899999999995,
+              "system_cpu_seconds": 0.008353999999999973,
+              "minor_faults": 700,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 13173,
+                "wchar": 26718,
+                "syscr": 34,
+                "syscw": 14,
+                "read_bytes": 0,
+                "write_bytes": 40960,
+                "cancelled_write_bytes": 0
+              }
+            }
+          }
+        },
+        "candidate_F": {
+          "status": "complete",
+          "mode": "candidate_F",
+          "case": "small",
+          "shape": {
+            "observed": 96,
+            "candidates": 400,
+            "features": 513,
+            "process": 12
+          },
+          "source_sha256": "9698bca19eb7db3c18093a47747269d087b8a25f9c6c0b0e1f921cd0ede30ac5",
+          "baseline_public_revision": "1a470916b7157c4108b801f7fa70fb961af5ef7d",
+          "versions": {
+            "python": "3.12.14",
+            "numpy": "2.0.2",
+            "scipy": "1.17.0",
+            "sklearn": "1.8.0"
+          },
+          "effective_joblib_cpus": 1,
+          "configured_n_jobs": -1,
+          "tree_count": 100,
+          "snapshots": {
+            "input_begin": {
+              "wall": 34367.692419379,
+              "cpu": 0.886885536,
+              "user_cpu": 0.767926,
+              "system_cpu": 0.11895199999999999,
+              "peak_rss_mib": 170.25,
+              "minor_faults": 40093,
+              "major_faults": 0,
+              "rss_mib": 170.3984375,
+              "io": {
+                "rchar": 32274683,
+                "wchar": 135,
+                "syscr": 2737,
+                "syscw": 4,
+                "read_bytes": 0,
+                "write_bytes": 0,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "input_ready": {
+              "wall": 34367.700250993,
+              "cpu": 0.893137767,
+              "user_cpu": 0.769832,
+              "system_cpu": 0.123301,
+              "peak_rss_mib": 172.04296875,
+              "minor_faults": 40513,
+              "major_faults": 1,
+              "rss_mib": 172.1875,
+              "io": {
+                "rchar": 32275925,
+                "wchar": 1270,
+                "syscr": 2741,
+                "syscw": 6,
+                "read_bytes": 0,
+                "write_bytes": 1650688,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_begin": {
+              "wall": 34367.70057337,
+              "cpu": 0.893459365,
+              "user_cpu": 0.770111,
+              "system_cpu": 0.123346,
+              "peak_rss_mib": 172.04296875,
+              "minor_faults": 40513,
+              "major_faults": 1,
+              "rss_mib": 172.1875,
+              "io": {
+                "rchar": 32277174,
+                "wchar": 2869,
+                "syscr": 2745,
+                "syscw": 8,
+                "read_bytes": 0,
+                "write_bytes": 1654784,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "allocation_begin": {
+              "wall": 34367.701715259,
+              "cpu": 0.89452404,
+              "user_cpu": 0.7710279999999999,
+              "system_cpu": 0.12349299999999999,
+              "peak_rss_mib": 172.578125,
+              "minor_faults": 40526,
+              "major_faults": 1,
+              "rss_mib": 172.640625,
+              "io": {
+                "rchar": 32281079,
+                "wchar": 5173,
+                "syscr": 2753,
+                "syscw": 12,
+                "read_bytes": 0,
+                "write_bytes": 1658880,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "allocation_end": {
+              "wall": 34367.701955865,
+              "cpu": 0.894764578,
+              "user_cpu": 0.7712359999999999,
+              "system_cpu": 0.123526,
+              "peak_rss_mib": 172.578125,
+              "minor_faults": 40526,
+              "major_faults": 1,
+              "rss_mib": 172.640625,
+              "io": {
+                "rchar": 32282332,
+                "wchar": 7750,
+                "syscr": 2757,
+                "syscw": 14,
+                "read_bytes": 0,
+                "write_bytes": 1662976,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "fit_begin": {
+              "wall": 34367.70657014,
+              "cpu": 0.899365543,
+              "user_cpu": 0.771952,
+              "system_cpu": 0.12741,
+              "peak_rss_mib": 173.703125,
+              "minor_faults": 40781,
+              "major_faults": 1,
+              "rss_mib": 172.77734375,
+              "io": {
+                "rchar": 32283619,
+                "wchar": 10933,
+                "syscr": 2763,
+                "syscw": 17,
+                "read_bytes": 0,
+                "write_bytes": 1667072,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "fit_end": {
+              "wall": 34367.809946465,
+              "cpu": 1.002736016,
+              "user_cpu": 0.871238,
+              "system_cpu": 0.13149,
+              "peak_rss_mib": 173.703125,
+              "minor_faults": 40833,
+              "major_faults": 1,
+              "rss_mib": 173.21484375,
+              "io": {
+                "rchar": 32286331,
+                "wchar": 14951,
+                "syscr": 2769,
+                "syscw": 19,
+                "read_bytes": 0,
+                "write_bytes": 1671168,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "predict_begin": {
+              "wall": 34367.810642304,
+              "cpu": 1.003429869,
+              "user_cpu": 0.871846,
+              "system_cpu": 0.131581,
+              "peak_rss_mib": 173.703125,
+              "minor_faults": 40833,
+              "major_faults": 1,
+              "rss_mib": 173.21484375,
+              "io": {
+                "rchar": 32287619,
+                "wchar": 19564,
+                "syscr": 2775,
+                "syscw": 22,
+                "read_bytes": 0,
+                "write_bytes": 1679360,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "predict_end": {
+              "wall": 34367.818280763,
+              "cpu": 1.010989074,
+              "user_cpu": 0.879404,
+              "system_cpu": 0.131581,
+              "peak_rss_mib": 173.703125,
+              "minor_faults": 40837,
+              "major_faults": 1,
+              "rss_mib": 173.23046875,
+              "io": {
+                "rchar": 32291789,
+                "wchar": 24531,
+                "syscr": 2783,
+                "syscw": 24,
+                "read_bytes": 0,
+                "write_bytes": 1687552,
+                "cancelled_write_bytes": 4096
+              }
+            },
+            "acquisition_end": {
+              "wall": 34367.818635417,
+              "cpu": 1.011343311,
+              "user_cpu": 0.879759,
+              "system_cpu": 0.131581,
+              "peak_rss_mib": 173.703125,
+              "minor_faults": 40837,
+              "major_faults": 1,
+              "rss_mib": 173.23046875,
+              "io": {
+                "rchar": 32293043,
+                "wchar": 29970,
+                "syscr": 2787,
+                "syscw": 26,
+                "read_bytes": 0,
+                "write_bytes": 1695744,
+                "cancelled_write_bytes": 4096
+              }
+            }
+          },
+          "startup_seconds": 0.8564375010028016,
+          "training_matrix": {
+            "shape": [
+              496,
+              513
+            ],
+            "dtype": "float32",
+            "c_contiguous": false,
+            "f_contiguous": true,
+            "memmap": false,
+            "mib": 0.97064208984375
+          },
+          "training_labels_sha256": "aa137b565ea76ac9829836c7f2357e1951d1ceb3f47dd05a9ff8fe0e16824b56",
+          "training_weights_sha256": "687c94da83c3d31c0df2b2c6592752d22eec6dce31a033ec7dd866e377a87226",
+          "small_training_values_sha256": "392530f72c7a1c4dd959e769c39ae07331d22ce87220a226a5da691f2a1dfd0e",
+          "diagnostics": {
+            "n_observed": 96,
+            "n_observed_pos": 34,
+            "n_pseudo": 400,
+            "n_pseudo_pos": 140,
+            "frac_pseudo_pos": 0.35,
+            "sigma_median": 0.8984370873630709,
+            "sigma_p90": 1.3818925405465068,
+            "tau": 6.0,
+            "gamma_t": 0.15
+          },
+          "fitted_trees_sha256": "1b5860f57110689cc1e240960a90ebe6e8d126e9bee1dda0c2f86e3144165ac8",
+          "acquisition_scores_sha256": "3336b21fef222478decf0b6726623da32a5942a69c9461a7898ccf5a2dc8b7f0",
+          "unique_acquisition_values": 400,
+          "peak_rss_mib": 173.703125,
+          "phases": {
+            "input_generation": {
+              "wall_seconds": 0.007831614006136078,
+              "cpu_seconds": 0.0062522310000000525,
+              "user_cpu_seconds": 0.0019059999999999633,
+              "system_cpu_seconds": 0.004349000000000006,
+              "minor_faults": 420,
+              "major_faults": 1,
+              "io_bytes_or_calls": {
+                "rchar": 1242,
+                "wchar": 1135,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 1650688,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_allocation": {
+              "wall_seconds": 0.00024060600117081776,
+              "cpu_seconds": 0.00024053800000001235,
+              "user_cpu_seconds": 0.00020799999999998597,
+              "system_cpu_seconds": 3.300000000000525e-05,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 1253,
+                "wchar": 2577,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_fill_and_labels": {
+              "wall_seconds": 0.004614274999767076,
+              "cpu_seconds": 0.004600965000000068,
+              "user_cpu_seconds": 0.0007160000000000499,
+              "system_cpu_seconds": 0.0038839999999999986,
+              "minor_faults": 255,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 1287,
+                "wchar": 3183,
+                "syscr": 6,
+                "syscw": 3,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_fit": {
+              "wall_seconds": 0.10337632500159089,
+              "cpu_seconds": 0.10337047300000002,
+              "user_cpu_seconds": 0.09928599999999999,
+              "system_cpu_seconds": 0.00408,
+              "minor_faults": 52,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 2712,
+                "wchar": 4018,
+                "syscr": 6,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_predict": {
+              "wall_seconds": 0.0076384589992812835,
+              "cpu_seconds": 0.007559204999999958,
+              "user_cpu_seconds": 0.007557999999999954,
+              "system_cpu_seconds": 0.0,
+              "minor_faults": 4,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 4170,
+                "wchar": 4967,
+                "syscr": 8,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 8192,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_total": {
+              "wall_seconds": 0.11806204700405942,
+              "cpu_seconds": 0.11788394600000007,
+              "user_cpu_seconds": 0.10964799999999997,
+              "system_cpu_seconds": 0.008235000000000006,
+              "minor_faults": 324,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 15869,
+                "wchar": 27101,
+                "syscr": 42,
+                "syscw": 18,
+                "read_bytes": 0,
+                "write_bytes": 40960,
+                "cancelled_write_bytes": 0
+              }
+            }
+          }
+        }
+      },
+      "exact_parity": true,
+      "compared_hashes": [
+        "fitted_trees_sha256",
+        "acquisition_scores_sha256",
+        "training_labels_sha256",
+        "training_weights_sha256",
+        "small_training_values_sha256"
+      ],
+      "acquisition_wall_speedup": 1.1288379321259074
+    },
+    {
+      "case": "full",
+      "runs": {
+        "legacy_C": {
+          "status": "complete",
+          "mode": "legacy_C",
+          "case": "full",
+          "shape": {
+            "observed": 775,
+            "candidates": 18000,
+            "features": 16447,
+            "process": 32
+          },
+          "source_sha256": "43893e0d0dc5b2d2d38452299db5f1b7b5d35c4715320bcca9e30addd1726d32",
+          "baseline_public_revision": "1a470916b7157c4108b801f7fa70fb961af5ef7d",
+          "versions": {
+            "python": "3.12.14",
+            "numpy": "2.0.2",
+            "scipy": "1.17.0",
+            "sklearn": "1.8.0"
+          },
+          "effective_joblib_cpus": 1,
+          "configured_n_jobs": -1,
+          "tree_count": 100,
+          "snapshots": {
+            "input_begin": {
+              "wall": 34368.971176296,
+              "cpu": 0.941156187,
+              "user_cpu": 0.876292,
+              "system_cpu": 0.064858,
+              "peak_rss_mib": 169.85546875,
+              "minor_faults": 40050,
+              "major_faults": 0,
+              "rss_mib": 167.1484375,
+              "io": {
+                "rchar": 32279158,
+                "wchar": 127651,
+                "syscr": 2781,
+                "syscw": 12,
+                "read_bytes": 0,
+                "write_bytes": 0,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "input_ready": {
+              "wall": 34370.122192704,
+              "cpu": 1.792468007,
+              "user_cpu": 1.00262,
+              "system_cpu": 0.7898379999999999,
+              "peak_rss_mib": 2531.90625,
+              "minor_faults": 46596,
+              "major_faults": 1,
+              "rss_mib": 2524.67578125,
+              "io": {
+                "rchar": 32280411,
+                "wchar": 128783,
+                "syscr": 2785,
+                "syscw": 14,
+                "read_bytes": 8192,
+                "write_bytes": 2368376832,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_begin": {
+              "wall": 34370.123118844,
+              "cpu": 1.793393033,
+              "user_cpu": 1.003141,
+              "system_cpu": 0.790248,
+              "peak_rss_mib": 2531.90625,
+              "minor_faults": 46596,
+              "major_faults": 1,
+              "rss_mib": 2524.67578125,
+              "io": {
+                "rchar": 32281676,
+                "wchar": 130405,
+                "syscr": 2789,
+                "syscw": 16,
+                "read_bytes": 8192,
+                "write_bytes": 2368385024,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "allocation_begin": {
+              "wall": 34370.124531143,
+              "cpu": 1.794744294,
+              "user_cpu": 1.004492,
+              "system_cpu": 0.790248,
+              "peak_rss_mib": 2531.90625,
+              "minor_faults": 46606,
+              "major_faults": 1,
+              "rss_mib": 2525.12109375,
+              "io": {
+                "rchar": 32282941,
+                "wchar": 132518,
+                "syscr": 2793,
+                "syscw": 18,
+                "read_bytes": 8192,
+                "write_bytes": 2368389120,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "allocation_end": {
+              "wall": 34370.125612723,
+              "cpu": 1.795601198,
+              "user_cpu": 1.00535,
+              "system_cpu": 0.790248,
+              "peak_rss_mib": 2531.90625,
+              "minor_faults": 46606,
+              "major_faults": 1,
+              "rss_mib": 2525.12109375,
+              "io": {
+                "rchar": 32284206,
+                "wchar": 135114,
+                "syscr": 2797,
+                "syscw": 20,
+                "read_bytes": 12288,
+                "write_bytes": 2368393216,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "fit_begin": {
+              "wall": 34371.593121141,
+              "cpu": 3.042717302,
+              "user_cpu": 1.4297659999999999,
+              "system_cpu": 1.612941,
+              "peak_rss_mib": 3702.984375,
+              "minor_faults": 49911,
+              "major_faults": 2,
+              "rss_mib": 3703.20703125,
+              "io": {
+                "rchar": 32285472,
+                "wchar": 138190,
+                "syscr": 2801,
+                "syscw": 22,
+                "read_bytes": 12288,
+                "write_bytes": 3603570688,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "fit_end": {
+              "wall": 34381.170784869,
+              "cpu": 12.617467194,
+              "user_cpu": 11.004515,
+              "system_cpu": 1.612941,
+              "peak_rss_mib": 3703.3671875,
+              "minor_faults": 49962,
+              "major_faults": 2,
+              "rss_mib": 3703.58203125,
+              "io": {
+                "rchar": 32288196,
+                "wchar": 142144,
+                "syscr": 2807,
+                "syscw": 24,
+                "read_bytes": 12288,
+                "write_bytes": 3603578880,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "predict_begin": {
+              "wall": 34381.190673859,
+              "cpu": 12.637343434,
+              "user_cpu": 11.024391,
+              "system_cpu": 1.612941,
+              "peak_rss_mib": 3703.3671875,
+              "minor_faults": 49962,
+              "major_faults": 2,
+              "rss_mib": 2525.62890625,
+              "io": {
+                "rchar": 32289462,
+                "wchar": 146576,
+                "syscr": 2811,
+                "syscw": 26,
+                "read_bytes": 12288,
+                "write_bytes": 3603587072,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "predict_end": {
+              "wall": 34381.703775382,
+              "cpu": 13.150370011,
+              "user_cpu": 11.537420000000001,
+              "system_cpu": 1.612941,
+              "peak_rss_mib": 3703.3671875,
+              "minor_faults": 50651,
+              "major_faults": 2,
+              "rss_mib": 2540.19921875,
+              "io": {
+                "rchar": 32394246,
+                "wchar": 151500,
+                "syscr": 2957,
+                "syscw": 28,
+                "read_bytes": 12288,
+                "write_bytes": 3603595264,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_end": {
+              "wall": 34381.704351033,
+              "cpu": 13.150943734,
+              "user_cpu": 11.537999,
+              "system_cpu": 1.612941,
+              "peak_rss_mib": 3703.3671875,
+              "minor_faults": 50651,
+              "major_faults": 2,
+              "rss_mib": 2540.19921875,
+              "io": {
+                "rchar": 32395512,
+                "wchar": 156915,
+                "syscr": 2961,
+                "syscw": 30,
+                "read_bytes": 12288,
+                "write_bytes": 3603603456,
+                "cancelled_write_bytes": 0
+              }
+            }
+          },
+          "startup_seconds": 0.9074170519961626,
+          "training_matrix": {
+            "shape": [
+              18775,
+              16447
+            ],
+            "dtype": "float32",
+            "c_contiguous": true,
+            "f_contiguous": false,
+            "memmap": true,
+            "mib": 1177.949619293213
+          },
+          "training_labels_sha256": "694ea773081b8d5b7859db626b69288a9510ebb994c708187259d25edc98f16f",
+          "training_weights_sha256": "8dda6c983080a05cb3f4243d17fe925a969c8dffd40144bcb3df9ed85c498bba",
+          "diagnostics": {
+            "n_observed": 775,
+            "n_observed_pos": 160,
+            "n_pseudo": 18000,
+            "n_pseudo_pos": 3884,
+            "frac_pseudo_pos": 0.2157777777777778,
+            "sigma_median": 0.8522030460288591,
+            "sigma_p90": 1.3694572056622871,
+            "tau": 7.0,
+            "gamma_t": 0.15
+          },
+          "fitted_trees_sha256": "70b181090eb0bce63322ee4fa7b7b99b373d06c5d93b46590f7bd069b10945e0",
+          "acquisition_scores_sha256": "569c74d0bd4ce7ecab5b6134ceb66154265c3ff0813c43bae2549af5d0229590",
+          "unique_acquisition_values": 2707,
+          "peak_rss_mib": 3703.3671875,
+          "phases": {
+            "input_generation": {
+              "wall_seconds": 1.1510164080027607,
+              "cpu_seconds": 0.85131182,
+              "user_cpu_seconds": 0.1263280000000001,
+              "system_cpu_seconds": 0.72498,
+              "minor_faults": 6546,
+              "major_faults": 1,
+              "io_bytes_or_calls": {
+                "rchar": 1253,
+                "wchar": 1132,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 8192,
+                "write_bytes": 2368376832,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_allocation": {
+              "wall_seconds": 0.0010815799978445284,
+              "cpu_seconds": 0.0008569039999999362,
+              "user_cpu_seconds": 0.0008580000000000254,
+              "system_cpu_seconds": 0.0,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 1265,
+                "wchar": 2596,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 4096,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_fill_and_labels": {
+              "wall_seconds": 1.467508417998033,
+              "cpu_seconds": 1.2471161039999998,
+              "user_cpu_seconds": 0.4244159999999999,
+              "system_cpu_seconds": 0.822693,
+              "minor_faults": 3305,
+              "major_faults": 1,
+              "io_bytes_or_calls": {
+                "rchar": 1266,
+                "wchar": 3076,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 1235177472,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_fit": {
+              "wall_seconds": 9.577663727999607,
+              "cpu_seconds": 9.574749892,
+              "user_cpu_seconds": 9.574749,
+              "system_cpu_seconds": 0.0,
+              "minor_faults": 51,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 2724,
+                "wchar": 3954,
+                "syscr": 6,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 8192,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_predict": {
+              "wall_seconds": 0.5131015229999321,
+              "cpu_seconds": 0.5130265769999998,
+              "user_cpu_seconds": 0.5130290000000013,
+              "system_cpu_seconds": 0.0,
+              "minor_faults": 689,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 104784,
+                "wchar": 4924,
+                "syscr": 146,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 8192,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_total": {
+              "wall_seconds": 11.581232188997092,
+              "cpu_seconds": 11.357550701000001,
+              "user_cpu_seconds": 10.534858,
+              "system_cpu_seconds": 0.822693,
+              "minor_faults": 4055,
+              "major_faults": 1,
+              "io_bytes_or_calls": {
+                "rchar": 113836,
+                "wchar": 26510,
+                "syscr": 172,
+                "syscw": 14,
+                "read_bytes": 4096,
+                "write_bytes": 1235218432,
+                "cancelled_write_bytes": 0
+              }
+            }
+          }
+        },
+        "candidate_F": {
+          "status": "complete",
+          "mode": "candidate_F",
+          "case": "full",
+          "shape": {
+            "observed": 775,
+            "candidates": 18000,
+            "features": 16447,
+            "process": 32
+          },
+          "source_sha256": "9698bca19eb7db3c18093a47747269d087b8a25f9c6c0b0e1f921cd0ede30ac5",
+          "baseline_public_revision": "1a470916b7157c4108b801f7fa70fb961af5ef7d",
+          "versions": {
+            "python": "3.12.14",
+            "numpy": "2.0.2",
+            "scipy": "1.17.0",
+            "sklearn": "1.8.0"
+          },
+          "effective_joblib_cpus": 1,
+          "configured_n_jobs": -1,
+          "tree_count": 100,
+          "snapshots": {
+            "input_begin": {
+              "wall": 34382.84059289,
+              "cpu": 0.905933456,
+              "user_cpu": 0.832487,
+              "system_cpu": 0.07343999999999999,
+              "peak_rss_mib": 169.5,
+              "minor_faults": 39845,
+              "major_faults": 0,
+              "rss_mib": 168.74609375,
+              "io": {
+                "rchar": 32274690,
+                "wchar": 135,
+                "syscr": 2737,
+                "syscw": 4,
+                "read_bytes": 0,
+                "write_bytes": 0,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "input_ready": {
+              "wall": 34383.747474318,
+              "cpu": 1.364452622,
+              "user_cpu": 1.016754,
+              "system_cpu": 0.34762499999999996,
+              "peak_rss_mib": 2532.0859375,
+              "minor_faults": 46035,
+              "major_faults": 1,
+              "rss_mib": 2524.859375,
+              "io": {
+                "rchar": 32275939,
+                "wchar": 1274,
+                "syscr": 2741,
+                "syscw": 6,
+                "read_bytes": 4096,
+                "write_bytes": 2368376832,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_begin": {
+              "wall": 34383.750682313,
+              "cpu": 1.367659123,
+              "user_cpu": 1.020028,
+              "system_cpu": 0.34762499999999996,
+              "peak_rss_mib": 2532.0859375,
+              "minor_faults": 46035,
+              "major_faults": 1,
+              "rss_mib": 2524.859375,
+              "io": {
+                "rchar": 32277201,
+                "wchar": 2899,
+                "syscr": 2745,
+                "syscw": 8,
+                "read_bytes": 4096,
+                "write_bytes": 2368385024,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "allocation_begin": {
+              "wall": 34383.754963476,
+              "cpu": 1.371926061,
+              "user_cpu": 1.024298,
+              "system_cpu": 0.34762499999999996,
+              "peak_rss_mib": 2532.0859375,
+              "minor_faults": 46046,
+              "major_faults": 1,
+              "rss_mib": 2525.30859375,
+              "io": {
+                "rchar": 32281118,
+                "wchar": 5255,
+                "syscr": 2753,
+                "syscw": 12,
+                "read_bytes": 4096,
+                "write_bytes": 2368389120,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "allocation_end": {
+              "wall": 34383.75614286,
+              "cpu": 1.373079727,
+              "user_cpu": 1.024298,
+              "system_cpu": 0.348779,
+              "peak_rss_mib": 2532.0859375,
+              "minor_faults": 46046,
+              "major_faults": 1,
+              "rss_mib": 2525.30859375,
+              "io": {
+                "rchar": 32282381,
+                "wchar": 7875,
+                "syscr": 2757,
+                "syscw": 14,
+                "read_bytes": 4096,
+                "write_bytes": 2368393216,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "fit_begin": {
+              "wall": 34384.848535475,
+              "cpu": 2.230930529,
+              "user_cpu": 1.634823,
+              "system_cpu": 0.596102,
+              "peak_rss_mib": 3703.26953125,
+              "minor_faults": 56012,
+              "major_faults": 8,
+              "rss_mib": 3703.390625,
+              "io": {
+                "rchar": 32283681,
+                "wchar": 11104,
+                "syscr": 2763,
+                "syscw": 17,
+                "read_bytes": 4096,
+                "write_bytes": 3603574784,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "fit_end": {
+              "wall": 34387.822971328,
+              "cpu": 5.201438831,
+              "user_cpu": 4.594428,
+              "system_cpu": 0.6070019999999999,
+              "peak_rss_mib": 3703.65234375,
+              "minor_faults": 56065,
+              "major_faults": 8,
+              "rss_mib": 3703.83203125,
+              "io": {
+                "rchar": 32286403,
+                "wchar": 15067,
+                "syscr": 2769,
+                "syscw": 19,
+                "read_bytes": 4096,
+                "write_bytes": 3603578880,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "predict_begin": {
+              "wall": 34387.846491598,
+              "cpu": 5.224949848,
+              "user_cpu": 4.594428,
+              "system_cpu": 0.630517,
+              "peak_rss_mib": 3703.65234375,
+              "minor_faults": 56065,
+              "major_faults": 8,
+              "rss_mib": 2525.87890625,
+              "io": {
+                "rchar": 32287703,
+                "wchar": 19651,
+                "syscr": 2775,
+                "syscw": 22,
+                "read_bytes": 4096,
+                "write_bytes": 3603587072,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "predict_end": {
+              "wall": 34388.337163702,
+              "cpu": 5.715525155,
+              "user_cpu": 5.07173,
+              "system_cpu": 0.643787,
+              "peak_rss_mib": 3703.65234375,
+              "minor_faults": 56599,
+              "major_faults": 8,
+              "rss_mib": 2541.83984375,
+              "io": {
+                "rchar": 32392485,
+                "wchar": 24590,
+                "syscr": 2921,
+                "syscw": 24,
+                "read_bytes": 4096,
+                "write_bytes": 3603595264,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_end": {
+              "wall": 34388.33773685,
+              "cpu": 5.716096915,
+              "user_cpu": 5.072241,
+              "system_cpu": 0.643852,
+              "peak_rss_mib": 3703.65234375,
+              "minor_faults": 56599,
+              "major_faults": 8,
+              "rss_mib": 2541.83984375,
+              "io": {
+                "rchar": 32393749,
+                "wchar": 30007,
+                "syscr": 2925,
+                "syscw": 26,
+                "read_bytes": 4096,
+                "write_bytes": 3603603456,
+                "cancelled_write_bytes": 0
+              }
+            }
+          },
+          "startup_seconds": 0.8754905449968646,
+          "training_matrix": {
+            "shape": [
+              18775,
+              16447
+            ],
+            "dtype": "float32",
+            "c_contiguous": false,
+            "f_contiguous": true,
+            "memmap": true,
+            "mib": 1177.949619293213
+          },
+          "training_labels_sha256": "694ea773081b8d5b7859db626b69288a9510ebb994c708187259d25edc98f16f",
+          "training_weights_sha256": "8dda6c983080a05cb3f4243d17fe925a969c8dffd40144bcb3df9ed85c498bba",
+          "diagnostics": {
+            "n_observed": 775,
+            "n_observed_pos": 160,
+            "n_pseudo": 18000,
+            "n_pseudo_pos": 3884,
+            "frac_pseudo_pos": 0.2157777777777778,
+            "sigma_median": 0.8522030460288591,
+            "sigma_p90": 1.3694572056622871,
+            "tau": 7.0,
+            "gamma_t": 0.15
+          },
+          "fitted_trees_sha256": "70b181090eb0bce63322ee4fa7b7b99b373d06c5d93b46590f7bd069b10945e0",
+          "acquisition_scores_sha256": "569c74d0bd4ce7ecab5b6134ceb66154265c3ff0813c43bae2549af5d0229590",
+          "unique_acquisition_values": 2707,
+          "peak_rss_mib": 3703.65234375,
+          "phases": {
+            "input_generation": {
+              "wall_seconds": 0.906881427996268,
+              "cpu_seconds": 0.458519166,
+              "user_cpu_seconds": 0.18426699999999996,
+              "system_cpu_seconds": 0.27418499999999996,
+              "minor_faults": 6190,
+              "major_faults": 1,
+              "io_bytes_or_calls": {
+                "rchar": 1249,
+                "wchar": 1139,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 4096,
+                "write_bytes": 2368376832,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_allocation": {
+              "wall_seconds": 0.0011793840021709912,
+              "cpu_seconds": 0.0011536659999999976,
+              "user_cpu_seconds": 0.0,
+              "system_cpu_seconds": 0.0011540000000000439,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 1263,
+                "wchar": 2620,
+                "syscr": 4,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "matrix_fill_and_labels": {
+              "wall_seconds": 1.0923926149989711,
+              "cpu_seconds": 0.8578508020000002,
+              "user_cpu_seconds": 0.610525,
+              "system_cpu_seconds": 0.24732300000000002,
+              "minor_faults": 9966,
+              "major_faults": 7,
+              "io_bytes_or_calls": {
+                "rchar": 1300,
+                "wchar": 3229,
+                "syscr": 6,
+                "syscw": 3,
+                "read_bytes": 0,
+                "write_bytes": 1235181568,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_fit": {
+              "wall_seconds": 2.974435853000614,
+              "cpu_seconds": 2.970508302,
+              "user_cpu_seconds": 2.959605,
+              "system_cpu_seconds": 0.01089999999999991,
+              "minor_faults": 53,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 2722,
+                "wchar": 3963,
+                "syscr": 6,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 4096,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "classifier_predict": {
+              "wall_seconds": 0.4906721040024422,
+              "cpu_seconds": 0.4905753070000003,
+              "user_cpu_seconds": 0.4773019999999999,
+              "system_cpu_seconds": 0.013270000000000004,
+              "minor_faults": 534,
+              "major_faults": 0,
+              "io_bytes_or_calls": {
+                "rchar": 104782,
+                "wchar": 4939,
+                "syscr": 146,
+                "syscw": 2,
+                "read_bytes": 0,
+                "write_bytes": 8192,
+                "cancelled_write_bytes": 0
+              }
+            },
+            "acquisition_total": {
+              "wall_seconds": 4.587054536998039,
+              "cpu_seconds": 4.3484377919999995,
+              "user_cpu_seconds": 4.052213,
+              "system_cpu_seconds": 0.296227,
+              "minor_faults": 10564,
+              "major_faults": 7,
+              "io_bytes_or_calls": {
+                "rchar": 116548,
+                "wchar": 27108,
+                "syscr": 180,
+                "syscw": 18,
+                "read_bytes": 0,
+                "write_bytes": 1235218432,
+                "cancelled_write_bytes": 0
+              }
+            }
+          }
+        }
+      },
+      "exact_parity": true,
+      "compared_hashes": [
+        "fitted_trees_sha256",
+        "acquisition_scores_sha256",
+        "training_labels_sha256",
+        "training_weights_sha256"
+      ],
+      "acquisition_wall_speedup": 2.52476444210239
+    }
+  ],
+  "target_stack": {
+    "python": "3.12.14",
+    "numpy": "2.0.2",
+    "scipy": "1.17.0",
+    "scikit-learn": "1.8.0"
+  },
+  "measurement_environment": {
+    "os": "Linux",
+    "architecture": "x86_64",
+    "joblib_effective_cpus": 1,
+    "configured_classifier_n_jobs": -1,
+    "blas_and_openmp_thread_limits": 1,
+    "ram_limit_bytes": null
+  },
+  "reproduction_command": "python tests/benchmark_acquisition_layout.py --full --output /tmp/lfbo-layout-benchmark.json"
+}

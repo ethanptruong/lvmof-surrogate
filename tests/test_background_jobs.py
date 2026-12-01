@@ -151,7 +151,9 @@ class BackgroundJobTests(unittest.TestCase):
         self.assertEqual(bo_runner.load_job(status.job_id).phase, "Preparing candidate search...")
         for phase in ("catalog_ready", "search_space_ready", "neighborhood_select",
                       "neighborhood_ready", "target_features", "target_features_ready",
-                      "sample_candidates", "candidates_ready", "candidate_featurization"):
+                      "sample_candidates", "candidates_ready", "candidate_featurization",
+                      "acquisition_matrix_prepare", "acquisition_classifier_fit",
+                      "acquisition_classifier_predict"):
             label = bo_runner._phase_from_line(f"[recommend_resource] time=1234.5 phase={phase} rss_mib=1000.0")
             self.assertIsNotNone(label)
             self.assertNotIn(label, ("Loading features...", "Working..."))

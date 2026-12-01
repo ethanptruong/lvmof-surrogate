@@ -215,6 +215,9 @@ _RESOURCE_PHASES: dict[str, str] = {
     "candidate_featurization": "Featurizing candidate pool...",
     "candidate_features_ready": "Scoring candidates...",
     "surrogate_predictions_ready": "Computing acquisition values...",
+    "acquisition_matrix_prepare": "Preparing acquisition training data...",
+    "acquisition_classifier_fit": "Training acquisition model...",
+    "acquisition_classifier_predict": "Scoring acquisition values...",
     "acquisition_ready": "Selecting recommendation batch...",
 }
 
