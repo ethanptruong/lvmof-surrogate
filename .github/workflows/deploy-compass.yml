@@ -1,0 +1,55 @@
+name: Validate and deploy reviewed COMPASS repair
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - '*.py'
+      - 'app/**'
+      - scripts/compass-repair.json
+      - scripts/deploy_compass.py
+      - scripts/apply_compass_repair.py
+      - .github/workflows/deploy-compass.yml
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: Run the enabled public-source repair with private runtime checks
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130' && (github.event_name == 'push' || inputs.execute)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify guarded edits and cleanup without credentials
+        run: python3 scripts/deploy_compass.py --self-test
+      - name: Verify source overlay preflight
+        run: python3 -m unittest discover -s tests -p test_public_repair_transform.py
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Build, validate isolated recommendation, and deploy enabled repair
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --run
+      - name: Recover interrupted update and remove temporary resources
+        if: always()
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --cleanup

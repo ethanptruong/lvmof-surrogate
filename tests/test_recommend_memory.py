@@ -115,6 +115,23 @@ class PredictionTests(unittest.TestCase):
         self.assertEqual(mu.shape, (0,))
         self.assertEqual(sigma.shape, (0,))
 
+    def test_bootstrap_float32_dtype_is_preserved_for_acquisition_arithmetic(self):
+        X = (np.arange(601 * 4).reshape(601, 4) / 31.0).astype(np.float32)
+        surrogate = self.surrogate_class(None, model_type="xgb")
+        surrogate._get_regressor = lambda: object()
+        surrogate._transform_features = lambda batch: batch
+        surrogate.bootstrap_ensemble = types.SimpleNamespace(
+            predict=lambda batch: (batch.mean(axis=1), batch.std(axis=1)),
+        )
+        surrogate.sigma_scale_ = 1.73
+        expected_mu, expected_sigma = surrogate.bootstrap_ensemble.predict(X)
+        expected_sigma = expected_sigma * 1.73
+        mu, sigma = surrogate.predict(X)
+        self.assertEqual(mu.dtype, expected_mu.dtype)
+        self.assertEqual(sigma.dtype, expected_sigma.dtype)
+        np.testing.assert_array_equal(mu, expected_mu)
+        np.testing.assert_array_equal(sigma, expected_sigma)
+
 
 class ChemBertaLoadingTests(unittest.TestCase):
     def namespace(self, tokenizer_factory=None, model_factory=None):
@@ -201,6 +218,31 @@ class ShapTests(unittest.TestCase):
 
 
 class RecommendationOutputTests(unittest.TestCase):
+    def test_constant_liar_receives_best_score_once(self):
+        tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "_run_recommend")
+        call = next(node for node in ast.walk(function)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "BatchSelector"
+                    and node.func.attr == "constant_liar")
+
+        def constant_liar(surrogate, X_train, y_train, X_candidates,
+                          acquisition_fn, acquisition_name, batch_size,
+                          f_best, **kwargs):
+            return f_best, acquisition_name, batch_size, kwargs
+
+        namespace = {
+            "BatchSelector": types.SimpleNamespace(constant_liar=constant_liar),
+            "surrogate": object(), "X_train_acq": np.zeros((2, 3)),
+            "y_train_acq": np.array([2.0, 7.0]), "X_candidates": np.zeros((9, 3)),
+            "args": types.SimpleNamespace(bo_acquisition="ei", bo_batch_size=3),
+            "f_best_scoped": 7.0, "acq_kwargs": {"f_best": 7.0, "random_state": 42},
+        }
+        actual = eval(compile(ast.Expression(call), str(ROOT / "main.py"), "eval"), namespace)
+        self.assertEqual(actual, (7.0, "ei", 3, {"random_state": 42}))
+
     def test_global_search_has_no_solvent_restriction_without_chemistry(self):
         """Exercise the no-SMILES branch without loading lab data/models."""
         tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))

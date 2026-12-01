@@ -6,6 +6,8 @@ the existing feature caches and recommendation history from concurrent runs.
 from __future__ import annotations
 
 import argparse
+import math
+from numbers import Integral, Real
 import os
 from pathlib import Path
 import sys
@@ -21,6 +23,23 @@ from app.services.bo_runner import (
 )
 
 MAX_DISK_LOG_BYTES = 8 * 1024 * 1024
+
+
+def _finite_metadata(value):
+    """Represent unavailable optional numeric explanations as JSON null.
+
+    Preserve finite values and text. Only the result's optional metadata
+    passes through this helper; CSV contents and required fields stay strict.
+    """
+    if isinstance(value, dict):
+        return {key: _finite_metadata(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_finite_metadata(item) for item in value)
+    if isinstance(value, Real) and not isinstance(value, Integral) and not math.isfinite(value):
+        return None
+    return value
 
 
 def _trim_log(path: Path) -> None:
@@ -133,6 +152,8 @@ def _run_locked_job(job_id: str, executor=None) -> int:
                 _atomic_write_json(state_path, state)
             print(f"[worker] Started {request['kind']} job {job_id}", flush=True)
             result = (executor or _execute)(request["kind"], request["args"])
+            if request["kind"] == "recommend" and isinstance(result, dict) and "meta" in result:
+                result = {**result, "meta": _finite_metadata(result["meta"])}
             # JSON serializability is part of success. A bad result must not
             # leave an apparently successful job which cannot be recovered.
             import json

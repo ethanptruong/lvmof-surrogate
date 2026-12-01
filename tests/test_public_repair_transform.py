@@ -1,0 +1,270 @@
+"""Public-to-public repair tests using synthetic private image variants."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from scripts import apply_compass_repair as repair
+
+
+SCRIPT = Path(repair.__file__).resolve()
+
+
+class PublicRepairTransformTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="public-repair-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.live = self.base / "image"
+        self.before = self.base / "public-before"
+        self.after = self.base / "public-after"
+        for directory in (self.live, self.before, self.after):
+            directory.mkdir()
+
+    def write(self, root, name, text):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        return path
+
+    def fixture(self, name, before, after, live=None):
+        if before is not None:
+            self.write(self.before, name, before)
+        self.write(self.after, name, after)
+        if live is not None or before is not None:
+            self.write(self.live, name, before if live is None else live)
+
+    def plan(self, *names):
+        return {"schema_version": 2, "changed_paths": list(names)}
+
+    def snapshot(self):
+        entries = {}
+        for path in sorted(self.live.rglob("*")):
+            info = path.lstat()
+            value = (info.st_mode, info.st_ino, info.st_mtime_ns)
+            if path.is_symlink():
+                value += (os.readlink(path),)
+            elif path.is_file():
+                value += (path.read_bytes(),)
+            entries[str(path.relative_to(self.live))] = value
+        return entries
+
+    def assert_preflight_rejects(self, plan, errors=ValueError):
+        before = self.snapshot()
+        with self.assertRaises(errors):
+            repair.apply_public_repair(self.live, self.before, self.after, plan)
+        self.assertEqual(self.snapshot(), before)
+
+    def earlier_valid_changes(self):
+        self.fixture("a_first.py", "def first():\n    return 1\n", "def first():\n    return 2\n")
+        self.fixture("new/package/worker.py", None, "def run():\n    return True\n")
+        return ["a_first.py", "new/package/worker.py"]
+
+    def test_preserves_private_units_class_siblings_bytes_and_modes(self):
+        before = '''import os
+
+SETTING = 1
+
+def score(values):
+    """Public score description."""
+    return sum(values)
+
+def report():
+    return "public report"
+
+class Predictor:
+    def predict(self, values):
+        return sum(values)
+
+    def sibling(self):
+        return 1
+'''
+        after = before.replace("import os\n", "import os\nimport math\n")
+        after = after.replace("return sum(values)", "return _sum(values)")
+        after += '\n\ndef _sum(values):\n    return math.fsum(values)\n'
+        private_report = '''def report():
+    # Synthetic private content must remain byte-for-byte.
+    return "private π report"
+'''
+        private_sibling = '''    def sibling(self):
+        # Private method outside the repair scope.
+        return 97
+'''
+        live = before.replace("import os\n", "import os\nimport decimal\n")
+        live = live.replace("SETTING = 1", "SETTING = 97  # private setting")
+        live = live.replace('def report():\n    return "public report"\n', private_report)
+        live = live.replace('    def sibling(self):\n        return 1\n', private_sibling)
+        live += '\n\ndef private_only():\n    return "private extension"\n'
+        # The private code's CRLF endings must survive outside changed units.
+        live = live.replace("\n", "\r\n")
+        self.fixture("model.py", before, after, live)
+        (self.live / "model.py").chmod(0o750)
+        self.fixture("config.py", "LIMIT = 3\n", "LIMIT = 3\n", "LIMIT = 43  # private\n")
+        self.fixture("new/package/worker.py", None, "def run():\n    return True\n")
+        unchanged = self.snapshot()["config.py"]
+        result = repair.apply_public_repair(
+            self.live, self.before, self.after,
+            self.plan("model.py", "new/package/worker.py"),
+        )
+        self.assertEqual(result["changed_files"], 2)
+        payload = (self.live / "model.py").read_bytes()
+        self.assertIn(private_report.replace("\n", "\r\n").encode(), payload)
+        self.assertIn(private_sibling.replace("\n", "\r\n").encode(), payload)
+        self.assertIn(b"SETTING = 97  # private setting\r\n", payload)
+        self.assertIn(b"import decimal\r\n", payload)
+        self.assertIn(b'def private_only():\r\n    return "private extension"\r\n', payload)
+        namespace = {}
+        exec(compile(payload, "model.py", "exec"), namespace)
+        self.assertEqual(namespace["score"]([1, 2, 3]), 6)
+        self.assertEqual(namespace["Predictor"]().predict([1, 2, 3]), 6)
+        self.assertEqual(namespace["Predictor"]().sibling(), 97)
+        self.assertEqual(namespace["private_only"](), "private extension")
+        self.assertEqual(payload.count(b"def _sum("), 1)
+        self.assertIn(b"import math", payload)
+        self.assertEqual(stat.S_IMODE((self.live / "model.py").stat().st_mode), 0o750)
+        self.assertEqual(self.snapshot()["config.py"], unchanged)
+        self.assertEqual((self.live / "new/package/worker.py").read_bytes(), b"def run():\n    return True\n")
+
+    def test_accepts_documentation_punctuation_and_diagnostic_print_differences(self):
+        before = '''def score(values):
+    """Public documentation."""
+    total = 0
+    for value in values:
+        if value < 0:
+            raise ValueError("input - value uses 'quotes'")
+        total += value
+    return total
+'''
+        after = before.replace("return total", "return float(total)")
+        live = before.replace('"""Public documentation."""', '"""Private documentation differs."""')
+        live = live.replace('"input - value uses \'quotes\'"', '"input — value uses ‘quotes’"')
+        live = live.replace("    total = 0", '    print("diagnostic start", len(values))\n    total = 0')
+        live = live.replace("        total += value", '        print("diagnostic value", value)\n        total += value')
+        live = live.replace("def score(values):", "# private comment\ndef score(values):")
+        result = repair.reconcile_source(live, before, after, "example.py")
+        namespace = {}
+        exec(compile(result, "example.py", "exec"), namespace)
+        self.assertIsInstance(namespace["score"]([1, 2]), float)
+        self.assertEqual(namespace["score"]([1, 2]), 3.0)
+        self.assertNotIn("diagnostic start", result)
+
+    def test_changed_target_calculation_signature_and_control_flow_fail_before_writes(self):
+        earlier = self.earlier_valid_changes()
+        before = "def score(values):\n    return sum(values)\n"
+        after = "def score(values):\n    return float(sum(values))\n"
+        variants = (
+            "def score(values):\n    return sum(values) * 2\n",
+            "def score(values, scale=2):\n    return sum(values)\n",
+            "def score(values):\n    if values:\n        return sum(values)\n    return -1\n",
+        )
+        for live in variants:
+            with self.subTest(variant=live):
+                self.fixture("z_target.py", before, after, live)
+                self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
+
+    def test_changed_target_class_method_fails_without_replacing_siblings(self):
+        earlier = self.earlier_valid_changes()
+        before = "class Model:\n    def score(self, x):\n        return x + 1\n\n    def sibling(self):\n        return 1\n"
+        after = before.replace("return x + 1", "return float(x + 1)")
+        live = before.replace("return x + 1", "return x + 97").replace("return 1", "return 33")
+        self.fixture("z_target.py", before, after, live)
+        self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
+
+    def test_print_argument_mutations_are_not_ignored_as_diagnostics(self):
+        earlier = self.earlier_valid_changes()
+        before = "def score(values):\n    return sum(values)\n"
+        after = "def score(values):\n    return float(sum(values))\n"
+        for argument in ("values.pop()", "values.append(7)", "(values := [])", "recompute(values)"):
+            with self.subTest(argument=argument):
+                live = f"def score(values):\n    print({argument})\n    return sum(values)\n"
+                self.fixture("z_target.py", before, after, live)
+                self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
+
+    def test_syntax_failure_and_new_file_collision_fail_before_writes(self):
+        earlier = self.earlier_valid_changes()
+        before = "def score():\n    return 1\n"
+        self.fixture("z_target.py", before, "def invalid(:\n")
+        self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"), (ValueError, SyntaxError))
+        self.fixture("collision.py", None, "PUBLIC = 1\n", "PRIVATE = 97\n")
+        self.assert_preflight_rejects(self.plan(*earlier, "collision.py"))
+
+    def test_new_definition_does_not_overwrite_private_name_collision(self):
+        earlier = self.earlier_valid_changes()
+        before = "def score():\n    return 1\n"
+        after = before + "\ndef new_helper():\n    return 2\n"
+        live = before + "\ndef new_helper():\n    return 97\n"
+        self.fixture("z_target.py", before, after, live)
+        self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
+
+    def test_unsafe_and_duplicate_paths_fail_before_writes(self):
+        earlier = self.earlier_valid_changes()
+        self.assert_preflight_rejects(self.plan(*earlier, earlier[0]))
+        for name in ("../escape.py", "/tmp/escape.py", "nested/../escape.py", "./escape.py", "nested//escape.py"):
+            with self.subTest(name=name):
+                self.assert_preflight_rejects(self.plan(*earlier, name))
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlinks")
+    def test_live_source_parent_and_dangling_symlinks_fail_before_writes(self):
+        earlier = self.earlier_valid_changes()
+        outside = self.base / "outside"
+        outside.mkdir()
+        secret = outside / "source.py"
+        secret.write_text("SYNTHETIC_PRIVATE = 97\n")
+        (self.live / "linked.py").symlink_to(secret)
+        (self.live / "parent").symlink_to(outside, target_is_directory=True)
+        (self.live / "dangling.py").symlink_to(outside / "absent.py")
+        for name in ("linked.py", "parent/new.py", "dangling.py"):
+            with self.subTest(name=name):
+                self.write(self.after, name, "PUBLIC = 1\n")
+                self.assert_preflight_rejects(self.plan(*earlier, name))
+        self.assertEqual(secret.read_text(), "SYNTHETIC_PRIVATE = 97\n")
+        self.assertEqual([path.name for path in outside.iterdir()], ["source.py"])
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlinks")
+    def test_public_template_symlinks_fail_before_writes(self):
+        earlier = self.earlier_valid_changes()
+        source = "def score():\n    return 1\n"
+        target = "def score():\n    return 2\n"
+        outside = self.base / "outside.py"
+        for directory, contents in ((self.before, source), (self.after, target)):
+            with self.subTest(template=directory.name):
+                self.fixture("z_target.py", source, target)
+                outside.write_text(contents)
+                path = directory / "z_target.py"
+                path.unlink()
+                path.symlink_to(outside)
+                self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
+                path.unlink()
+                path.write_text(contents)
+
+    def test_cli_failure_hides_private_source_and_paths(self):
+        earlier = self.earlier_valid_changes()
+        sentinel = "SYNTHETIC_PRIVATE_SENTINEL"
+        self.fixture(
+            "z_target.py", "def score():\n    return 1\n",
+            "def score():\n    return 2\n",
+            f"def score():\n    return '{sentinel}'\n",
+        )
+        plan_path = self.base / "plan.json"
+        plan_path.write_text(json.dumps(self.plan(*earlier, "z_target.py")))
+        before = self.snapshot()
+        child = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.live), str(self.before), str(self.after), str(plan_path)],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertNotEqual(child.returncode, 0)
+        self.assertEqual(json.loads(child.stdout), {"status": "repair_failed"})
+        self.assertEqual(child.stderr, "")
+        self.assertNotIn(sentinel, child.stdout + child.stderr)
+        self.assertNotIn(str(self.live), child.stdout + child.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

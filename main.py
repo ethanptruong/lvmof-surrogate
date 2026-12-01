@@ -219,6 +219,24 @@ def _load(path):
     return None
 
 
+def _log_recommend_phase(phase, matrix=None):
+    """Emit numeric resource diagnostics without chemistry or dataset values."""
+    import time
+    try:
+        import resource
+        peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            resident_pages = int(fh.read().split()[1])
+        rss_mib = resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024.0 ** 2)
+        usage = f" rss_mib={rss_mib:.1f} peak_mib={peak_mib:.1f}"
+    except (ImportError, OSError, ValueError, IndexError):
+        usage = ""
+    dimensions = (f" rows={matrix.shape[0]} columns={matrix.shape[1]}"
+                  if matrix is not None else "")
+    print(f"[recommend_resource] time={time.time():.3f} phase={phase}"
+          f"{usage}{dimensions}", flush=True)
+
+
 def _featurize_data(data_path=None):
     """Run the full featurization pipeline from the Excel file.
 
@@ -676,6 +694,9 @@ def _featurize_fresh(data_path=None):
         print(f"[features] Cache invalidated: schema "
               f"'{cached.get('schema', 'v1_leaky')}' → '{CACHE_SCHEMA}' "
               f"(fold-local KMeans). Re-featurizing.")
+    # A stale cache contains another complete training matrix, which is no
+    # longer needed while rebuilding features from the changed dataset.
+    del cached
 
     print("[features] Featurizing from data file (includes any new experiments)...")
     df = _ld(resolved_path)
@@ -1665,9 +1686,11 @@ def _run_recommend(args):
     }
 
     # 1. Re-featurize from the current data file
+    _log_recommend_phase("load_features")
     X_cv, y_raw, y_remapped, df_merged, mask, process_cols_present = (
         _featurize_fresh(args.data)
     )
+    _log_recommend_phase("features_ready", X_cv)
 
     # 2. Load BO state
     checkpointer = BOCheckpointer()
@@ -1701,7 +1724,9 @@ def _run_recommend(args):
     ck_params = _load(PARAMS_CKPT) or {}
     surrogate = _resolve_surrogate(args.bo_surrogate, ck_params,
                                    ranking_target=args.bo_ranking_target)
+    _log_recommend_phase("fit_surrogate", X_cv)
     surrogate.fit(X_cv, y_raw)
+    _log_recommend_phase("surrogate_ready")
 
     # Sigma is auto-calibrated inside RegressionSurrogate.fit via K-fold CV.
     # A well-calibrated scalar sits near 1.0; far-from-1.0 values mean raw
@@ -2251,9 +2276,11 @@ def _run_recommend(args):
         total_volume_ml=TOTAL_VOLUME_ML,
     )
     X_candidates = featurizer.featurize(candidates)
+    _log_recommend_phase("candidate_features_ready", X_candidates)
 
     # 6. Score candidates
     mu, sigma = surrogate.predict(X_candidates)
+    _log_recommend_phase("surrogate_predictions_ready")
 
     acq_kwargs = {
         "f_best": f_best_scoped,
@@ -2263,8 +2290,10 @@ def _run_recommend(args):
     }
     acq_vals = _compute_acquisition(
         args.bo_acquisition, surrogate,
-        X_train_acq, y_train_acq, X_candidates, **acq_kwargs
+        X_train_acq, y_train_acq, X_candidates,
+        predictions=(mu, sigma), **acq_kwargs
     )
+    _log_recommend_phase("acquisition_ready")
 
     # -- Degenerate-acquisition fallback chain ---
     # LFBO / LFBO-SSL output P(score >= tau) in [0, 1]. When the scoped
@@ -2314,7 +2343,8 @@ def _run_recommend(args):
         if _primary == "lfbo_ssl":
             lfbo_vals = _compute_acquisition(
                 "lfbo", surrogate,
-                X_train_acq, y_train_acq, X_candidates, **acq_kwargs
+                X_train_acq, y_train_acq, X_candidates,
+                predictions=(mu, sigma), **acq_kwargs
             )
             _chain.append(_summarize("lfbo", lfbo_vals))
             if not _is_degenerate(lfbo_vals):
@@ -2390,7 +2420,7 @@ def _run_recommend(args):
         batch_indices = BatchSelector.constant_liar(
             surrogate, X_train_acq, y_train_acq, X_candidates,
             None, args.bo_acquisition, args.bo_batch_size,
-            f_best_scoped, **acq_kwargs,
+            **acq_kwargs,
         )
 
     kb_mask = np.zeros(len(candidates), dtype=bool)

@@ -1,0 +1,744 @@
+"""Build a reviewed repair over the live image, test a snapshot copy, then update.
+
+Private source stays in private images; repairs use only public source inputs.
+Scientific output stays on the disposable Fly volume. CI prints allowlisted
+status/measurement records only. Runtime resource IDs/configuration stay in a
+private runner file for cancellation cleanup. No identifier is hardcoded here.
+"""
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+APP = os.environ.get("FLY_APP", "mof-compass")
+ROOT = Path(__file__).resolve().parents[1]
+MARKER = "COMPASS_REPAIR_V1 "
+STAGE = "initialization"
+OWNER_KEY = "compass-repair-smoke"
+
+
+class RepairError(Exception):
+    pass
+
+
+def emit(status, **fields):
+    print(json.dumps({"status": status, **fields}, sort_keys=True), flush=True)
+
+
+def capture(command, *, input_bytes=None, timeout=60, cwd=None):
+    result = subprocess.run(command, input=input_bytes, capture_output=True,
+                            timeout=timeout, cwd=cwd, check=False)
+    if result.returncode:
+        raise RepairError("command_failed")
+    if len(result.stdout) > 8 * 1024 * 1024:
+        raise RepairError("command_output_too_large")
+    return result.stdout
+
+
+def api(method, path, body=None, *, nonce=None):
+    if not re.fullmatch(r"[a-z0-9-]+", APP):
+        raise RepairError("invalid_app")
+    headers = {"Authorization": "Bearer " + os.environ["FLY_API_TOKEN"],
+               "Content-Type": "application/json"}
+    if nonce:
+        headers["fly-machine-lease-nonce"] = nonce
+    request = urllib.request.Request("https://api.machines.dev/v1/apps/" + APP + path,
+        data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            raw = response.read(8 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        raise RepairError("api_http_" + str(exc.code)) from None
+    if len(raw) > 8 * 1024 * 1024:
+        raise RepairError("api_response_too_large")
+    return json.loads(raw) if raw else {}
+
+
+def state_path():
+    return Path(os.environ["RUNNER_TEMP"]) / "compass-repair-state.json"
+
+
+def save_state(state):
+    path = state_path()
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        json.dump(state, handle)
+        temporary = Path(handle.name)
+    temporary.chmod(0o600)
+    os.replace(temporary, path)
+
+
+def load_manifest(path):
+    plan = json.loads(path.read_bytes())
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds"}
+    if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
+        raise RepairError("invalid_manifest")
+    if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
+        raise RepairError("invalid_public_baseline")
+    paths = plan.get("paths")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 100:
+        raise RepairError("invalid_manifest_files")
+    seen = set()
+    for name in paths:
+        if not isinstance(name, str) or not re.fullmatch(r"(?:[A-Za-z0-9_.-]+\.py|app/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.py|Dockerfile|docker-entrypoint\.sh|requirements\.txt|fly\.toml|\.streamlit/config\.toml)", name) or name in seen or ".." in name.split("/"):
+            raise RepairError("invalid_patch_path")
+        seen.add(name)
+    changed = plan.get("changed_paths")
+    if not isinstance(changed, list) or not changed or any(not isinstance(name, str) for name in changed) or len(set(changed)) != len(changed) or not set(changed) <= seen:
+        raise RepairError("invalid_changed_paths")
+    timeout = plan.get("smoke_timeout_seconds", 1200)
+    if type(timeout) is not int or not 60 <= timeout <= 1800:
+        raise RepairError("invalid_smoke_timeout")
+    return plan
+
+
+def remote_probe(request):
+    import hashlib
+    import os
+    from pathlib import Path
+    import urllib.request
+
+    hashes = {}
+    for name in request.get("paths", []):
+        path = Path("/app") / name
+        if path.is_symlink() or not path.resolve().is_relative_to(Path("/app")):
+            raise ValueError("unsafe_source_path")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    mount_type, prefix_length = None, -1
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        mount = left.split()[4]
+        if ("/tmp" == mount or "/tmp".startswith(mount.rstrip("/") + "/")) and len(mount) > prefix_length:
+            mount_type, prefix_length = right.split()[0], len(mount)
+    space = os.statvfs("/tmp")
+    health = None
+    if request.get("health"):
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=3) as response:
+                health = response.status == 200
+        except Exception:
+            health = False
+    repair_id = None
+    marker = Path("/repair/public-repair-id")
+    if marker.is_file() and not marker.is_symlink():
+        value = marker.read_text().strip()
+        if len(value) == 64 and all(char in "0123456789abcdef" for char in value): repair_id = value
+    return {"hashes": hashes, "repair_id": repair_id, "scratch_filesystem": mount_type if mount_type in {"ext4", "ext3", "ext2", "xfs", "btrfs", "overlay", "tmpfs", "ramfs"} else "other",
+            "scratch_disk_backed": mount_type not in (None, "tmpfs", "ramfs"),
+            "scratch_available_bytes": space.f_bavail * space.f_frsize, "health": health}
+
+
+def remote_smoke(request):
+    """Run the real recommendation page and worker, with private local logs."""
+    import ast
+    import csv
+    import gc
+    import json
+    import math
+    import os
+    from pathlib import Path
+    import re
+    import resource
+    import shutil
+    import subprocess
+    import sys
+    import time
+
+    if os.environ.get("COMPASS_REPAIR_SMOKE") != request["owner"]:
+        raise ValueError("not_a_smoke_machine")
+    saved_out, saved_err = os.dup(1), os.dup(2)
+    output = Path("/data") / ("repair-smoke-" + request["owner"] + ".log")
+    log_fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.dup2(log_fd, 1); os.dup2(log_fd, 2); os.close(log_fd)
+    result = {"ok": False, "phase": "Starting...", "error_category": "smoke_failed", "fixture_selected": False}
+    start = time.monotonic()
+    initial_free = os.statvfs("/tmp").f_bavail * os.statvfs("/tmp").f_frsize
+    minimum_free = initial_free
+    resource_phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}
+    exception_types = {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}
+    source_paths = set(request.get("source_paths", []))
+    def diagnose(lines):
+        for line in lines[-400:]:
+            if "[recommend_resource]" in line:
+                fields = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_.-]+)", line))
+                if fields.get("phase") in resource_phases:
+                    result["resource_phase"] = fields["phase"]
+                    for key in ("rss_mib", "peak_mib", "rows", "columns"):
+                        raw = fields.get(key, "")
+                        if re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,3})?", raw):
+                            result["resource_" + key] = float(raw) if "." in raw else int(raw)
+            trace = re.match(r'^\s*File "(/app/[^"\n]+)", line ([0-9]{1,8}),', line)
+            if trace and trace[1][5:] in source_paths:
+                result["traceback_file"] = Path(trace[1]).name
+                result["traceback_line"] = int(trace[2])
+            error = re.match(r"^([A-Za-z][A-Za-z0-9_]*):", line)
+            if error and error[1] in exception_types: result["exception_type"] = error[1]
+    try:
+        os.chdir("/app"); sys.path.insert(0, "/app")
+        for name in ("data", "checkpoints", "docs"):
+            target = Path("/data") / name
+            if not target.is_dir():
+                raise ValueError("snapshot_directory_missing")
+            path = Path("/app") / name
+            if path.is_symlink(): path.unlink()
+            elif path.exists(): shutil.rmtree(path)
+            path.symlink_to(target, target_is_directory=True)
+        os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + request["owner"]
+        selection = '''import json
+from collections import Counter
+import pandas as pd
+from config import DATA_FILE_PATH, COLMAP
+df = pd.read_excel(DATA_FILE_PATH)
+linker, precursor = COLMAP["linker1"], COLMAP["precursor"]
+mask = df[linker].astype(str).str.contains("Sn", regex=False) & df[precursor].astype(str).str.contains("Au", regex=False)
+rows = df.loc[mask]
+def clean(value): return None if pd.isna(value) or not str(value).strip() else str(value).strip()
+tuples = [(clean(row[linker]), clean(row[precursor]), clean(row.get(COLMAP["modulator"]))) for _, row in rows.iterrows()]
+if not tuples: raise ValueError("no_recorded_sn_au_chemistry")
+chemistry = Counter(tuples).most_common(1)[0][0]
+print(json.dumps({"linker":chemistry[0],"precursor":chemistry[1],"modulator":chemistry[2]}))
+'''
+        chosen = subprocess.run([sys.executable, "-c", selection], capture_output=True, timeout=120, check=False)
+        if chosen.returncode:
+            result["error_category"] = "chemistry_selection_failed"
+            return result
+        chemistry = json.loads(chosen.stdout)
+        result["fixture_selected"] = True
+        del chosen; gc.collect()
+        from streamlit.testing.v1 import AppTest
+        from app.services import bo_runner
+        page = "/app/app/pages/2_Recommend.py"
+        app = AppTest.from_file(page, default_timeout=30).run()
+        if app.exception: raise ValueError("ui_exception")
+        app.text_input(key="rec_linker").set_value(chemistry["linker"])
+        app.text_input(key="rec_precursor").set_value(chemistry["precursor"])
+        app.text_input(key="rec_modulator").set_value(chemistry["modulator"] or "")
+        next(item for item in app.slider if item.label == "Batch size").set_value(3)
+        next(item for item in app.selectbox if item.label == "Surrogate model").set_value("rf_cl_mi")
+        next(item for item in app.selectbox if item.label == "Acquisition function").set_value("lfbo_ssl")
+        for label, value in (("Use feasibility prior", False), ("Restrict to observed solvent pairs", True), ("Include metal:linker ratio in search", False)):
+            next(item for item in app.checkbox if item.label == label).set_value(value)
+        app.run()
+        if app.exception or app.button[0].disabled: raise ValueError("ui_launch_disabled")
+        app.button[0].click().run()
+        if app.exception: raise ValueError("ui_exception")
+        job = app.query_params.get("job")
+        job = job[0] if isinstance(job, list) else job
+        if not job: raise ValueError("job_reference_missing")
+        deadline = time.monotonic() + int(request["timeout_seconds"])
+        phases = {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Working...", "Done", "Failed"}
+        while time.monotonic() < deadline:
+            status = bo_runner.load_job(job)
+            if status is None: raise ValueError("job_record_missing")
+            bo_runner.refresh_status(status)
+            diagnose(status.log)
+            result["phase"] = status.phase if status.phase in phases else "Working..."
+            space = os.statvfs("/tmp"); minimum_free = min(minimum_free, space.f_bavail * space.f_frsize)
+            if not status.running: break
+            app.run()
+            if app.exception: raise ValueError("ui_exception")
+            time.sleep(5)
+        else:
+            result["error_category"] = "recommendation_timeout"
+            return result
+        result["worker_exit_code"] = status.exit_code
+        if status.error:
+            error = status.error.lower()
+            result["error_category"] = "memory_failure" if "memory" in error or "sigkill" in error or "137" in error else "worker_failed"
+            return result
+        process = bo_runner._PROCESSES.get(job)
+        if process is not None: process.wait(timeout=10)
+        csv_path = Path(status.result["csv_path"])
+        if not csv_path.resolve().is_relative_to(Path("/data")):
+            raise ValueError("result_outside_copy")
+        count, ranks = 0, []
+        with csv_path.open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                count += 1
+                rank = row.get("batch_rank", "").strip()
+                if not rank or rank.lower() == "nan": continue
+                number = float(rank)
+                if not number.is_integer(): raise ValueError("incorrect_batch_size")
+                ranks.append(int(number))
+                if not all(math.isfinite(float(row[key])) for key in ("pxrd_predicted", "uncertainty", "acquisition_value")):
+                    raise ValueError("nonfinite_recommendation")
+        if count < 3 or sorted(ranks) != [1, 2, 3]: raise ValueError("incorrect_batch_size")
+        recovered = AppTest.from_file(page, default_timeout=30)
+        recovered.query_params["job"] = job
+        recovered.run()
+        if recovered.exception or recovered.session_state["rec_csv"] != str(csv_path) or not any(item.value == "Recommendations" for item in recovered.subheader):
+            raise ValueError("ui_recovery_failed")
+        result.update(ok=True, error_category=None, recommendations=3, candidate_pool_rows=count, ui_recovery=True)
+        return result
+    except Exception as exc:
+        if type(exc).__name__ in exception_types: result["exception_type"] = type(exc).__name__
+        known = {"snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed"}
+        result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in known else "smoke_exception"
+        return result
+    finally:
+        result["elapsed_seconds"] = round(time.monotonic() - start, 2)
+        result["worker_peak_rss_kib"] = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+        result["parent_peak_rss_kib"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        result["scratch_bytes_used_peak"] = max(0, initial_free - minimum_free)
+        for name, path in (("cgroup_current_bytes", "/sys/fs/cgroup/memory.current"), ("cgroup_peak_bytes", "/sys/fs/cgroup/memory.peak")):
+            try:
+                value = Path(path).read_text().strip()
+                if value.isdecimal(): result[name] = int(value)
+            except OSError: pass
+        try:
+            counters = dict(line.split() for line in Path("/sys/fs/cgroup/memory.events").read_text().splitlines())
+            result["oom_kill_count"] = int(counters.get("oom_kill", 0))
+        except (OSError, ValueError): pass
+        try:
+            counters = {line.split(":", 1)[0]: line.split(":", 1)[1].split()[0] for line in Path("/proc/meminfo").read_text().splitlines()}
+            result["memory_total_kib"] = int(counters["MemTotal"])
+            result["memory_available_kib"] = int(counters["MemAvailable"])
+        except (OSError, ValueError, KeyError): pass
+        sys.stdout.flush(); sys.stderr.flush()
+        os.dup2(saved_out, 1); os.dup2(saved_err, 2); os.close(saved_out); os.close(saved_err)
+
+
+def ssh(machine_id, function, payload, *, timeout=60):
+    if not re.fullmatch(r"[a-f0-9]{6,32}", machine_id):
+        raise RepairError("invalid_machine_id")
+    program = inspect.getsource(function)
+    program += "\nimport json, sys\ntry:\n    result=" + function.__name__ + "(json.loads(sys.stdin.buffer.read(4194305)))\n"
+    program += "    print(" + repr(MARKER) + "+json.dumps(result))\nexcept Exception:\n    sys.exit(1)\n"
+    raw = capture(["flyctl", "ssh", "console", "-a", APP, "--machine", machine_id, "-q", "-C", "python -I -B -c " + shlex.quote(program)], input_bytes=json.dumps(payload).encode(), timeout=timeout)
+    lines = [line[len(MARKER):] for line in raw.decode().splitlines() if line.startswith(MARKER)]
+    if len(lines) != 1: raise RepairError("invalid_remote_response")
+    return json.loads(lines[0])
+
+
+def source_state(probe, manifest):
+    hashes = probe["hashes"]
+    if all(hashes.get(row["path"]) == row["after_sha256"] for row in manifest["files"]): return "after"
+    if all(hashes.get(row["path"]) == row["before_sha256"] for row in manifest["files"]): return "before"
+    raise RepairError("live_source_hash_mismatch")
+
+
+def report_smoke_exit(machine_id):
+    """Allowlisted machine exit evidence after an interrupted SSH probe."""
+    try:
+        machine = api("GET", "/machines/" + machine_id)
+        result = {"metadata_available": True}
+        states = {"created", "starting", "started", "stopping", "stopped", "suspended", "destroying", "destroyed"}
+        if machine.get("state") in states: result["machine_state"] = machine["state"]
+        for event in machine.get("events", [])[:40]:
+            request = event.get("request") or {}
+            value = (request.get("MonitorEvent") or {}).get("exit_event") or request.get("exit_event")
+            if not isinstance(value, dict): continue
+            for key in ("exit_code", "guest_exit_code", "signal", "guest_signal"):
+                if type(value.get(key)) is int: result[key] = value[key]
+            if type(value.get("oom_killed")) is bool: result["oom_killed"] = value["oom_killed"]
+            break
+        emit("smoke_machine_exit", **result)
+    except Exception:
+        emit("smoke_machine_exit", metadata_available=False)
+
+
+def wait_for(fetch, predicate, *, seconds=180):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = fetch()
+        if predicate(value): return value
+        time.sleep(5)
+    raise RepairError("wait_timeout")
+
+
+def newest_snapshot(volume_id):
+    snapshots = api("GET", "/volumes/" + volume_id + "/snapshots")
+    ready = [row for row in snapshots if row.get("status") == "created" and row.get("id")]
+    if not ready: raise RepairError("verified_snapshot_missing")
+    selected = max(ready, key=lambda row: row.get("created_at", ""))
+    created = datetime.fromisoformat(selected["created_at"].replace("Z", "+00:00"))
+    if created < datetime.now(timezone.utc) - timedelta(hours=36):
+        raise RepairError("backup_snapshot_too_old")
+    return selected
+
+
+def fresh_snapshot(volume_id):
+    old_ids = {row["id"] for row in api("GET", "/volumes/" + volume_id + "/snapshots")}
+    api("POST", "/volumes/" + volume_id + "/snapshots", {})
+    return wait_for(lambda: api("GET", "/volumes/" + volume_id + "/snapshots"),
+        lambda rows: any(row.get("id") not in old_ids and row.get("status") == "created" for row in rows), seconds=300)
+
+
+def public_repair_inputs(plan):
+    """Read the reviewed public working tree, never the deployed source."""
+    repaired = {}
+    for name in plan["changed_paths"]:
+        path = ROOT / name
+        if any(parent.is_symlink() for parent in (path, *path.parents) if parent != ROOT and ROOT in parent.parents):
+            raise RepairError("unsafe_public_source_path")
+        if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            raise RepairError("invalid_public_source_file")
+        repaired[name] = path.read_bytes()
+    identity = {"plan": plan, "public_files": {name: hashlib.sha256(data).hexdigest() for name, data in repaired.items()}}
+    repair_id = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return repaired, repair_id
+
+
+def image_probe(reference, paths):
+    program = inspect.getsource(remote_probe)
+    program += "\nimport json,sys\nprint(json.dumps(remote_probe(json.loads(sys.stdin.buffer.read(65537)))))\n"
+    raw = capture(["docker", "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=128m", "--cpus=1", "--entrypoint", "python", reference, "-I", "-B", "-c", program], input_bytes=json.dumps({"paths": paths}).encode(), timeout=90)
+    result = json.loads(raw)
+    hashes = result.get("hashes", {})
+    if set(hashes) != set(paths) or any(value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)) for value in hashes.values()):
+        raise RepairError("invalid_image_probe")
+    return result
+
+
+def runtime_manifest(plan, before, after, repair_id):
+    """Generate private runtime guards; these never enter the public repository."""
+    paths = plan["paths"]
+    if set(before) != set(paths) or set(after) != set(paths) or any(value is None for value in after.values()):
+        raise RepairError("image_source_missing")
+    changed = {name for name in paths if before[name] != after[name]}
+    if changed != set(plan["changed_paths"]):
+        raise RepairError("unexpected_image_source_changes")
+    return {"repair_id": repair_id, "files": [{"path": name, "before_sha256": before[name], "after_sha256": after[name]} for name in paths]}
+
+
+def build_candidate(plan, image_ref, state, live_probe):
+    digest = image_ref.get("digest", "")
+    if image_ref.get("registry") != "registry.fly.io" or image_ref.get("repository") != APP or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise RepairError("invalid_live_image_digest")
+    base = "registry.fly.io/" + APP + "@" + digest
+    tag = "registry.fly.io/" + APP + ":repair-" + state["owner"]
+    repaired, repair_id = public_repair_inputs(plan)
+    capture(["flyctl", "auth", "docker"], timeout=60)
+    capture(["docker", "pull", base], timeout=900)
+    base_probe = image_probe(base, plan["paths"])
+    if base_probe["hashes"] != live_probe["hashes"]:
+        raise RepairError("live_source_differs_from_pinned_image")
+    if base_probe.get("repair_id") == repair_id and live_probe.get("repair_id") == repair_id:
+        manifest = {"repair_id": repair_id, "files": [{"path": name, "before_sha256": value, "after_sha256": value} for name, value in base_probe["hashes"].items()]}
+        return base, manifest, True
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="compass-build-") as directory:
+        context = Path(directory)
+        (context / "compass-repair.json").write_text(json.dumps(plan))
+        (context / "public-repair-id").write_text(repair_id + "\n")
+        (context / "baseline").mkdir(); (context / "repaired").mkdir()
+        baseline_paths = set(capture(["git", "ls-tree", "-r", "--name-only", plan["baseline_commit"], "--", *plan["changed_paths"]], cwd=ROOT).decode().splitlines())
+        if not baseline_paths <= set(plan["changed_paths"]): raise RepairError("unexpected_public_baseline_paths")
+        for name in plan["changed_paths"]:
+            updated = context / "repaired" / name; updated.parent.mkdir(parents=True, exist_ok=True)
+            updated.write_bytes(repaired[name])
+            if name in baseline_paths:
+                original = context / "baseline" / name; original.parent.mkdir(parents=True, exist_ok=True)
+                original.write_bytes(capture(["git", "show", plan["baseline_commit"] + ":" + name], cwd=ROOT))
+        shutil.copyfile(ROOT / "scripts/apply_compass_repair.py", context / "apply_compass_repair.py")
+        (context / "Dockerfile").write_text("ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY compass-repair.json apply_compass_repair.py public-repair-id /repair/\nCOPY baseline/ /repair/baseline/\nCOPY repaired/ /repair/repaired/\nRUN python -I -B /repair/apply_compass_repair.py /app /repair/baseline /repair/repaired /repair/compass-repair.json\n")
+        capture(["docker", "build", "--build-arg", "BASE_IMAGE=" + base, "--tag", tag, str(context)], timeout=900)
+    candidate_probe = image_probe(tag, plan["paths"])
+    if candidate_probe.get("repair_id") != repair_id: raise RepairError("candidate_repair_identity_missing")
+    manifest = runtime_manifest(plan, base_probe["hashes"], candidate_probe["hashes"], repair_id)
+    state["runtime_manifest"] = manifest; save_state(state)
+    capture(["docker", "push", tag], timeout=900)
+    inspected = json.loads(capture(["docker", "image", "inspect", tag]))
+    references = inspected[0].get("RepoDigests", [])
+    reference = next((value for value in references if value.startswith("registry.fly.io/" + APP + "@sha256:")), None)
+    if not reference or not re.fullmatch(re.escape("registry.fly.io/" + APP + "@sha256:") + r"[a-f0-9]{64}", reference):
+        raise RepairError("candidate_digest_missing")
+    state["candidate_image"] = reference; save_state(state)
+    return reference, manifest, False
+
+
+def wait_health(machine_id, manifest, *, seconds=180):
+    deadline = time.monotonic() + seconds
+    paths = [row["path"] for row in manifest["files"]]
+    while time.monotonic() < deadline:
+        try:
+            machine = api("GET", "/machines/" + machine_id)
+            if machine.get("state") == "started":
+                probe = ssh(machine_id, remote_probe, {"paths": paths, "health": True}, timeout=30)
+                if probe.get("health") and source_state(probe, manifest) == "after": return
+        except RepairError:
+            pass
+        time.sleep(5)
+    raise RepairError("production_health_failed")
+
+
+def get_lease(machine_id):
+    try:
+        response = api("GET", "/machines/" + machine_id + "/lease")
+        return response.get("data") or {}
+    except RepairError as exc:
+        if str(exc) == "api_http_404": return {}
+        raise
+
+
+def rollback_if_needed(state):
+    if not state.get("production_update_pending") or state.get("production_verified"): return
+    current = api("GET", "/machines/" + state["production_id"])
+    if current["config"]["image"] != state["candidate_image"]:
+        if current["config"]["image"] == state["original_config"]["image"]:
+            state["production_update_pending"] = False; save_state(state); return
+        raise RepairError("rollback_refused_unexpected_image")
+    expected = copy.deepcopy(state["original_config"]); expected["image"] = state["candidate_image"]
+    if current["config"] != expected:
+        raise RepairError("rollback_refused_configuration_drift")
+    lease = get_lease(state["production_id"])
+    if lease.get("nonce") and lease["nonce"] != state.get("lease_nonce"):
+        raise RepairError("rollback_refused_other_lease")
+    if not lease.get("nonce"):
+        renewed = api("POST", "/machines/" + state["production_id"] + "/lease", {"ttl": 600, "description": "COMPASS repair rollback"})
+        state["lease_nonce"] = renewed["data"]["nonce"]; save_state(state)
+        current = api("GET", "/machines/" + state["production_id"])
+        if current["config"] != expected: raise RepairError("rollback_refused_configuration_drift")
+    api("POST", "/machines/" + state["production_id"], {"config": state["original_config"], "current_version": current["instance_id"]}, nonce=state.get("lease_nonce"))
+    wait_for(lambda: api("GET", "/machines/" + state["production_id"]), lambda value: value.get("state") == "started")
+    wait_for(lambda: ssh(state["production_id"], remote_probe, {"paths": [], "health": True}, timeout=30), lambda value: value.get("health") is True)
+    state["production_update_pending"] = False; save_state(state)
+    emit("production_rolled_back")
+
+
+def cleanup(state):
+    # Leave the remaining workflow budget for rollback and resource deletion.
+    signal.alarm(0)
+    errors = []
+    try: rollback_if_needed(state)
+    except Exception: errors.append("rollback_failed")
+    try:
+        machines = api("GET", "/machines")
+        owned = [m for m in machines if m.get("config", {}).get("metadata", {}).get(OWNER_KEY) == state["owner"]]
+        for machine in owned:
+            if machine["id"] == state.get("production_id"): raise RepairError("cleanup_target_conflict")
+            api("DELETE", "/machines/" + machine["id"] + "?force=true")
+        volumes = api("GET", "/volumes")
+        for volume in volumes:
+            if volume.get("name") != state["volume_name"]: continue
+            if volume["id"] == state.get("production_volume"): raise RepairError("cleanup_target_conflict")
+            if volume.get("state") in ("pending_destroy", "destroyed"): continue
+            def detached_volume():
+                try: return api("GET", "/volumes/" + volume["id"])
+                except RepairError as exc:
+                    if str(exc) == "api_http_404": return {"state": "destroyed"}
+                    raise
+            detached = wait_for(detached_volume, lambda value: not value.get("attached_machine_id"), seconds=120)
+            if detached.get("state") not in ("pending_destroy", "destroyed"):
+                api("DELETE", "/volumes/" + volume["id"])
+    except Exception: errors.append("temporary_cleanup_failed")
+    if state.get("lease_nonce"):
+        try:
+            lease = get_lease(state["production_id"])
+            if lease.get("nonce") == state["lease_nonce"]:
+                api("DELETE", "/machines/" + state["production_id"] + "/lease", nonce=state["lease_nonce"])
+            state.pop("lease_nonce", None); save_state(state)
+        except Exception: errors.append("lease_release_failed")
+    if errors:
+        emit("cleanup_incomplete", rollback_failed="rollback_failed" in errors,
+             temporary_cleanup_failed="temporary_cleanup_failed" in errors)
+        raise RepairError("cleanup_incomplete")
+    state_path().unlink(missing_ok=True)
+    emit("temporary_resources_removed")
+
+
+def deploy(plan):
+    global STAGE
+    if not plan["enabled"]:
+        emit("deployment_disabled"); return
+    run_id = os.environ["GITHUB_RUN_ID"] + "-" + os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    if not re.fullmatch(r"[0-9]{1,20}-[0-9]{1,4}", run_id): raise RepairError("invalid_run_id")
+    owner = hashlib.sha256(run_id.encode()).hexdigest()[:16]
+    STAGE = "discover_production"
+    machines = api("GET", "/machines")
+    targets = [m for m in machines if not m.get("config", {}).get("metadata", {}).get(OWNER_KEY) and m.get("state") == "started" and any(mount.get("path") == "/data" for mount in m.get("config", {}).get("mounts", []))]
+    if len(targets) != 1: raise RepairError("production_selection_ambiguous")
+    production = targets[0]; config = production["config"]
+    guest = config.get("guest", {})
+    if (guest.get("cpu_kind"), guest.get("cpus"), guest.get("memory_mb")) != ("shared", 2, 2048): raise RepairError("unexpected_production_size")
+    mounts = [mount for mount in config["mounts"] if mount.get("path") == "/data"]
+    if len(mounts) != 1: raise RepairError("unexpected_volume_mounts")
+    volume_id = mounts[0]["volume"]
+    volume = api("GET", "/volumes/" + volume_id)
+    if volume.get("encrypted") is not True or volume.get("attached_machine_id") != production["id"]: raise RepairError("invalid_production_volume")
+    paths = plan["paths"]
+    probe = ssh(production["id"], remote_probe, {"paths": paths})
+    if probe.get("scratch_disk_backed") is not True: raise RepairError("disk_backed_scratch_required")
+    emit("production_scratch_verified", filesystem=probe["scratch_filesystem"], available_bytes=probe["scratch_available_bytes"])
+    state = {"owner": owner, "volume_name": "repair_smoke_" + owner,
+        "production_id": production["id"], "production_volume": volume_id,
+        "original_config": config, "production_update_pending": False, "production_verified": False}
+    save_state(state)
+    try:
+        STAGE = "build_candidate"
+        candidate, manifest, already_applied = build_candidate(plan, production["image_ref"], state, probe)
+        if already_applied:
+            health = ssh(production["id"], remote_probe, {"paths": paths, "health": True})
+            if source_state(health, manifest) != "after" or health.get("health") is not True: raise RepairError("existing_repair_verification_failed")
+            emit("repair_already_applied", source_files=len(paths), web_health=True)
+            return
+        emit("candidate_built", source_files=len(paths))
+        STAGE = "restore_smoke_volume"
+        snapshot = newest_snapshot(volume_id)
+        restored = api("POST", "/volumes", {"name": state["volume_name"], "region": production["region"], "size_gb": volume["size_gb"], "snapshot_id": snapshot["id"], "encrypted": True, "auto_backup_enabled": False, "compute": {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}})
+        state["smoke_volume"] = restored["id"]; save_state(state)
+        wait_for(lambda: api("GET", "/volumes/" + state["smoke_volume"]), lambda value: value.get("state") == "created", seconds=300)
+        STAGE = "create_smoke_machine"
+        staged = api("POST", "/machines", {"name": "repair-smoke-" + owner, "region": production["region"], "skip_service_registration": True, "config": {"image": candidate, "guest": {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}, "services": [], "checks": {}, "init": {"exec": ["/bin/sleep", "infinity"]}, "env": {"COMPASS_REPAIR_SMOKE": owner, "COMPASS_DATA_DIR": "/data", "HF_HOME": "/data/.hf_cache"}, "mounts": [{"volume": state["smoke_volume"], "path": "/data"}], "metadata": {OWNER_KEY: owner}, "restart": {"policy": "no"}}})
+        state["smoke_machine"] = staged["id"]; save_state(state)
+        wait_for(lambda: api("GET", "/machines/" + staged["id"]), lambda value: value.get("state") == "started")
+        staged_probe = ssh(staged["id"], remote_probe, {"paths": paths})
+        if source_state(staged_probe, manifest) != "after" or staged_probe.get("scratch_disk_backed") is not True: raise RepairError("staging_preflight_failed")
+        emit("staging_scratch_verified", filesystem=staged_probe["scratch_filesystem"], available_bytes=staged_probe["scratch_available_bytes"])
+        STAGE = "real_recommendation_smoke"
+        timeout = plan.get("smoke_timeout_seconds", 1200)
+        if type(timeout) is not int or not 60 <= timeout <= 1800: raise RepairError("invalid_smoke_timeout")
+        try:
+            smoke = ssh(staged["id"], remote_smoke, {"owner": owner, "timeout_seconds": timeout, "source_paths": paths}, timeout=timeout + 240)
+        except Exception:
+            report_smoke_exit(staged["id"])
+            raise
+        safe = {key: value for key, value in smoke.items() if key in {"ok", "fixture_selected", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} and (type(value) in (int, float, bool) or value is None)}
+        if smoke.get("resource_phase") in {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_ready"}: safe["resource_phase"] = smoke["resource_phase"]
+        if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
+        if smoke.get("traceback_file") in {Path(path).name for path in paths if path.endswith(".py")}: safe["traceback_file"] = smoke["traceback_file"]
+        safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Working...", "Done", "Failed"} else "Working..."
+        safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "smoke_exception"} else "unknown"
+        emit("smoke_result", **safe)
+        if smoke.get("ok") is not True or smoke.get("ui_recovery") is not True or smoke.get("oom_kill_count", 0) != 0: raise RepairError("smoke_failed")
+        STAGE = "predeployment_snapshot"
+        current = api("GET", "/machines/" + production["id"])
+        if current["config"] != config: raise RepairError("production_changed")
+        preflight = ssh(production["id"], remote_probe, {"paths": paths})
+        if source_state(preflight, manifest) != "before": raise RepairError("production_changed")
+        required = int(smoke.get("scratch_bytes_used_peak", 0) * 1.2) + 256 * 1024 * 1024
+        if not preflight.get("scratch_disk_backed") or preflight["scratch_available_bytes"] < required: raise RepairError("insufficient_production_scratch")
+        fresh_snapshot(volume_id)
+        STAGE = "update_production"
+        lease = api("POST", "/machines/" + production["id"] + "/lease", {"ttl": 600, "description": "Reviewed COMPASS repair"})
+        state["lease_nonce"] = lease["data"]["nonce"]; save_state(state)
+        current = api("GET", "/machines/" + production["id"])
+        if current["config"] != config: raise RepairError("production_changed")
+        updated_config = copy.deepcopy(config); updated_config["image"] = candidate
+        state["production_update_pending"] = True; save_state(state)
+        api("POST", "/machines/" + production["id"], {"config": updated_config, "current_version": current["instance_id"]}, nonce=state["lease_nonce"])
+        STAGE = "verify_production"
+        wait_health(production["id"], manifest)
+        final = api("GET", "/machines/" + production["id"])
+        final_config = copy.deepcopy(final["config"]); final_config["image"] = config["image"]
+        if final_config != config: raise RepairError("production_configuration_drift")
+        state["production_verified"] = True; save_state(state)
+        emit("repair_deployed", source_files=len(paths), volume_preserved=True, resources_preserved=True, web_health=True)
+    finally:
+        cleanup(state)
+
+
+def self_test():
+    import unittest
+    from unittest.mock import patch
+
+    class RepairTests(unittest.TestCase):
+        def test_runtime_guards_reject_unplanned_source_changes(self):
+            plan = {"paths": ["main.py", "config.py"], "changed_paths": ["main.py"]}
+            before = {"main.py": "a", "config.py": "b"}
+            after = {"main.py": "c", "config.py": "b"}
+            self.assertEqual(len(runtime_manifest(plan, before, after, "public-id")["files"]), 2)
+            with self.assertRaises(RepairError): runtime_manifest(plan, before, {"main.py": "c", "config.py": "changed"}, "public-id")
+            with self.assertRaises(RepairError): runtime_manifest(plan, before, before, "public-id")
+            with self.assertRaises(RepairError): runtime_manifest(plan, before, {"main.py": "c", "config.py": None}, "public-id")
+
+        def test_public_plan_rejects_derived_hashes_and_unsafe_paths(self):
+            plan = {"schema_version": 2, "enabled": False, "baseline_commit": "a" * 40, "paths": ["main.py"], "changed_paths": ["main.py"]}
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "plan.json"; path.write_text(json.dumps(plan))
+                self.assertEqual(load_manifest(path), plan)
+                for change in ({"files": []}, {"before_sha256": "a" * 64}, {"paths": ["../main.py"]}, {"changed_paths": ["config.py"]}, {"baseline_commit": "HEAD"}):
+                    path.write_text(json.dumps({**plan, **change}))
+                    with self.assertRaises(RepairError): load_manifest(path)
+
+        def test_public_identity_uses_public_content_and_rejects_symlinks(self):
+            plan = {"changed_paths": ["main.py"]}
+            with tempfile.TemporaryDirectory() as directory, patch(__name__ + ".ROOT", Path(directory)):
+                path = Path(directory) / "main.py"; path.write_text("x = 1\n")
+                first = public_repair_inputs(plan)[1]
+                path.write_text("x = 2\n")
+                self.assertNotEqual(first, public_repair_inputs(plan)[1])
+                path.unlink(); path.symlink_to("other.py")
+                with self.assertRaises(RepairError): public_repair_inputs(plan)
+
+        def test_source_states_are_fail_closed_and_idempotent(self):
+            manifest = {"files": [{"path": "main.py", "before_sha256": "a", "after_sha256": "b"}]}
+            self.assertEqual(source_state({"hashes": {"main.py": "a"}}, manifest), "before")
+            self.assertEqual(source_state({"hashes": {"main.py": "b"}}, manifest), "after")
+            with self.assertRaises(RepairError): source_state({"hashes": {"main.py": "c"}}, manifest)
+
+        def test_cleanup_never_deletes_production(self):
+            state = {"owner": "test", "production_id": "prod", "production_volume": "prodvol", "volume_name": "temporary"}
+            calls = []
+            def fake(method, path, body=None, **kwargs):
+                calls.append((method, path))
+                return [{"id": "prod", "config": {"metadata": {OWNER_KEY: "test"}}}]
+            with patch(__name__ + ".api", side_effect=fake):
+                with self.assertRaises(RepairError): cleanup(state)
+            self.assertFalse(any(method == "DELETE" for method, _ in calls))
+
+        def test_remote_functions_are_self_contained_syntax(self):
+            for function in (remote_probe, remote_smoke):
+                compile(inspect.getsource(function), "<remote-helper>", "exec")
+
+        def test_cleanup_waits_for_volume_detachment(self):
+            state = {"owner": "test", "production_id": "prod", "production_volume": "prodvol", "volume_name": "temporary"}
+            calls, polls = [], [0]
+            def fake(method, path, body=None, **kwargs):
+                calls.append((method, path))
+                if path == "/machines": return [{"id": "smoke", "config": {"metadata": {OWNER_KEY: "test"}}}]
+                if path == "/volumes": return [{"id": "tempvol", "name": "temporary", "attached_machine_id": "smoke"}]
+                if method == "GET" and path == "/volumes/tempvol":
+                    polls[0] += 1
+                    return {"id": "tempvol", "attached_machine_id": "smoke" if polls[0] == 1 else None}
+                return {}
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"RUNNER_TEMP": directory}), patch(__name__ + ".api", side_effect=fake), patch(__name__ + ".time.sleep"):
+                cleanup(state)
+            self.assertEqual(polls[0], 2)
+            self.assertLess(calls.index(("DELETE", "/machines/smoke?force=true")), calls.index(("DELETE", "/volumes/tempvol")))
+
+        def test_rollback_refuses_unrelated_configuration_change(self):
+            state = {"production_update_pending": True, "production_id": "prod", "candidate_image": "candidate", "original_config": {"image": "old", "env": {"key": "original"}}}
+            current = {"config": {"image": "candidate", "env": {"key": "new_user_value"}}}
+            with patch(__name__ + ".api", return_value=current) as request:
+                with self.assertRaisesRegex(RepairError, "rollback_refused_configuration_drift"):
+                    rollback_if_needed(state)
+            request.assert_called_once_with("GET", "/machines/prod")
+
+    return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(RepairTests)).wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--self-test"]:
+            raise SystemExit(self_test())
+        if sys.argv[1:] == ["--cleanup"]:
+            if state_path().exists(): cleanup(json.loads(state_path().read_text()))
+        elif sys.argv[1:] == ["--run"]:
+            def interrupted(signum, frame):
+                raise RepairError("workflow_budget_exhausted" if signum == signal.SIGALRM else "termination_requested")
+            signal.signal(signal.SIGTERM, interrupted)
+            signal.signal(signal.SIGALRM, interrupted)
+            signal.alarm(35 * 60)
+            deploy(load_manifest(ROOT / "scripts/compass-repair.json"))
+            signal.alarm(0)
+        else:
+            raise RepairError("invalid_mode")
+    except Exception as exc:
+        # Error codes originate in this helper; other exception text is private.
+        code = str(exc) if type(exc) is RepairError and re.fullmatch(r"[a-z_0-9]{1,80}", str(exc)) else "unexpected_failure"
+        emit("repair_failed", stage=STAGE, code=code)
+        raise SystemExit(1)

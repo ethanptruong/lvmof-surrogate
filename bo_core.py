@@ -18,6 +18,8 @@ Classes:
 """
 
 import os
+import errno
+import shutil
 import tempfile
 import warnings
 from itertools import combinations
@@ -61,6 +63,72 @@ from cosmo_features import (
     compute_sigma_moments,
     CosmoMixer,
 )
+
+
+# Keep small runs in RAM. Wide candidate pools use an anonymous disk-backed
+# array so the kernel can reclaim their pages while the model is running.
+# This changes storage only, never the candidate count, dtype, or row order.
+_MATRIX_RAM_LIMIT_BYTES = 64 * 1024 * 1024
+_PREDICTION_BATCH_ROWS = 256
+
+
+def _bounded_empty(shape, dtype=float):
+    dtype = np.dtype(dtype)
+    n_bytes = int(np.prod(shape)) * dtype.itemsize
+    if n_bytes <= _MATRIX_RAM_LIMIT_BYTES:
+        return np.empty(shape, dtype=dtype)
+
+    scratch_dir = os.environ.get("COMPASS_SCRATCH_DIR") or tempfile.gettempdir()
+    os.makedirs(scratch_dir, exist_ok=True)
+    available = shutil.disk_usage(scratch_dir).free
+    reserve = 64 * 1024 * 1024
+    if available < n_bytes + reserve:
+        raise OSError(
+            "Insufficient temporary disk space for the full candidate pool: "
+            f"need {n_bytes + reserve:,} bytes including reserve, "
+            f"available {available:,}."
+        )
+    # TemporaryFile is unlinked on Unix. Its mapping stays valid after the
+    # descriptor closes and is removed automatically even if a worker dies.
+    with tempfile.TemporaryFile(prefix="compass-matrix-", dir=scratch_dir) as fh:
+        fh.truncate(n_bytes)
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(fh.fileno(), 0, n_bytes)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    raise
+        return np.memmap(fh, mode="r+", dtype=dtype, shape=shape)
+
+
+def _row_slice(X, start, stop):
+    return X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
+
+
+def _predict_positive_probability(classifier, X, positive_index):
+    values = np.empty(len(X), dtype=float)
+    for start in range(0, len(X), _PREDICTION_BATCH_ROWS):
+        stop = min(start + _PREDICTION_BATCH_ROWS, len(X))
+        values[start:stop] = classifier.predict_proba(
+            _row_slice(X, start, stop)
+        )[:, positive_index]
+    return values
+
+
+def _transform_candidate_matrix(surrogate, X):
+    """Transform a pool once without retaining full-width intermediates."""
+    if len(X) == 0:
+        return surrogate._transform_features(X)
+    transformed = None
+    for start in range(0, len(X), _PREDICTION_BATCH_ROWS):
+        stop = min(start + _PREDICTION_BATCH_ROWS, len(X))
+        batch = surrogate._transform_features(_row_slice(X, start, stop))
+        if transformed is None:
+            transformed = _bounded_empty((len(X), batch.shape[1]), batch.dtype)
+        transformed[start:stop] = batch
+    if isinstance(transformed, np.memmap):
+        transformed.flush()
+    return transformed
 
 
 # ---
@@ -662,8 +730,8 @@ class RegressionSurrogate:
         count matches TripletTrainer's existing encoder inference batches.
         """
         n_rows = len(X)
-        mu = np.empty(n_rows, dtype=float)
-        sigma = np.empty(n_rows, dtype=float)
+        mu = None
+        sigma = None
         reg = self._get_regressor()
         scale = self.sigma_scale_ if self.sigma_scale_ is not None else 1.0
 
@@ -686,10 +754,18 @@ class RegressionSurrogate:
                 batch_mu = reg.predict(Xt)
                 batch_sigma = np.zeros_like(batch_mu)
 
+            calibrated_sigma = batch_sigma * scale
+            if mu is None:
+                # XGBoost returns float32 while sklearn RF returns float64.
+                # Preserve those dtypes as well as values: later acquisition
+                # arithmetic must use the same precision as the full call.
+                mu = np.empty(n_rows, dtype=np.asarray(batch_mu).dtype)
+                sigma = np.empty(n_rows, dtype=np.asarray(calibrated_sigma).dtype)
             mu[start:stop] = batch_mu
-            sigma[start:stop] = batch_sigma * scale
+            sigma[start:stop] = calibrated_sigma
 
-        return mu, sigma
+        return ((np.empty(0, dtype=float), np.empty(0, dtype=float))
+                if mu is None else (mu, sigma))
 
     def predict_mean(self, X):
         mu, _ = self.predict(X)
@@ -1002,7 +1078,8 @@ class LFBOAcquisition:
 
     # -- main ---
 
-    def score(self, X_observed, y_observed, X_candidates, surrogate=None):
+    def score(self, X_observed, y_observed, X_candidates, surrogate=None,
+              *, predictions=None):
         """Return acquisition values for candidates.
 
         Falls back to EI (if surrogate provided) or random when labels are
@@ -1014,7 +1091,8 @@ class LFBOAcquisition:
 
         if objective.is_degenerate(labels):
             if surrogate is not None:
-                mu, sigma = surrogate.predict(X_candidates)
+                mu, sigma = (surrogate.predict(X_candidates)
+                             if predictions is None else predictions)
                 return self.fallback_ei.score(mu, sigma, y_observed.max())
             return np.random.RandomState(self.random_state).uniform(
                 size=len(X_candidates)
@@ -1024,8 +1102,7 @@ class LFBOAcquisition:
 
         pos_idx = list(self.clf.classes_).index(1)
 
-        proba = self.clf.predict_proba(X_candidates)
-        return proba[:, pos_idx]
+        return _predict_positive_probability(self.clf, X_candidates, pos_idx)
 
 
 class LFBOSSLAcquisition(LFBOAcquisition):
@@ -1087,10 +1164,12 @@ class LFBOSSLAcquisition(LFBOAcquisition):
         )
         self.last_diagnostics = {}
 
-    def score(self, X_observed, y_observed, X_candidates, surrogate=None):
+    def score(self, X_observed, y_observed, X_candidates, surrogate=None,
+              *, predictions=None):
         if surrogate is None or len(X_candidates) == 0:
             return super().score(
-                X_observed, y_observed, X_candidates, surrogate=surrogate
+                X_observed, y_observed, X_candidates, surrogate=surrogate,
+                predictions=predictions,
             )
 
         gamma_t   = self._gamma_t(len(y_observed))
@@ -1099,10 +1178,12 @@ class LFBOSSLAcquisition(LFBOAcquisition):
 
         if objective.is_degenerate(labels):
             return super().score(
-                X_observed, y_observed, X_candidates, surrogate=surrogate
+                X_observed, y_observed, X_candidates, surrogate=surrogate,
+                predictions=predictions,
             )
 
-        mu_pool, sigma_pool = surrogate.predict(X_candidates)
+        mu_pool, sigma_pool = (surrogate.predict(X_candidates)
+                              if predictions is None else predictions)
         mu_pool    = np.asarray(mu_pool,    dtype=float)
         sigma_pool = np.asarray(sigma_pool, dtype=float)
 
@@ -1133,8 +1214,19 @@ class LFBOSSLAcquisition(LFBOAcquisition):
             pseudo_pos_w = pos_improve / max(pos_improve.mean(), 1e-6) * obs_pos_mean
             pseudo_w[pos_mask] = pseudo_w[pos_mask] * pseudo_pos_w
 
-        # Stack observed + pseudo training data
-        X_combined = np.vstack([X_observed, X_candidates])
+        # RandomForestClassifier already converts every feature to float32.
+        # Fill that exact representation directly, in the original row order,
+        # instead of making a full float64 stack and then a float32 copy.
+        X_combined = _bounded_empty(
+            (len(X_observed) + len(X_candidates), X_candidates.shape[1]),
+            dtype=np.float32,
+        )
+        for offset, block in ((0, X_observed), (len(X_observed), X_candidates)):
+            for start in range(0, len(block), _PREDICTION_BATCH_ROWS):
+                stop = min(start + _PREDICTION_BATCH_ROWS, len(block))
+                X_combined[offset + start:offset + stop] = _row_slice(block, start, stop)
+        if isinstance(X_combined, np.memmap):
+            X_combined.flush()
         y_combined = np.concatenate([labels, pseudo_labels])
         w_combined = np.concatenate([sample_weight, pseudo_w])
 
@@ -1158,13 +1250,14 @@ class LFBOSSLAcquisition(LFBOAcquisition):
         # but assert just in case.
         if len(np.unique(y_combined)) < 2:
             return super().score(
-                X_observed, y_observed, X_candidates, surrogate=surrogate
+                X_observed, y_observed, X_candidates, surrogate=surrogate,
+                predictions=predictions,
             )
 
         self.clf.fit(X_combined, y_combined, sample_weight=w_combined)
+        del X_combined
         pos_idx = list(self.clf.classes_).index(1)
-        proba = self.clf.predict_proba(X_candidates)
-        return proba[:, pos_idx]
+        return _predict_positive_probability(self.clf, X_candidates, pos_idx)
 
 
 class ThompsonSamplingAcquisition:
@@ -1173,7 +1266,7 @@ class ThompsonSamplingAcquisition:
     def __init__(self, random_state=RANDOM_STATE):
         self.rng = np.random.RandomState(random_state)
 
-    def score(self, surrogate, X_candidates):
+    def score(self, surrogate, X_candidates, *, predictions=None):
         """Sample a single tree prediction as the acquisition value.
 
         When the sampled tree produces a constant prediction for all candidates
@@ -1185,21 +1278,32 @@ class ThompsonSamplingAcquisition:
         ensemble standard deviation, which is a well-known approximate-TS
         strategy.
         """
-        Xt = surrogate._transform_features(X_candidates)
+        Xt = _transform_candidate_matrix(surrogate, X_candidates)
         reg = surrogate._get_regressor()
+        def predict_rows(model):
+            values = None
+            for start in range(0, len(Xt), _PREDICTION_BATCH_ROWS):
+                stop = min(start + _PREDICTION_BATCH_ROWS, len(Xt))
+                batch_values = model.predict(Xt[start:stop])
+                if values is None:
+                    values = np.empty(len(Xt), dtype=np.asarray(batch_values).dtype)
+                values[start:stop] = batch_values
+            return np.empty(0, dtype=float) if values is None else values
+
         if hasattr(reg, "estimators_"):
             n_trees = len(reg.estimators_)
             max_tries = min(n_trees, 20)
             for _ in range(max_tries):
                 tree_idx = self.rng.randint(n_trees)
-                preds = reg.estimators_[tree_idx].predict(Xt)
+                preds = predict_rows(reg.estimators_[tree_idx])
                 if np.std(preds) > 1e-8:
                     return preds
             # All sampled trees degenerate → approximate TS fallback
-            mu, sigma = surrogate.predict(X_candidates)
+            mu, sigma = (surrogate.predict(X_candidates)
+                         if predictions is None else predictions)
             return mu + self.rng.randn(len(mu)) * np.maximum(sigma, 1e-6)
         else:
-            return reg.predict(Xt)
+            return predict_rows(reg)
 
 
 # ---
@@ -1424,8 +1528,10 @@ def _compute_acquisition(
 
     Supported names: "lfbo", "lfbo_ssl", "ei", "thompson", "random", "consensus".
     """
+    predictions = kwargs.get("predictions")
     if name == "ei":
-        mu, sigma = surrogate.predict(X_candidates)
+        mu, sigma = (surrogate.predict(X_candidates)
+                     if predictions is None else predictions)
         f_best = kwargs.get("f_best", y_train.max())
         # If surrogate is ranking-based, convert f_best to rank space.
         if isinstance(surrogate, RankingRegressionSurrogate):
@@ -1440,7 +1546,10 @@ def _compute_acquisition(
                 "lfbo_adaptive_gamma", BO_LFBO_ADAPTIVE_GAMMA
             ),
         )
-        return lfbo.score(X_train, y_train, X_candidates, surrogate=surrogate)
+        return lfbo.score(
+            X_train, y_train, X_candidates, surrogate=surrogate,
+            predictions=predictions,
+        )
 
     elif name == "lfbo_ssl":
         lfbo_ssl = kwargs.get("lfbo_ssl_instance") or LFBOSSLAcquisition(
@@ -1453,7 +1562,8 @@ def _compute_acquisition(
             use_sigma=kwargs.get("lfbo_ssl_use_sigma"),
         )
         return lfbo_ssl.score(
-            X_train, y_train, X_candidates, surrogate=surrogate
+            X_train, y_train, X_candidates, surrogate=surrogate,
+            predictions=predictions,
         )
 
     elif name == "consensus":
@@ -1465,7 +1575,7 @@ def _compute_acquisition(
         ts = ThompsonSamplingAcquisition(
             random_state=kwargs.get("random_state", RANDOM_STATE)
         )
-        return ts.score(surrogate, X_candidates)
+        return ts.score(surrogate, X_candidates, predictions=predictions)
 
     elif name == "random":
         return np.random.RandomState(
@@ -1609,6 +1719,20 @@ class CandidateFeaturizer:
 
     def featurize(self, candidates_df: pd.DataFrame) -> np.ndarray:
         """Return full feature matrix (n_candidates × n_features)."""
+        shape = (len(candidates_df), len(self.template_row))
+        n_bytes = int(np.prod(shape)) * self.template_row.dtype.itemsize
+        if n_bytes <= _MATRIX_RAM_LIMIT_BYTES:
+            return self._featurize_rows(candidates_df)
+
+        X = _bounded_empty(shape, self.template_row.dtype)
+        for start in range(0, len(candidates_df), _PREDICTION_BATCH_ROWS):
+            stop = min(start + _PREDICTION_BATCH_ROWS, len(candidates_df))
+            X[start:stop] = self._featurize_rows(candidates_df.iloc[start:stop])
+        X.flush()
+        return X
+
+    def _featurize_rows(self, candidates_df: pd.DataFrame) -> np.ndarray:
+        """Apply the original per-row chemistry/process formulas unchanged."""
         n = len(candidates_df)
         X = np.tile(self.template_row, (n, 1))
 

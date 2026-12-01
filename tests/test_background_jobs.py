@@ -38,7 +38,19 @@ def execute(kind, args):
         raise RuntimeError("Synthetic calculation failed")
     result = directory / "selected.csv"
     result.write_text("batch_rank,temperature_k\n1,300\n")
-    return {"csv_path": str(result), "meta": {"test": True}}
+    response = {"csv_path": str(result), "meta": {"test": True}}
+    if args.get("_test_missing_metadata"):
+        response["meta"] = {
+            "shap_batch": {"rows": [{
+                "feature_value": float("nan"),
+                "contributions": [float("inf"), float("-inf"), 0.25],
+                "rank": 1,
+            }]},
+            "similarity": None, "literal_text": "NaN", "present": True,
+        }
+    if args.get("_test_invalid_required"):
+        response["csv_path"] = float("nan")
+    return response
 raise SystemExit(run_job(job_id, executor=execute))
 '''
 
@@ -132,6 +144,36 @@ class BackgroundJobTests(unittest.TestCase):
         self.assertEqual(failed.phase, "Failed")
         self.assertTrue(any("RuntimeError" in line for line in failed.log))
         self.assertEqual(bo_runner.load_job(failed.job_id).error, failed.error)
+
+    def test_missing_optional_metadata_survives_persistence_and_reconnect(self):
+        status = bo_runner.start_job("recommend", {"_test_missing_metadata": True})
+        self.finish(status)
+        self.assertIsNone(status.error)
+        recovered = bo_runner.load_job(status.job_id)
+        self.assertEqual(recovered.result["meta"], {
+            "shap_batch": {"rows": [{
+                "feature_value": None,
+                "contributions": [None, None, 0.25],
+                "rank": 1,
+            }]},
+            "similarity": None, "literal_text": "NaN", "present": True,
+        })
+        self.assertEqual(Path(recovered.result["csv_path"]).read_text(),
+                         "batch_rank,temperature_k\n1,300\n")
+        record = (bo_runner.job_directory(status.job_id) / "status.json").read_text()
+        def invalid_constant(value):
+            self.fail(f"Non-standard numeric JSON survived normalization: {value}")
+        self.assertEqual(json.loads(record, parse_constant=invalid_constant)["result"], recovered.result)
+
+    def test_invalid_required_result_value_is_not_normalized_to_success(self):
+        status = bo_runner.start_job("recommend", {
+            "_test_missing_metadata": True, "_test_invalid_required": True,
+        })
+        self.finish(status)
+        self.assertIsNotNone(status.error)
+        self.assertEqual(status.exit_code, 1)
+        self.assertIsNone(status.result)
+        self.assertIsNone(bo_runner.load_job(status.job_id).result)
 
     @unittest.skipUnless(os.name == "posix", "POSIX signal semantics")
     def test_killed_worker_reports_signal_without_claiming_oom(self):
