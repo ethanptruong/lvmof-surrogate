@@ -65,6 +65,36 @@ def remote_inventory(request):
             raise ValueError('freeze_readback_failed')
         df = pd.read_excel(io.BytesIO(data))
         df.columns = [str(c).strip() for c in df.columns]
+        curation = request.get('curation')
+        corrected = df.copy(deep=True)
+        applied = []
+        if curation:
+            if curation.get('schema') != 1 or curation.get('source_sha256') != digest:
+                raise ValueError('curation_source_mismatch')
+            normalized = df['experiment_id'].astype('string').str.strip().str.upper()
+            hashed = normalized.map(lambda x: hashlib.sha256(x.encode()).hexdigest())
+            for correction in curation['corrections']:
+                chosen = hashed.eq(correction['normalized_id_sha256'])
+                if int(chosen.sum()) != 1 or float(df.loc[chosen,'pxrd_score'].iloc[0]) != correction['expected_before']:
+                    raise ValueError('curation_record_mismatch')
+                corrected.loc[chosen,'pxrd_score'] = correction['after']
+                applied.append({'experiment_id':str(normalized[chosen].iloc[0]), **correction})
+            curated = destination / 'curated-input.xlsx'
+            if curated.exists():
+                previous = pd.read_excel(curated)
+                if not previous.equals(corrected): raise ValueError('curated_input_conflict')
+            else:
+                corrected.to_excel(curated,index=False)
+                os.chmod(curated,0o600)
+            if not pd.read_excel(curated).equals(corrected):
+                raise ValueError('curated_readback_failed')
+            private_log = destination / 'curation.json'
+            private_log.write_text(json.dumps({'authority':curation['authority'], 'source_sha256':digest,
+                'curated_sha256':hashlib.sha256(curated.read_bytes()).hexdigest(),'corrections':applied},indent=2)+'\n')
+            os.chmod(private_log,0o600)
+            result['curation'] = {'documented_corrections':len(applied),
+                'curated_sha256':hashlib.sha256(curated.read_bytes()).hexdigest(),
+                'score_histogram':{str(i):int((corrected['pxrd_score']==i).sum()) for i in range(10)}}
         expected = ['experiment_id', 'pxrd_score', 'smiles_precursor', 'smiles_linker_1', 'smiles_linker_2', 'smiles_modulator']
         result.update(status='inventory_complete', frozen_tag=tag,
                       workbook_sha256=digest, workbook_bytes=len(data),
@@ -83,6 +113,9 @@ def remote_inventory(request):
                       score_histogram={str(i): int((score[valid] == i).sum()) for i in range(10)})
         metals = {'Pd','Rh','Pt','Ag','Ir','Au','Cu','Co','Ni','Fe','Ru','Os'}
         invalid = {name: 0 for name in ['smiles_precursor','smiles_linker_1','smiles_linker_2']}
+        parsing = {'strict_success':0,'syntax_failure':0,'metal_present_partial_success':0,
+                   'nonmetal_partial_success':0,'partial_sanitization_failure':0}
+        problem_types = {}
         pair_keys, metal_keys = [], []
         for _, row in df.iterrows():
             components, metal_symbols = {}, ()
@@ -96,9 +129,26 @@ def remote_inventory(request):
                 mol = Chem.MolFromSmiles(text)
                 if mol is None:
                     invalid[name] += 1; components[name] = None
+                    if name == 'smiles_precursor':
+                        graph = Chem.MolFromSmiles(text,sanitize=False)
+                        if graph is None: parsing['syntax_failure'] += 1
+                        else:
+                            try:
+                                for problem in Chem.DetectChemistryProblems(graph):
+                                    key = problem.GetType()
+                                    problem_types[key] = problem_types.get(key,0) + 1
+                                graph.UpdatePropertyCache(strict=False)
+                                ops = Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
+                                result_flag = Chem.SanitizeMol(graph,sanitizeOps=ops,catchErrors=True)
+                                if result_flag == Chem.SanitizeFlags.SANITIZE_NONE:
+                                    has_metal = any(a.GetSymbol() in metals for a in graph.GetAtoms())
+                                    parsing['metal_present_partial_success' if has_metal else 'nonmetal_partial_success'] += 1
+                                else: parsing['partial_sanitization_failure'] += 1
+                            except Exception: parsing['partial_sanitization_failure'] += 1
                 else:
                     components[name] = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
                     if name == 'smiles_precursor':
+                        parsing['strict_success'] += 1
                         metal_symbols = tuple(sorted({a.GetSymbol() for a in mol.GetAtoms() if a.GetSymbol() in metals}))
             links = tuple(sorted(x for key,x in components.items() if key != 'smiles_precursor' and x))
             eligible = bool(components.get('smiles_precursor') and components.get('smiles_linker_1')) and all(x is not None for x in components.values())
@@ -111,6 +161,8 @@ def remote_inventory(request):
                       metal_linker_targets=len(targets),
                       precursor_linker_group_sizes=sorted(pairs.values()),
                       metal_linker_target_sizes=sorted(targets.values()))
+        result['precursor_parsing'] = parsing
+        result['precursor_sanitization_problem_types'] = problem_types
         times = {}
         for name in ['reaction_hours','temperature_k','equivalents','metal_over_linker_ratio','linker_conc','total_solvent_volume_ml']:
             if name in df:
@@ -148,7 +200,8 @@ def main():
     mounts = live[0].get('config',{}).get('mounts',[])
     if not any(m.get('path')=='/data' and m.get('volume')=='vol_491x968wyd7y8k5r' for m in mounts):
         raise RepairError('production_mount_changed')
-    result = ssh(live[0]['id'], remote_inventory, {'tag':tag}, timeout=180)
+    curation = json.loads((Path(__file__).parent/'science-curation.json').read_text())
+    result = ssh(live[0]['id'], remote_inventory, {'tag':tag,'curation':curation}, timeout=180)
     if result.get('status') != 'inventory_complete': raise RepairError('inventory_failed')
     print(json.dumps(result,sort_keys=True),flush=True)
 

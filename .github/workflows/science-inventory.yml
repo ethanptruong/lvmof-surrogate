@@ -5,6 +5,7 @@ on:
     branches: [science/publication-corrections-20261201]
     paths:
       - scripts/science_inventory.py
+      - scripts/science-curation.json
       - .github/workflows/science-inventory.yml
   workflow_dispatch: {}
 

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "source_sha256": "d543e9ea62f73c308400b054e4408742389e6842506af886e41f2e77db886450",
+  "authority": "User-supplied corrected supporting information, section S3.3; experimenter reassessment dated 2026-09-11",
+  "corrections": [
+    {
+      "normalized_id_sha256": "6fa4f979438e53120fc732d5520dcf0ef0f27dcc98720066602df81c734a3039",
+      "expected_before": 7,
+      "after": 6
+    },
+    {
+      "normalized_id_sha256": "2636cab8c7f99442593db2483e61a250cec06579026e0fa820edd77c76ccc780",
+      "expected_before": 7,
+      "after": 6
+    }
+  ]
+}
