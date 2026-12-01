@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -22,8 +23,11 @@ from app.services import bo_runner
 FIXTURE = r'''
 from pathlib import Path
 import os, sys, time
+from app.services import job_worker
 from app.services.job_worker import run_job
 from app.services.bo_runner import job_directory
+# Shorten only the synthetic worker's interval so periodic sampling is tested.
+job_worker.PROFILE_INTERVAL_SECONDS = 0.05
 job_id = sys.argv[1]
 directory = job_directory(job_id)
 def execute(kind, args):
@@ -165,8 +169,7 @@ class BackgroundJobTests(unittest.TestCase):
         self.assertFalse((directory / "profile.log").exists())
         self.assertFalse(any("worker_profile" in line for line in status.log))
 
-    @unittest.skipUnless(os.name == "posix" and hasattr(signal, "SIGUSR1"), "requires user signals")
-    def test_opt_in_signal_profile_stays_out_of_ui_log(self):
+    def test_opt_in_passive_profile_stays_out_of_ui_log(self):
         sentinel = "SYNTHETIC_PROFILE_LOCAL_VALUE"
         with patch.dict(os.environ, {"COMPASS_PROFILE": "1"}):
             status = bo_runner.start_job("recommend", {
@@ -176,38 +179,44 @@ class BackgroundJobTests(unittest.TestCase):
         self.until(lambda: (directory / "entered").exists())
         profile = directory / "profile.log"
         self.assertEqual(stat.S_IMODE(profile.stat().st_mode), 0o600)
-        self.children[-1].send_signal(signal.SIGUSR1)
-        self.until(lambda: 'File "' in profile.read_text())
+        self.until(lambda: len(profile.read_text().splitlines()) >= 2)
         raw = profile.read_text()
+        samples = [json.loads(line) for line in raw.splitlines()]
+        for sample in samples:
+            self.assertEqual(set(sample), {"time", "frames"})
+            self.assertIsInstance(sample["time"], float)
+            for frame in sample["frames"]:
+                self.assertEqual(set(frame), {"filename", "lineno"})
+                self.assertIsInstance(frame["filename"], str)
+                self.assertIsInstance(frame["lineno"], int)
+                self.assertGreater(frame["lineno"], 0)
         self.assertIn("job_worker.py", raw)
         self.assertNotIn(sentinel, raw)
-        self.assertNotIn('File "', (directory / "output.log").read_text())
-        self.assertFalse(any('File "' in line for line in bo_runner.load_job(status.job_id).log))
+        self.assertNotIn('"filename":', (directory / "output.log").read_text())
+        self.assertFalse(any('"filename":' in line for line in bo_runner.load_job(status.job_id).log))
         (directory / "release").touch()
         self.finish(status)
         self.assertIsNone(status.error)
 
-    def test_profile_timer_is_cancelled_and_file_closed_on_failure(self):
-        import faulthandler
+    def test_profile_thread_stops_and_file_closes_on_failure(self):
         from app.services import job_worker
         directory = Path(self.directory.name)
+        sampled = threading.Event()
+        handles = []
+
+        def capture_profile(profile):
+            handles.append(profile)
+            sampled.set()
+
         with patch.dict(os.environ, {"COMPASS_PROFILE": "1"}), \
-                patch.object(faulthandler, "register", create=True) as register, \
-                patch.object(faulthandler, "unregister", create=True) as unregister, \
-                patch.object(faulthandler, "dump_traceback_later") as timer, \
-                patch.object(faulthandler, "cancel_dump_traceback_later") as cancel:
+                patch.object(job_worker, "_write_profile_sample", side_effect=capture_profile):
             with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
                 with job_worker._profile_job(directory):
+                    self.assertTrue(sampled.wait(timeout=2.0))
                     raise RuntimeError("synthetic failure")
-            timer.assert_called_once()
-            self.assertEqual(timer.call_args.args, (60,))
-            self.assertTrue(timer.call_args.kwargs["repeat"])
-            self.assertFalse(timer.call_args.kwargs["exit"])
-            self.assertTrue(timer.call_args.kwargs["file"].closed)
-            cancel.assert_called_once_with()
-            if hasattr(signal, "SIGUSR1"):
-                register.assert_called_once()
-                unregister.assert_called_once_with(signal.SIGUSR1)
+            self.assertEqual(job_worker.PROFILE_INTERVAL_SECONDS, 30)
+            self.assertTrue(handles[0].closed)
+            self.assertFalse(any(thread.name == "compass-profile" for thread in threading.enumerate()))
 
     def test_worker_exception_does_not_publish_old_result(self):
         completed = bo_runner.start_job("recommend", {})

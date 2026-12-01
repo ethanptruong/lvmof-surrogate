@@ -168,7 +168,6 @@ def remote_smoke(request):
     import re
     import resource
     import shutil
-    import signal
     import subprocess
     import sys
     import time
@@ -188,6 +187,7 @@ def remote_smoke(request):
     source_paths = set(request.get("source_paths", []))
     result.update(resource_trace=[], worker_samples=[], stack_samples=[])
     resource_seen, profile_size, last_sample = set(), 0, -30.0
+    profile_pending = b""
     job = None
     def diagnose(lines):
         for line in lines[-400:]:
@@ -215,7 +215,7 @@ def remote_smoke(request):
             error = re.match(r"^([A-Za-z][A-Za-z0-9_]*):", line)
             if error and error[1] in exception_types: result["exception_type"] = error[1]
     def sample_worker(force=False):
-        nonlocal last_sample, profile_size
+        nonlocal last_sample, profile_size, profile_pending
         elapsed = time.monotonic() - start
         if not job or (not force and elapsed - last_sample < 30): return
         last_sample = elapsed
@@ -237,22 +237,38 @@ def remote_smoke(request):
         profile = bo_runner.job_directory(job) / "profile.log"
         try:
             size = profile.stat().st_size
-            if size <= profile_size: return
+            if size == profile_size: return
+            position = max(profile_size if size > profile_size else 0, size - 262144)
+            discontinuity = position != profile_size
+            if discontinuity: profile_pending = b""
             with profile.open("rb") as handle:
-                handle.seek(max(profile_size, size - 262144))
-                raw = handle.read(262144).decode("utf-8", errors="replace")
-            profile_size = size
-            frames = []
-            for name, number in re.findall(r'File "(/[^"\n]{1,500})", line ([0-9]{1,8})', raw):
-                if name.startswith("/app/") and name[5:] in source_paths:
-                    filename = Path(name).name
-                else:
-                    filename = name.rsplit("/site-packages/", 1)[-1]
-                    pattern = r"(?:morfeus|sklearn|scipy|numpy|torch|transformers|requests|urllib3|rdkit|pandas|mendeleev|sqlalchemy)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.py"
-                    if not re.fullmatch(pattern, filename) or ".." in filename.split("/"): continue
-                frames.append({"file": filename, "line": int(number)})
-            if frames and len(result["stack_samples"]) < 32:
-                result["stack_samples"].append({"elapsed_seconds": round(elapsed, 2), "frames": frames[-64:]})
+                handle.seek(position)
+                raw = handle.read(262144)
+            profile_size = position + len(raw)
+            if discontinuity and position: raw = raw.partition(b"\n")[2]
+            lines = (profile_pending + raw).split(b"\n")
+            profile_pending = lines.pop()[-262144:]
+            for line in lines:
+                try: record = json.loads(line)
+                except (ValueError, UnicodeError): continue
+                if not isinstance(record, dict) or type(record.get("time")) not in (int, float): continue
+                sample_time = record["time"] - wall_start
+                if not math.isfinite(sample_time) or not -5 <= sample_time <= int(request["timeout_seconds"]) + 180: continue
+                frames = []
+                if not isinstance(record.get("frames"), list): continue
+                for frame in record["frames"][:10000]:
+                    if not isinstance(frame, dict): continue
+                    name, number = frame.get("filename"), frame.get("lineno")
+                    if not isinstance(name, str) or len(name) > 500 or type(number) is not int or not 1 <= number <= 100000000: continue
+                    if name.startswith("/app/") and name[5:] in source_paths:
+                        filename = Path(name).name
+                    else:
+                        filename = name.rsplit("/site-packages/", 1)[-1]
+                        pattern = r"(?:morfeus|sklearn|scipy|numpy|torch|transformers|requests|urllib3|rdkit|pandas|mendeleev|sqlalchemy)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.py"
+                        if not re.fullmatch(pattern, filename) or ".." in filename.split("/"): continue
+                    frames.append({"file": filename, "line": number})
+                if frames and len(result["stack_samples"]) < 32:
+                    result["stack_samples"].append({"elapsed_seconds": round(max(0.0, sample_time), 2), "frames": frames[-64:]})
         except OSError: pass
     try:
         os.chdir("/app"); sys.path.insert(0, "/app")
@@ -324,13 +340,6 @@ print(json.dumps({"linker":chemistry[0],"precursor":chemistry[1],"modulator":che
             if app.exception: raise ValueError("ui_exception")
             time.sleep(5)
         else:
-            process = bo_runner._PROCESSES.get(job)
-            profile = bo_runner.job_directory(job) / "profile.log"
-            if process is not None and process.poll() is None and profile.is_file():
-                try:
-                    os.kill(process.pid, signal.SIGUSR1)
-                    time.sleep(0.5)
-                except ProcessLookupError: pass
             sample_worker(force=True)
             result["error_category"] = "recommendation_timeout"
             return result

@@ -24,36 +24,68 @@ from app.services.bo_runner import (
 )
 
 MAX_DISK_LOG_BYTES = 8 * 1024 * 1024
-PROFILE_INTERVAL_SECONDS = 60
+PROFILE_INTERVAL_SECONDS = 30
+
+
+def _write_profile_sample(profile) -> None:
+    """Write passive Python-frame locations without retaining frame objects."""
+    import json
+
+    locations = []
+    frames = sys._current_frames()
+    frame = None
+    try:
+        for thread_id in list(frames)[:100]:
+            frame = frames[thread_id]
+            for _ in range(100):
+                if frame is None:
+                    break
+                line = frame.f_lineno
+                if type(line) is int and line > 0:
+                    locations.append({"filename": frame.f_code.co_filename, "lineno": line})
+                frame = frame.f_back
+    finally:
+        # Frames hold their locals, including large scientific arrays. Release
+        # those references before writing and before waiting for the next sample.
+        frame = None
+        frames.clear()
+    profile.write((json.dumps({"time": time.time(), "frames": locations},
+                              allow_nan=False) + "\n").encode("utf-8"))
 
 
 @contextmanager
 def _profile_job(directory: Path):
-    """Collect private Python stacks only for an explicitly profiled smoke.
+    """Collect passive private Python frames for an explicitly profiled smoke.
 
-    Neither source lines nor local values are collected by faulthandler.
-    Raw frame paths stay in this separate file, outside the UI run log.
+    A normal Python thread records filenames and line numbers only. Sampling
+    waits for Python execution to resume if native work holds the GIL.
+    No signals, native stack traversal, source lines, or locals are collected.
     """
     if os.environ.get("COMPASS_PROFILE") != "1":
         yield
         return
-    import faulthandler
-    import signal
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory / "profile.log", flags, 0o600)
+    stopped = threading.Event()
+    with os.fdopen(fd, "ab", buffering=0) as profile:
+        def sample():
+            while not stopped.is_set():
+                try:
+                    _write_profile_sample(profile)
+                except (OSError, ValueError, RuntimeError):
+                    return  # Diagnostics must not interrupt the calculation.
+                if stopped.wait(PROFILE_INTERVAL_SECONDS):
+                    return
 
-    with ExitStack() as cleanup:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(directory / "profile.log", flags, 0o600)
-        profile = cleanup.enter_context(os.fdopen(fd, "ab", buffering=0))
-        if hasattr(signal, "SIGUSR1"):
-            faulthandler.register(signal.SIGUSR1, file=profile, all_threads=True, chain=False)
-            cleanup.callback(faulthandler.unregister, signal.SIGUSR1)
-        faulthandler.dump_traceback_later(
-            PROFILE_INTERVAL_SECONDS, repeat=True, file=profile, exit=False,
-        )
-        cleanup.callback(faulthandler.cancel_dump_traceback_later)
+        sampler = threading.Thread(target=sample, name="compass-profile", daemon=True)
+        sampler.start()
         print(f"[worker_profile] enabled=1 interval_seconds={PROFILE_INTERVAL_SECONDS}", flush=True)
-        yield
+        try:
+            yield
+        finally:
+            stopped.set()
+            sampler.join(timeout=5.0)
 
 
 def _finite_metadata(value):
@@ -216,8 +248,7 @@ def _run_locked_job(job_id: str, executor=None) -> int:
                 _atomic_write_json(state_path, state)
             _trim_log(directory / "output.log")
         finally:
-            # Keep the sampling signal installed until the terminal state is
-            # durable, so a final smoke sample cannot interrupt publication.
+            # Stop the passive sampler after the terminal state is durable.
             profile_context.close()
     return code
 
