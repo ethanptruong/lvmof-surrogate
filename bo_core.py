@@ -307,7 +307,7 @@ def compute_chemistry_groups(df, linker_col="smiles_linker_1", min_group_size=20
 
     Unlike the KMeans groups (which are fit on UMAP of the entire dataset
     and leak manifold structure), these groups are intrinsic to the
-    chemistry - they are deterministic properties of the molecule and
+    chemistry — they are deterministic properties of the molecule and
     require zero fitting.  This makes them leakage-free for BO init/pool
     splitting and evaluation.
 
@@ -316,15 +316,15 @@ def compute_chemistry_groups(df, linker_col="smiles_linker_1", min_group_size=20
     meaningful 30/70 split.
 
     Parameters
-    ---
-    df : DataFrame - the masked experiment dataframe (rows match X_cv)
-    linker_col : str - column containing linker SMILES
-    min_group_size : int - groups smaller than this are merged
+    ----------
+    df : DataFrame — the masked experiment dataframe (rows match X_cv)
+    linker_col : str — column containing linker SMILES
+    min_group_size : int — groups smaller than this are merged
 
     Returns
-    ---
-    groups : np.ndarray int (n,) - group labels starting from 0
-    group_names : list[str] - human-readable label for each group id
+    -------
+    groups : np.ndarray int (n,) — group labels starting from 0
+    group_names : list[str] — human-readable label for each group id
     """
     linker_ids, uniques = pd.factorize(df[linker_col].fillna("unknown"))
 
@@ -348,7 +348,7 @@ def compute_chemistry_groups(df, linker_col="smiles_linker_1", min_group_size=20
             group_names.append(f"rare ({n_rare} linkers)")
         else:
             smiles = str(uniques[uid])
-            short = smiles[:30] + "..." if len(smiles) > 30 else smiles
+            short = smiles[:30] + "…" if len(smiles) > 30 else smiles
             group_names.append(short)
 
     groups = np.asarray(final_ids, dtype=int)

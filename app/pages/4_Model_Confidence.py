@@ -109,17 +109,15 @@ if _retrain_stale or _cal_stale:
         msg_parts.append(
             f"{stale_list} predate the latest experiment data. "
             "Refresh these by opening **Retrain Model** and running "
-            "*Retrain model* - running BO recommend or BO simulate does "
+            "*Retrain model* — running BO recommend or BO simulate does "
             "**not** regenerate them."
         )
     if _cal_stale:
         msg_parts.append(
             f"The latest BO calibration plot "
             f"(`{os.path.basename(_cal_plots[0])}`) predates the latest "
-            "experiment data. Calibration is refreshed automatically by "
-            "every retrain - run **Retrain Model → Update model**, or run "
-            "**BO Tools → Simulate** for one specific surrogate / "
-            "acquisition."
+            "experiment data. Refresh by running **BO Tools → Simulate** "
+            "with the surrogate / acquisition you want to inspect."
         )
     st.warning("**Some plots are out of date.**\n\n- " + "\n- ".join(msg_parts))
 
@@ -177,10 +175,8 @@ else:
     st.image(plot, caption=pick_label, width="stretch")
     _show_freshness(
         plot,
-        regen_hint="Calibration refreshes automatically with every retrain "
-                   "(quarterly or **Retrain Model → Update model**); to "
-                   "refresh just this surrogate now, run **BO Tools → "
-                   "Simulate**.",
+        regen_hint="Run a new simulation from **BO Tools → Simulate** "
+                   "to refresh calibration for this surrogate.",
     )
     st.caption(
         "Each point on the calibration curve compares predicted uncertainty "
