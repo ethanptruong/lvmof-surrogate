@@ -21,12 +21,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from config import (BO_BATCH_SIZE, BO_DEFAULT_ACQUISITION,
+from config import (BO_BATCH_SIZE, BO_DIVERSITY_LAMBDA, BO_DEFAULT_ACQUISITION,
                     BO_DEFAULT_SURROGATE, BO_N_ITERATIONS)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-# Website recommendations have a separate default from CLI simulations/evaluation.
-RECOMMEND_DEFAULT_ACQUISITION = "lfbo"
+# Website and CLI defaults share the same reviewed scientific configuration.
+RECOMMEND_DEFAULT_ACQUISITION = BO_DEFAULT_ACQUISITION
 MAX_LOG_BYTES = 64 * 1024
 MAX_LOG_LINES = 400
 START_GRACE_SECONDS = 30
@@ -233,7 +233,7 @@ def _default_args(**overrides: Any) -> argparse.Namespace:
         bo_surrogate=BO_DEFAULT_SURROGATE,
         bo_acquisition=BO_DEFAULT_ACQUISITION,
         bo_batch_strategy=None,
-        bo_diversity_lambda=0.3,
+        bo_diversity_lambda=BO_DIVERSITY_LAMBDA,
         bo_batch_size=BO_BATCH_SIZE,
         bo_iterations=BO_N_ITERATIONS,
         bo_ablation=False,
@@ -246,7 +246,9 @@ def _default_args(**overrides: Any) -> argparse.Namespace:
         bo_linker=None,
         bo_modulator=None,
         bo_observed_pairs=False,
-        bo_solvent_filter="permissive",
+        bo_solvent_filter="off",
+        bo_reaction_hours=72.0, bo_total_volume_ml=2.0, bo_metal_over_linker=1.0,
+        bo_campaign="default", bo_preview=False,
     )
     base.update(overrides)
     return argparse.Namespace(**base)
@@ -763,6 +765,11 @@ def start_recommend(
     observed_pairs: bool = False,
     include_mlr: bool = False,
     data_path: Optional[str] = None,
+    reaction_hours: float = 72.0,
+    total_volume_ml: float = 2.0,
+    metal_over_linker: float = 1.0,
+    campaign: str = "default",
+    preview: bool = False,
 ) -> RunStatus:
     """Launch a Recommend job in the background. Returns the RunStatus handle."""
     args = _default_args(
@@ -778,6 +785,9 @@ def start_recommend(
         bo_precursor=precursor_smiles or None,
         bo_linker=linker_smiles or None,
         bo_modulator=modulator_smiles or None,
+        bo_reaction_hours=float(reaction_hours), bo_total_volume_ml=float(total_volume_ml),
+        bo_metal_over_linker=float(metal_over_linker), bo_campaign=str(campaign),
+        bo_preview=bool(preview),
     )
     return start_job("recommend", vars(args))
 

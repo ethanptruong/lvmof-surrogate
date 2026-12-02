@@ -65,40 +65,28 @@ class RepeatedStratifiedGroupKFold:
 # prepare_labels
 # ---
 def prepare_labels(df_merged, X_raw, mask=None):
-    """
-    Extract y from df_merged["pxrd_score"], apply finite mask to X and y.
-
-    Returns
-    ---
-    X : np.ndarray  (masked)
-    y : np.ndarray  (masked, int)
-    mask : np.ndarray bool
-    """
+    """Strict target validation and one shared, explicit row mask."""
+    from scientific_contracts import validate_pxrd_scores
     X = np.asarray(X_raw, dtype=float)
-    y = pd.to_numeric(df_merged["pxrd_score"], errors="coerce").to_numpy()
-
-    mask = np.isfinite(y)
-    X, y = X[mask], y[mask].astype(int)
-
-    y_high = (y >= 7).astype(int)
-    print("High (>=7) positives:", int(y_high.sum()), "/", len(y_high),
-          "rate=", y_high.mean())
-    print("X:", X.shape, "y:", y.shape, "unique y:", np.unique(y))
-    print("Any non-finite in X?", (~np.isfinite(X)).any())
-
-    return X, y, mask
+    y = validate_pxrd_scores(df_merged['pxrd_score'], allow_missing=True)
+    if X.ndim != 2 or len(X) != len(y):
+        raise ValueError('Feature rows and target rows differ.')
+    valid = np.isfinite(y)
+    if mask is not None:
+        supplied = np.asarray(mask)
+        if supplied.dtype != bool or supplied.shape != valid.shape:
+            raise ValueError('Row mask must contain one boolean per record.')
+        valid &= supplied
+    return X[valid], y[valid].astype(int), valid
 
 
 # ---
 # remap_score
 # ---
 def remap_score(s) -> int:
-    """Map raw pxrd_score (0-9) to 3-class label: 0=Amorphous, 1=Partial, 2=Crystalline."""
-    if s <= 2:
-        return 0
-    if s <= 5:
-        return 1
-    return 2
+    from scientific_contracts import validate_pxrd_scores
+    value = validate_pxrd_scores([s], allow_missing=False)[0]
+    return int(np.digitize(value, [3.0, 6.0]))
 
 
 # ---

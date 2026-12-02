@@ -97,7 +97,7 @@ def save_state(state):
 
 def load_manifest(path):
     plan = json.loads(path.read_bytes())
-    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation"}
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults"}
     if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
         raise RepairError("invalid_manifest")
     if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
@@ -118,6 +118,10 @@ def load_manifest(path):
         raise RepairError("invalid_smoke_timeout")
     if type(plan.get("smoke_only", False)) is not bool:
         raise RepairError("invalid_smoke_only")
+    if type(plan.get("use_current_defaults", False)) is not bool:
+        raise RepairError("invalid_current_defaults_option")
+    if plan.get("use_current_defaults") is True and (plan.get("restart_active_recommendation", False) or "replay_acquisition" in plan):
+        raise RepairError("current_defaults_conflict_with_replay")
     restart = plan.get("restart_active_recommendation", False)
     if type(restart) is not bool:
         raise RepairError("invalid_restart_option")
@@ -249,19 +253,71 @@ def remote_smoke(request):
     resource_seen, profile_size, last_sample = set(), 0, -30.0
     profile_pending = b""
     job = None
+    def current_default_policy():
+        # Import constants only. Scientific model imports stay in subprocesses.
+        import config
+        if (config.BO_DEFAULT_SURROGATE != "rf_mi" or config.BO_DEFAULT_ACQUISITION != "lfbo"
+                or type(config.BO_BATCH_SIZE) is not int or config.BO_BATCH_SIZE != 3
+                or config.BO_DIVERSITY_LAMBDA != 0.3 or config.BO_TAIL_WEIGHT_ENABLED is not False
+                or config.BO_LFBO_GAMMA != 0.15 or config.BO_LFBO_ADAPTIVE_GAMMA is not False):
+            raise ValueError("current_defaults_config_mismatch")
+        return {
+            "surrogate": config.BO_DEFAULT_SURROGATE, "acquisition": config.BO_DEFAULT_ACQUISITION,
+            "batch_strategy": "diverse_greedy", "batch_size": config.BO_BATCH_SIZE,
+            "diversity_lambda": config.BO_DIVERSITY_LAMBDA, "acquisition_representation": "surrogate",
+            "score_weight_policy": {"enabled": False, "effective_alpha": 0.0,
+                "configured_alpha": float(config.BO_TAIL_WEIGHT_ALPHA),
+                "threshold": float(config.BO_TAIL_WEIGHT_THRESHOLD),
+                "min_frequency": float(config.BO_TAIL_WEIGHT_MIN_FREQ)},
+            "lfbo_policy": {"gamma": config.BO_LFBO_GAMMA, "adaptive_gamma": False,
+                            "zero_utility_policy": "equal_priority"},
+        }
+
     def prepare_replay(saved_request, replay_options):
         arguments = saved_request.get("args")
         if not isinstance(arguments, dict) or arguments.get("bo_acquisition") not in {"lfbo", "lfbo_ssl"}:
             raise ValueError("source_request_acquisition_unsupported")
         source_mode = arguments["bo_acquisition"]
         replay_args = dict(arguments)
+        defaults = replay_options.get("use_current_defaults", False)
+        if type(defaults) is not bool:
+            raise ValueError("invalid_current_defaults_option")
+        if defaults and (replay_options.get("authorized_restart") or "replay_acquisition" in replay_options):
+            raise ValueError("current_defaults_conflict_with_replay")
         if "replay_acquisition" in replay_options:
             if replay_options["replay_acquisition"] != "lfbo" or not (replay_options.get("smoke_only") is True or replay_options.get("authorized_restart") is True):
                 raise ValueError("invalid_replay_acquisition")
             replay_args["bo_acquisition"] = "lfbo"
+        metadata = {}
+        if defaults:
+            policy = current_default_policy()
+            overrides = {
+                "bo_surrogate": policy["surrogate"], "bo_acquisition": policy["acquisition"],
+                "bo_batch_strategy": policy["batch_strategy"], "bo_batch_size": policy["batch_size"],
+                "bo_diversity_lambda": policy["diversity_lambda"], "bo_ranking_target": False,
+            }
+            # Only these non-chemical policy fields change. Reports never echo
+            # arbitrary saved values, targets, campaign names or constraints.
+            choices = {"bo_surrogate": {"rf_mi", "rf_cl_mi", "rf_cl_only", "xgb_mi", "xgb_cl_mi", "xgb_cl_only"},
+                       "bo_acquisition": {"lfbo", "lfbo_ssl"},
+                       "bo_batch_strategy": {"diverse_greedy", "constant_liar", "kriging_believer"}}
+            records = []
+            for key, value in overrides.items():
+                old = arguments.get(key)
+                if key in choices:
+                    safe_old = old if isinstance(old, str) and old in choices[key] else None
+                elif key == "bo_ranking_target":
+                    safe_old = old if type(old) is bool else None
+                else:
+                    safe_old = old if type(old) in (int, float) and math.isfinite(old) and 0 <= old <= 10000 else None
+                records.append({"parameter": key, "source": safe_old, "effective": value,
+                                "changed": type(old) is not type(value) or old != value})
+                replay_args[key] = value
+            metadata.update(use_current_defaults=True, default_overrides=records,
+                            copied_target_constraints_preserved=all(replay_args[key] == value for key, value in arguments.items() if key not in overrides))
         effective_mode = replay_args["bo_acquisition"]
         return replay_args, {"source_acquisition": source_mode, "effective_acquisition": effective_mode,
-                             "acquisition_overridden": source_mode != effective_mode}
+                             "acquisition_overridden": source_mode != effective_mode, **metadata}
 
     def require_classifier_route(smoke, expected_mode):
         labels = smoke.get("acquisition_labels", {})
@@ -275,6 +331,179 @@ def remote_smoke(request):
         for phase in required:
             try: cursor = sequence.index(phase, cursor + 1)
             except ValueError: raise ValueError("acquisition_classifier_path_missing") from None
+
+    def inspect_exported_rows(rows, batch_size):
+        ranks, recipes, priorities = [], [], []
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("incorrect_batch_size")
+        for row in rows:
+            priority = float(row["acquisition_value"])
+            if not math.isfinite(priority) or not 0 <= priority <= 1: raise ValueError("nonfinite_recommendation")
+            priorities.append(priority)
+            rank = row.get("batch_rank", "").strip()
+            if not rank or rank.lower() == "nan": continue
+            number = float(rank)
+            if not math.isfinite(number) or not number.is_integer(): raise ValueError("incorrect_batch_size")
+            ranks.append(int(number))
+            recipe = row.get("recipe_id", "").strip()
+            if not recipe or recipe.lower() == "nan": raise ValueError("invalid_distinct_batch")
+            recipes.append(recipe)
+            if (not all(math.isfinite(float(row[key])) for key in ("pxrd_predicted", "uncertainty"))
+                    or float(row["uncertainty"]) < 0):
+                raise ValueError("nonfinite_recommendation")
+        if len(rows) < batch_size or sorted(ranks) != list(range(1, batch_size + 1)):
+            raise ValueError("incorrect_batch_size")
+        if len(set(recipes)) != batch_size: raise ValueError("invalid_distinct_batch")
+        return {"candidate_pool_rows": len(rows), "distinct_batch": True,
+                "finite_selected_scores": True, "exported_priorities_zero": all(value == 0.0 for value in priorities)}
+
+    def require_actual_route(smoke, metadata, expected_mode, *, allow_equal_utility=False):
+        acquisition = metadata.get("acquisition") if isinstance(metadata, dict) else None
+        fallback = metadata.get("acq_fallback") if isinstance(metadata, dict) else None
+        if (not isinstance(acquisition, dict) or not {"requested_method", "effective_method", "fallback_reason", "status", "degeneracy_reason", "zero_utility_policy"} <= set(acquisition)
+                or acquisition.get("requested_method") != expected_mode
+                or acquisition.get("effective_method") != expected_mode or acquisition.get("fallback_reason") is not None
+                or not isinstance(fallback, dict) or not {"triggered", "primary", "final", "reason"} <= set(fallback) or fallback.get("triggered") is not False
+                or fallback.get("primary") != expected_mode or fallback.get("final") != expected_mode
+                or fallback.get("reason") is not None):
+            raise ValueError("actual_acquisition_metadata_invalid")
+        labels = smoke.get("acquisition_labels", {})
+        observed, positive = labels.get("observed_rows"), labels.get("positive_rows")
+        if (type(observed) is not int or observed <= 0 or type(positive) is not int
+                or labels.get("mode") != expected_mode or type(labels.get("fallback_ei")) is not int or labels["fallback_ei"] != 0
+                or type(acquisition.get("observed_rows")) is not int or acquisition["observed_rows"] != observed
+                or type(acquisition.get("positive_rows")) is not int or acquisition["positive_rows"] != positive
+                or smoke.get("distinct_batch") is not True or smoke.get("finite_selected_scores") is not True):
+            raise ValueError("actual_acquisition_metadata_invalid")
+        if expected_mode == "lfbo" and (
+                acquisition.get("formula_version") != "song2022-ei-author-7d3364d-maximize-v1"
+                or acquisition.get("source_url") != "https://github.com/lfbo-ml/lfbo/blob/7d3364dd0eeab5ac2cfcfcb17c02473d89146195/model.py"
+                or type(acquisition.get("negative_reference_rows")) is not int or acquisition["negative_reference_rows"] != observed
+                or acquisition.get("weight_normalization") != "positive_mean_then_equal_class_mass_then_total_mean"):
+            raise ValueError("actual_acquisition_metadata_invalid")
+        if positive == 0 and allow_equal_utility is True and expected_mode == "lfbo":
+            phases = [row["phase"] for row in smoke.get("resource_trace", [])]
+            if (acquisition.get("status") != "degenerate" or acquisition.get("degeneracy_reason") != "no_positive_utility"
+                    or acquisition.get("zero_utility_policy") != "equal_priority"
+                    or acquisition.get("tie_policy") != "seeded_selection_among_equal_priorities"
+                    or smoke.get("exported_priorities_zero") is not True or "acquisition_ready" not in phases
+                    or any(phase in phases for phase in ("acquisition_classifier_fit", "acquisition_classifier_predict"))):
+                raise ValueError("equal_utility_route_invalid")
+            return {"acquisition_route_verified": True, "actual_acquisition_route": "equal_priority", "full_classifier_path": False}
+        # This original gate remains mandatory for every positive-utility run.
+        require_classifier_route(smoke, expected_mode)
+        if acquisition.get("status") != "fitted" or acquisition.get("degeneracy_reason") is not None:
+            raise ValueError("actual_acquisition_metadata_invalid")
+        return {"acquisition_route_verified": True, "actual_acquisition_route": "classifier", "full_classifier_path": True}
+
+    def require_current_policy(metadata):
+        policy = current_default_policy()
+        settings = metadata.get("provenance", {}).get("settings", {})
+        if not isinstance(settings, dict): raise ValueError("current_defaults_policy_unproven")
+        for key, expected in policy.items():
+            if json.dumps(settings.get(key), sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise ValueError("current_defaults_policy_unproven")
+        for key in ("score_weight_policy", "lfbo_policy"):
+            if json.dumps(metadata.get(key), sort_keys=True) != json.dumps(policy[key], sort_keys=True):
+                raise ValueError("current_defaults_policy_unproven")
+        acquisition = metadata.get("acquisition", {})
+        expected_representation = "surrogate" if acquisition.get("status") == "degenerate" else "fitted_surrogate_feature_pipeline"
+        if (acquisition.get("gamma") != policy["lfbo_policy"]["gamma"] or acquisition.get("zero_utility_policy") != "equal_priority"
+                or acquisition.get("representation") != expected_representation):
+            raise ValueError("current_defaults_policy_unproven")
+        return policy
+
+    def lfbo_probe_source():
+        # Synthetic observations only. A separate process releases imports such
+        # as torch before AppTest and the actual recommendation worker coexist.
+        return r'''
+import contextlib
+import io
+import json
+with contextlib.redirect_stdout(io.StringIO()):
+    import numpy as np
+    from bo_core import LFBOAcquisition
+    from lfbo_reference import published_lfbo_design
+
+    def check(condition):
+        if not bool(condition): raise AssertionError("published_lfbo_probe_failed")
+
+    def forbid_ei(*args, **kwargs):
+        raise AssertionError("unexpected_ei_fallback")
+
+    y = np.array([0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 9], dtype=float)
+    gamma = 0.25
+    threshold = -np.quantile(-y, gamma)
+    positive = np.flatnonzero(y > threshold)
+    total = len(y) + len(positive)
+    improvement = y[positive] - threshold
+    # Independent closed form of the authors' two normalizations.
+    expected_weights = np.r_[total * improvement / (2 * improvement.sum()),
+                             np.full(len(y), total / (2 * len(y)))]
+    expected_rows = np.r_[positive, np.arange(len(y))]
+    expected_labels = np.r_[np.ones(len(positive), dtype=int), np.zeros(len(y), dtype=int)]
+    acquisition = LFBOAcquisition(gamma=gamma, random_state=42, adaptive_gamma=False,
+                                  representation="raw", zero_utility_policy="equal_priority")
+    acquisition.fallback_ei.score = forbid_ei
+    for design in (published_lfbo_design(y, gamma), acquisition._training_design(y, gamma)):
+        rows, labels, weights, meta = design
+        check(np.array_equal(rows, expected_rows) and np.array_equal(labels, expected_labels))
+        check(np.allclose(weights, expected_weights, rtol=1e-14, atol=1e-14))
+        check(np.isclose(weights[labels == 1].sum(), total / 2) and np.isclose(weights[labels == 0].sum(), total / 2))
+        check(meta["negative_reference_rows"] == len(y) and meta["positive_rows"] == 2)
+        check(meta["formula_version"] == "song2022-ei-author-7d3364d-maximize-v1")
+        check(meta["source_url"] == "https://github.com/lfbo-ml/lfbo/blob/7d3364dd0eeab5ac2cfcfcb17c02473d89146195/model.py")
+        check(meta["weight_normalization"] == "positive_mean_then_equal_class_mass_then_total_mean")
+    X = np.column_stack([np.arange(len(y)), np.arange(len(y)) % 3, y / 9])
+    candidates = X[[0, 5, 8, 10, 11]]
+    original_fit = acquisition.clf.fit
+    def checked_fit(features, labels, *, sample_weight):
+        check(np.array_equal(features, X[expected_rows].astype(np.float32)))
+        check(np.array_equal(labels, expected_labels) and np.allclose(sample_weight, expected_weights, rtol=1e-14, atol=1e-14))
+        return original_fit(features, labels, sample_weight=sample_weight)
+    acquisition.clf.fit = checked_fit
+    priorities = acquisition.score(X, y, candidates)
+    check(np.array_equal(acquisition.clf.classes_, [0, 1]) and len(acquisition.clf.estimators_) == 100)
+    check(priorities.shape == (len(candidates),) and np.isfinite(priorities).all())
+    check(np.all((priorities >= 0) & (priorities <= 1)) and np.any(priorities > 0))
+    check(acquisition.metadata_["status"] == "fitted" and acquisition.metadata_["positive_rows"] == 2)
+    check(acquisition.metadata_["requested_method"] == "lfbo" and acquisition.metadata_["effective_method"] == "lfbo")
+    check(acquisition.metadata_["fallback_reason"] is None and acquisition.effective_method_ == "lfbo")
+
+    tied_y = np.full(len(y), 8.0)
+    zero = LFBOAcquisition(gamma=0.15, random_state=42, adaptive_gamma=False,
+                          representation="raw", zero_utility_policy="equal_priority")
+    zero.fallback_ei.score = forbid_ei
+    for rows, labels, weights, meta in (published_lfbo_design(tied_y, 0.15), zero._training_design(tied_y, 0.15)):
+        check(np.array_equal(rows, np.arange(len(y))) and np.array_equal(labels, np.zeros(len(y), dtype=int)))
+        check(np.array_equal(weights, np.ones(len(y))) and meta["positive_rows"] == 0 and meta["negative_reference_rows"] == len(y))
+    zero_priorities = zero.score(X, tied_y, candidates)
+    check(np.array_equal(zero_priorities, np.zeros(len(candidates))) and np.isfinite(zero_priorities).all())
+    check(not hasattr(zero.clf, "classes_") and zero.effective_method_ == "lfbo")
+    check(zero.metadata_["status"] == "degenerate" and zero.metadata_["degeneracy_reason"] == "no_positive_utility")
+    check(zero.metadata_["zero_utility_policy"] == "equal_priority" and zero.metadata_["fallback_reason"] is None)
+    check(zero.metadata_["requested_method"] == "lfbo" and zero.metadata_["effective_method"] == "lfbo")
+    check(zero.metadata_["tie_policy"] == "seeded_selection_among_equal_priorities")
+print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
+    "nondegenerate_classifier": True, "zero_utility_design": True,
+    "zero_utility_equal_priority": True, "no_ei_fallback": True}, sort_keys=True))
+'''
+
+    def run_lfbo_probes():
+        try:
+            completed = subprocess.run([sys.executable, "-c", lfbo_probe_source()],
+                capture_output=True, text=True, timeout=60, check=False, cwd="/app")
+            if completed.returncode != 0 or len(completed.stdout) > 4096:
+                raise ValueError("lfbo_probe_failed")
+            proof = json.loads(completed.stdout)
+            expected = {"schema_version": 1, "nondegenerate_design": True,
+                "nondegenerate_classifier": True, "zero_utility_design": True,
+                "zero_utility_equal_priority": True, "no_ei_fallback": True}
+            if not isinstance(proof, dict) or json.dumps(proof, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise ValueError("lfbo_probe_failed")
+        except (subprocess.TimeoutExpired, OSError, ValueError, TypeError):
+            raise ValueError("lfbo_probe_failed") from None
+        return {"lfbo_probes_passed": True, "lfbo_probes": {**proof, "subprocess_exit_verified": True}}
 
     def cpu_counters():
         import os
@@ -413,8 +642,8 @@ def remote_smoke(request):
         os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + request["owner"]
         os.environ["COMPASS_PROFILE"] = "1"
         # Read the original request only inside the disposable snapshot copy.
-        # Preserve the saved arguments except an explicitly reviewed smoke-only
-        # acquisition override. Chemistry and all other settings stay private.
+        # Reuse copied chemistry and constraints. A reviewed current-defaults
+        # manifest overrides only the named model/selection policy fields.
         if "restart_owner" in request:
             restart_owner = request["restart_owner"]
             if not isinstance(restart_owner, str) or not re.fullmatch(r"[a-f0-9]{32}", restart_owner) or request.get("authorized_restart") is not True:
@@ -456,6 +685,7 @@ def remote_smoke(request):
         result.update(request_replayed=True, request_age_seconds=round(max(0, time.time() - latest[0]), 3),
                       request_batch_size=batch_size, fixture_selected=True)
         del saved_request, latest; gc.collect()
+        result.update(run_lfbo_probes())
         from streamlit.testing.v1 import AppTest
         from app.services import bo_runner
         page = "/app/app/pages/2_Recommend.py"
@@ -529,18 +759,10 @@ def remote_smoke(request):
         csv_path = Path(status.result["csv_path"])
         if not csv_path.resolve().is_relative_to(Path("/data")):
             raise ValueError("result_outside_copy")
-        count, ranks = 0, []
         with csv_path.open(newline="") as handle:
-            for row in csv.DictReader(handle):
-                count += 1
-                rank = row.get("batch_rank", "").strip()
-                if not rank or rank.lower() == "nan": continue
-                number = float(rank)
-                if not number.is_integer(): raise ValueError("incorrect_batch_size")
-                ranks.append(int(number))
-                if not all(math.isfinite(float(row[key])) for key in ("pxrd_predicted", "uncertainty", "acquisition_value")):
-                    raise ValueError("nonfinite_recommendation")
-        if count < batch_size or sorted(ranks) != list(range(1, batch_size + 1)): raise ValueError("incorrect_batch_size")
+            exported = list(csv.DictReader(handle))
+        result.update(inspect_exported_rows(exported, batch_size))
+        del exported
         recovered = AppTest.from_file(page, default_timeout=30)
         recovered.query_params["job"] = job
         recovered.run()
@@ -549,17 +771,22 @@ def remote_smoke(request):
         fallback = status.result.get("meta", {}).get("acq_fallback")
         names = {"lfbo", "lfbo_ssl", "ei", "ucb", "pi", "consensus", "random"}
         if isinstance(fallback, dict) and type(fallback.get("triggered")) is bool and fallback.get("primary") in names and fallback.get("final") in names:
+            result.update(requested_acquisition=fallback["primary"], final_acquisition=fallback["final"],
+                          fallback_triggered=fallback["triggered"])
             chain = fallback.get("chain")
             if isinstance(chain, list) and 1 <= len(chain) <= 8 and all(isinstance(item, dict) and item.get("name") in names for item in chain):
-                result.update(requested_acquisition=fallback["primary"], final_acquisition=fallback["final"],
-                              fallback_triggered=fallback["triggered"], acquisition_chain=[item["name"] for item in chain])
-        require_classifier_route(result, result["effective_acquisition"])
-        result.update(ok=True, error_category=None, recommendations=batch_size, candidate_pool_rows=count,
-                      ui_recovery=True, full_classifier_path=True)
+                result["acquisition_chain"] = [item["name"] for item in chain]
+        metadata = status.result.get("meta", {})
+        result.update(require_actual_route(result, metadata, result["effective_acquisition"],
+                                          allow_equal_utility=request.get("use_current_defaults") is True))
+        if request.get("use_current_defaults") is True:
+            result["current_default_policy"] = require_current_policy(metadata)
+            result["current_defaults_policy_verified"] = True
+        result.update(ok=True, error_category=None, recommendations=batch_size, ui_recovery=True)
         return result
     except Exception as exc:
         if type(exc).__name__ in exception_types: result["exception_type"] = type(exc).__name__
-        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed"}
+        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed"}
         result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in known else "smoke_exception"
         return result
     finally:
@@ -1172,7 +1399,7 @@ def sanitize_smoke(smoke, paths):
         return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e15
     cpu_keys = {"vm_cpu_total_seconds", "vm_cpu_steal_seconds", "vm_cpu_iowait_seconds", "cpu_cgroup_usage_usec", "cpu_cgroup_nr_periods", "cpu_cgroup_nr_throttled", "cpu_cgroup_throttled_usec", "cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}
     cpu_flags = {"cpu_cgroup_throttle_available", "cpu_cgroup_quota_available", "cpu_cgroup_quota_unlimited"}
-    keys = {"ok", "cancellation_verified", "cancellation_seconds", "recommendation_seconds", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "fallback_triggered", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line"} | cpu_keys | cpu_flags
+    keys = {"ok", "cancellation_verified", "cancellation_seconds", "recommendation_seconds", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "fallback_triggered", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line", "use_current_defaults", "copied_target_constraints_preserved", "current_defaults_policy_verified", "lfbo_probes_passed", "acquisition_route_verified", "distinct_batch", "finite_selected_scores", "exported_priorities_zero"} | cpu_keys | cpu_flags
     safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
     for key in ("source_acquisition", "effective_acquisition"):
         if smoke.get(key) in {"lfbo", "lfbo_ssl"}: safe[key] = smoke[key]
@@ -1182,12 +1409,49 @@ def sanitize_smoke(smoke, paths):
     chain = smoke.get("acquisition_chain")
     if isinstance(chain, list) and 1 <= len(chain) <= 8 and all(isinstance(name, str) and name in acquisition_names for name in chain):
         safe["acquisition_chain"] = chain
+    if smoke.get("actual_acquisition_route") in {"classifier", "equal_priority"}:
+        safe["actual_acquisition_route"] = smoke["actual_acquisition_route"]
+    probes = smoke.get("lfbo_probes")
+    if isinstance(probes, dict):
+        safe["lfbo_probes"] = {key: probes[key] for key in ("nondegenerate_design", "nondegenerate_classifier", "zero_utility_design", "zero_utility_equal_priority", "no_ei_fallback", "subprocess_exit_verified") if type(probes.get(key)) is bool}
+        if type(probes.get("schema_version")) is int and probes["schema_version"] == 1:
+            safe["lfbo_probes"]["schema_version"] = 1
+    choices = {"bo_surrogate": {"rf_mi", "rf_cl_mi", "rf_cl_only", "xgb_mi", "xgb_cl_mi", "xgb_cl_only"},
+               "bo_acquisition": {"lfbo", "lfbo_ssl"},
+               "bo_batch_strategy": {"diverse_greedy", "constant_liar", "kriging_believer"}}
+    overrides = smoke.get("default_overrides")
+    if isinstance(overrides, list) and len(overrides) <= 6:
+        safe["default_overrides"] = []
+        for record in overrides:
+            if not isinstance(record, dict): continue
+            key = record.get("parameter")
+            if not isinstance(key, str) or key not in set(choices) | {"bo_batch_size", "bo_diversity_lambda", "bo_ranking_target"} or type(record.get("changed")) is not bool: continue
+            values = [record.get(name) for name in ("source", "effective")]
+            if key in choices:
+                valid = all(value is None or isinstance(value, str) and value in choices[key] for value in values)
+            elif key == "bo_ranking_target": valid = all(value is None or type(value) is bool for value in values)
+            else: valid = all(value is None or numeric(value) and value <= 10000 for value in values)
+            if valid: safe["default_overrides"].append({"parameter": key, "source": values[0], "effective": values[1], "changed": record["changed"]})
+    policy = smoke.get("current_default_policy")
+    if isinstance(policy, dict):
+        safe_policy = {}
+        for key, allowed in {"surrogate": choices["bo_surrogate"], "acquisition": choices["bo_acquisition"],
+                             "batch_strategy": choices["bo_batch_strategy"], "acquisition_representation": {"surrogate"}}.items():
+            if isinstance(policy.get(key), str) and policy[key] in allowed: safe_policy[key] = policy[key]
+        for key in ("batch_size", "diversity_lambda"):
+            if numeric(policy.get(key)): safe_policy[key] = policy[key]
+        for key, allowed in {"score_weight_policy": {"enabled", "effective_alpha", "configured_alpha", "threshold", "min_frequency"},
+                             "lfbo_policy": {"gamma", "adaptive_gamma", "zero_utility_policy"}}.items():
+            nested = policy.get(key)
+            if isinstance(nested, dict):
+                safe_policy[key] = {name: value for name, value in nested.items() if name in allowed and (type(value) is bool or numeric(value) or name == "zero_utility_policy" and value == "equal_priority")}
+        safe["current_default_policy"] = safe_policy
     if smoke.get("resource_phase") in RESOURCE_PHASES: safe["resource_phase"] = smoke["resource_phase"]
     if smoke.get("exception_type") in {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}: safe["exception_type"] = smoke["exception_type"]
     basenames = {Path(path).name for path in paths if path.endswith(".py")}
     if smoke.get("traceback_file") in basenames: safe["traceback_file"] = smoke["traceback_file"]
     safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Preparing surrogate...", "Preparing candidate search...", "Preparing search space...", "Preparing target chemistry...", "Finding similar chemistry...", "Preparing target features...", "Featurizing target chemistry...", "Preparing candidate sampling...", "Sampling candidate conditions...", "Preparing candidate features...", "Featurizing candidate pool...", "Computing acquisition values...", "Preparing acquisition training data...", "Training acquisition model...", "Scoring acquisition values...", "Selecting recommendation batch...", "Working...", "Done", "Failed"} else "Working..."
-    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "smoke_exception"} else "unknown"
+    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "smoke_exception", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed"} else "unknown"
     safe["resource_trace"] = []
     labels = smoke.get("acquisition_labels")
     if isinstance(labels, dict) and labels.get("mode") in {"lfbo", "lfbo_ssl"}:
@@ -1219,9 +1483,49 @@ def sanitize_smoke(smoke, paths):
     return safe
 
 
+def require_smoke_contract(smoke, *, use_current_defaults=False):
+    """Accept evidence for the actual route, plus both independent LFBO probes."""
+    if (any(smoke.get(key) is not True for key in ("ok", "ui_recovery", "request_replayed", "acquisition_route_verified", "lfbo_probes_passed", "distinct_batch", "finite_selected_scores"))
+            or type(smoke.get("oom_kill_count")) is not int or smoke["oom_kill_count"] != 0):
+        raise RepairError("smoke_failed")
+    probes = smoke.get("lfbo_probes", {})
+    if (not isinstance(probes, dict) or type(probes.get("schema_version")) is not int or probes["schema_version"] != 1
+            or any(probes.get(key) is not True for key in ("nondegenerate_design", "nondegenerate_classifier", "zero_utility_design", "zero_utility_equal_priority", "no_ei_fallback", "subprocess_exit_verified"))):
+        raise RepairError("smoke_failed")
+    route = smoke.get("actual_acquisition_route")
+    if route == "equal_priority":
+        if (use_current_defaults is not True or smoke.get("full_classifier_path") is not False
+                or smoke.get("effective_acquisition") != "lfbo" or smoke.get("exported_priorities_zero") is not True):
+            raise RepairError("smoke_failed")
+    elif route != "classifier" or smoke.get("full_classifier_path") is not True:
+        raise RepairError("smoke_failed")
+    if smoke.get("fallback_triggered") is not False or smoke.get("final_acquisition") != smoke.get("effective_acquisition") or smoke.get("effective_acquisition") not in {"lfbo", "lfbo_ssl"}:
+        raise RepairError("smoke_failed")
+    if use_current_defaults is True:
+        if any(smoke.get(key) is not True for key in ("use_current_defaults", "copied_target_constraints_preserved", "current_defaults_policy_verified")):
+            raise RepairError("current_defaults_policy_unproven")
+        policy = smoke.get("current_default_policy", {})
+        if (not isinstance(policy, dict) or not isinstance(policy.get("score_weight_policy"), dict)
+                or not isinstance(policy.get("lfbo_policy"), dict)):
+            raise RepairError("current_defaults_policy_unproven")
+        if (not isinstance(policy, dict) or policy.get("surrogate") != "rf_mi" or policy.get("acquisition") != "lfbo"
+                or policy.get("batch_strategy") != "diverse_greedy" or type(policy.get("batch_size")) is not int or policy["batch_size"] != 3
+                or policy.get("diversity_lambda") != 0.3 or policy.get("acquisition_representation") != "surrogate"
+                or policy.get("score_weight_policy", {}).get("enabled") is not False
+                or policy.get("score_weight_policy", {}).get("effective_alpha") != 0.0
+                or policy.get("lfbo_policy", {}) != {"gamma": 0.15, "adaptive_gamma": False, "zero_utility_policy": "equal_priority"}
+                or type(smoke.get("request_batch_size")) is not int or smoke["request_batch_size"] != 3):
+            raise RepairError("current_defaults_policy_unproven")
+
+
 def deploy(plan, *, smoke_only=False):
     global STAGE
     smoke_only = smoke_only or plan.get("smoke_only", False)
+    use_current_defaults = plan.get("use_current_defaults", False)
+    if type(use_current_defaults) is not bool:
+        raise RepairError("invalid_current_defaults_option")
+    if use_current_defaults and (plan.get("restart_active_recommendation", False) or "replay_acquisition" in plan):
+        raise RepairError("current_defaults_conflict_with_replay")
     restart = plan.get("restart_active_recommendation", False)
     if type(restart) is not bool or restart and (smoke_only or plan.get("replay_acquisition") != "lfbo"):
         raise RepairError("invalid_restart_option")
@@ -1295,6 +1599,7 @@ def deploy(plan, *, smoke_only=False):
         if type(timeout) is not int or not 60 <= timeout <= 1800: raise RepairError("invalid_smoke_timeout")
         try:
             smoke_request = {"owner": owner, "timeout_seconds": timeout, "source_paths": paths, "smoke_only": smoke_only}
+            if use_current_defaults: smoke_request["use_current_defaults"] = True
             if "replay_acquisition" in plan: smoke_request["replay_acquisition"] = plan["replay_acquisition"]
             if restart:
                 smoke_request.update(restart_owner=state["restart_owner"], validate_cancellation=True, authorized_restart=True)
@@ -1303,10 +1608,11 @@ def deploy(plan, *, smoke_only=False):
             report_smoke_exit(staged["id"])
             raise
         emit("smoke_result", **sanitize_smoke(smoke, paths))
-        if smoke.get("ok") is not True or smoke.get("ui_recovery") is not True or smoke.get("full_classifier_path") is not True or smoke.get("request_replayed") is not True or smoke.get("oom_kill_count", 0) != 0: raise RepairError("smoke_failed")
+        require_smoke_contract(smoke, use_current_defaults=use_current_defaults)
         if restart and smoke.get("cancellation_verified") is not True: raise RepairError("staging_cancellation_failed")
         if smoke_only:
-            emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=True, source_files=len(paths))
+            emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=smoke["full_classifier_path"],
+                 actual_acquisition_route=smoke["actual_acquisition_route"], source_files=len(paths))
             return
         STAGE = "predeployment_snapshot"
         current = api("GET", "/machines/" + production["id"])
@@ -1633,7 +1939,14 @@ def self_test():
                     if method == "POST" and path == "/machines": return {"id": "ddeeff"}
                     raise AssertionError("unexpected API call")
                 def fake_ssh(machine_id, function, payload, **kwargs):
-                    if function is remote_smoke: return {"ok": True, "ui_recovery": True, "full_classifier_path": True, "request_replayed": True}
+                    if function is remote_smoke:
+                        return {"ok": True, "ui_recovery": True, "full_classifier_path": True, "request_replayed": True,
+                            "oom_kill_count": 0, "acquisition_route_verified": True, "actual_acquisition_route": "classifier",
+                            "distinct_batch": True, "finite_selected_scores": True, "lfbo_probes_passed": True,
+                            "effective_acquisition": "lfbo", "final_acquisition": "lfbo", "fallback_triggered": False,
+                            "lfbo_probes": {"schema_version": 1, "nondegenerate_design": True, "nondegenerate_classifier": True,
+                                "zero_utility_design": True, "zero_utility_equal_priority": True, "no_ei_fallback": True,
+                                "subprocess_exit_verified": True}}
                     return {"hashes": {"main.py": "old" if machine_id == "aabbcc" else "new"}, "scratch_disk_backed": True,
                             "scratch_filesystem": "overlay", "scratch_available_bytes": 8 * 1024**3,
                             "jobs": {"scan_complete": True, "active_jobs": 1, "uncertain_jobs": 0}}

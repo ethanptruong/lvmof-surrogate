@@ -115,6 +115,12 @@ CV_NJOBS     = 1
 
 # -- ChemBERTa ---
 CHEMBERTA_MODEL = "DeepChem/ChemBERTa-77M-MTR"
+
+CHEMBERTA_REVISION = "66b895cab8adebea0cb59a8effa66b2020f204ca"
+
+
+TEP_MODEL_SHA256 = "2c65b19738a6eebd4433c39b5956846dcfc7e8a048396f3cc3dea0be183b0743"
+
 BERT_DIM        = 384
 
 # -- KMeans ---
@@ -131,45 +137,17 @@ SOAP_SPECIES = list(ELEMENT_TO_Z.keys())
 # -- Ion map (shared across cells 14, 15, 16) ---
 ION_MAP = {
     "Cl-": "[Cl-]", "Br-": "[Br-]", "I-": "[I-]", "F-": "[F-]",
-    "Cl":  "[Cl-]", "Br":  "[Br-]", "I":  "[I-]", "F":  "[F-]",
+
 }
 
 # -- Metal center block dimensions (cell 16) ---
-_COLIGAND_LOOKUP = {
-    # CO: strong π-acceptor, weak trans influence relative to H,
-    #     but highest field strength ligand known
-    'CO':    [0.99,  0.90, 1.00,  0.0,  0.0, 1.0],
-    '[CO]':  [0.99,  0.90, 1.00,  0.0,  0.0, 1.0],
-
-    # Halides: σ-donors, weak π-donors, negative EL
-    # Trans influence order: I > Br > Cl > F (Appleton 1973)
-    '[Cl-]': [-0.24, 0.35, 0.47, -1.0,  1.0, 0.0],
-    'Cl':    [-0.24, 0.35, 0.47, -1.0,  1.0, 0.0],
-    '[Br-]': [-0.22, 0.45, 0.44, -1.0,  1.0, 0.0],
-    'Br':    [-0.22, 0.45, 0.44, -1.0,  1.0, 0.0],
-    '[I-]':  [-0.24, 0.55, 0.40, -1.0,  1.0, 0.0],
-    'I':     [-0.24, 0.55, 0.40, -1.0,  1.0, 0.0],
-    '[F-]':  [-0.40, 0.15, 0.52, -1.0,  1.0, 0.0],
-    'F':     [-0.40, 0.15, 0.52, -1.0,  1.0, 0.0],
-}
+_COLIGAND_LOOKUP = {}
 
 # Feature names matching the 6-vector above - use these in SHAP
-_COLIGAND_FEATURE_NAMES = [
-    'EL_lever_V',          # Lever electrochemical parameter (Lever 1990)
-    'trans_influence',     # Appleton 1973 normalized scale
-    'field_strength_norm', # Spectrochemical series, CO=1.0
-    'formal_charge',       # IUPAC, unambiguous
-    'is_halide',           # binary
-    'is_carbonyl',         # binary
-]
+_COLIGAND_FEATURE_NAMES = ['unsupported_removed_0', 'unsupported_removed_1', 'unsupported_removed_2', 'formal_charge', 'is_halide', 'is_carbonyl']
 _COLIGAND_DIM = 6
 
-_METAL_OX_STATE_FALLBACK = {
-    'Pd': 0, 'Pt': 0,           # M(0) phosphine complexes
-    'Rh': 1, 'Ir': 1,           # M(I) carbonyl/phosphine complexes
-    'Ag': 1, 'Au': 1, 'Cu': 1,  # M(I) halide complexes
-    'Co': 2, 'Ni': 2,
-}
+_METAL_OX_STATE_FALLBACK = {}
 
 METAL_BLOCK_DIM   = 32
 COLIGAND_BLOCK_DIM = 28
@@ -365,43 +343,43 @@ _COORD_KEYS = ["COOH", "COO_neg", "py_N", "amine_prim",
                "amine_sec", "hydroxyl", "imidazole", "tetrazole",
                "phosphonate", "sulfonate"]
 
-# -- Bayesian Optimization ---
-# Single source of truth for the scientific success criterion: a "hit" is a
-# pxrd_score >= BO_HIT_THRESHOLD (crystalline product). Used by AF / EF / Hit%
-# metrics, the LFBO acquisition, the gamma sweep, and tail-reweighted training.
+# ── Bayesian Optimization ────────────────────────────────────────────────────
+# Recorded hit endpoint for evaluation and optional tail-weighted regression.
+# This endpoint is distinct from LFBO's strict positive improvement threshold;
+# a high screening score does not establish a crystalline framework.
 BO_HIT_THRESHOLD       = 7.0
-BO_DEFAULT_ACQUISITION = "lfbo_ssl"
-# LFBO gamma = top-quantile of observed y treated as the positive class.
-# Aligned with the empirical hit base rate (~10-15% of rows at y >= 7), so the
-# classifier's decision boundary tracks the actual hit threshold rather than
-# an arbitrary top-quartile.
+BO_DEFAULT_ACQUISITION = "lfbo"
+# Fixed observed-score quantile for published LFBO improvement utility.
+# Threshold ties have zero utility. On a discrete score scale, gamma does not
+# imply the same fraction of positive-utility observations. Retain the audited
+# baseline; alternate gamma settings require a separate comparison.
 BO_LFBO_GAMMA          = 0.15
 BO_EI_XI               = 0.01
 BO_N_ITERATIONS        = 50
 BO_BATCH_SIZE          = 3
+BO_DIVERSITY_LAMBDA    = 0.3
 BO_INIT_FRACTION       = 0.30
 BO_CHECKPOINT_DIR      = "checkpoints/bo"
 BO_EPSILON_GREEDY      = 0.1
 BO_N_LHS_SAMPLES       = 1000
-BO_DEFAULT_SURROGATE   = "rf_cl_mi"
+BO_DEFAULT_SURROGATE   = "rf_mi"
 BO_BOOTSTRAP_M         = 50
-BO_LFBO_ADAPTIVE_GAMMA = False  # fixed gamma; retrospective sweep showed annealing to 0.10 hurts hit@k
+BO_LFBO_ADAPTIVE_GAMMA = False  # fixed reference policy; no implicit adaptation
 BO_CLUSTER_DIV_LAMBDA  = 2.0    # strength of chemistry-cluster diversity penalty (simulation only)
                                  # 0 = disabled; higher = stronger push toward unexplored clusters
 
-# LFBO-SSL: surrogate-pseudo-labelled extension of LFBO-EI.  Augments the
-# classifier's training set with regression-surrogate predictions on the
-# unevaluated pool.  Defensible default: pseudo_weight=0.3 keeps observed
-# labels dominant; sweep {0.1, 0.3, 0.5, 1.0} when reporting headline results.
+# Reserved settings for the historical LFBO-SSL comparator. Serving remains
+# disabled pending a separately declared and validated pseudolabel policy.
 BO_LFBO_SSL_PSEUDO_WEIGHT = 0.3
 BO_LFBO_SSL_USE_SIGMA     = True   # downweight high-sigma (uncertain) pseudo-labels
 
-# Tail-reweighted regression: inverse-frequency sample weights on rare high-y rows.
-# Redirects surrogate capacity to the 7-9 region BO actually cares about instead of
-# letting the 0-3 mass dominate MSE. Disabled automatically for RankingRegressionSurrogate.
-BO_TAIL_WEIGHT_ENABLED   = True
+# Displayed scores use ordinary unweighted regression (effective alpha zero).
+# Retain alpha 0.5 for explicit utility-sensitive research comparisons. These
+# regression weights are separate from the unchanged published LFBO weights.
+# RankingRegressionSurrogate also disables tail weighting.
+BO_TAIL_WEIGHT_ENABLED   = False
 BO_TAIL_WEIGHT_THRESHOLD = BO_HIT_THRESHOLD   # mirror the unified hit threshold
-BO_TAIL_WEIGHT_ALPHA     = 0.5   # 0 = off, 1 = full inverse-frequency, 2 = aggressive
+BO_TAIL_WEIGHT_ALPHA     = 0.5   # opt-in comparison only; ignored while disabled
 BO_TAIL_WEIGHT_MIN_FREQ  = 1e-3  # floor on frequency to avoid huge weights when tail is nearly empty
 
 # Controllable process parameters for BO
@@ -420,3 +398,16 @@ BO_LINKER_CONC_CLIP_PERCENTILES = (5, 95)
 BO_LOG_SCALE_PARAMS             = ["linker_conc"]
 TOTAL_VOLUME_ML = 2.0   # fixed synthesis volume for BO candidate featurization
 BO_LINKER_UMOL_BOUNDS = (10.0, 25.0)  # hard constraint on linker µmol per synthesis
+
+PUBLICATION_RF_SETTINGS = tuple(
+    {'n_estimators': trees, 'max_depth': depth, 'min_samples_leaf': 3,
+     'min_samples_split': 5, 'max_features': 'sqrt'}
+    for trees in (128, 256) for depth in (6, 12)
+)
+
+
+PUBLICATION_XGB_SETTINGS = tuple(
+    {'n_estimators': trees, 'max_depth': depth, 'learning_rate': .05,
+     'subsample': .8, 'colsample_bytree': .8, 'min_child_weight': 5}
+    for trees in (100, 200) for depth in (3, 5)
+)

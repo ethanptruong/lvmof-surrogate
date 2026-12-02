@@ -58,12 +58,10 @@ def _patch_xgb_base_score_for_shap(_=None):
 
 
 def _partition_cv(cv):
-    """Return a single-repeat StratifiedGroupKFold for use with cross_val_predict.
-    cross_val_predict requires partitions; repeated CV violates this."""
-    n_splits = getattr(cv, "n_splits", 5)
-    random_state = getattr(cv, "random_state", 42)
-    return StratifiedGroupKFold(n_splits=n_splits, shuffle=True,
-                                random_state=random_state)
+    """Preserve the supplied test partition; never silently select one repeat."""
+    if getattr(cv, 'n_repeats', 1) != 1:
+        raise ValueError('Repeated validation requires stored per-repeat out-of-fold predictions, not a replacement first partition.')
+    return cv
 
 
 # ---
@@ -210,7 +208,7 @@ def plot_top_k_precision(pipelines, X, y, cv, groups,
     summary_rows = []
     per_fold_rows = []
 
-    print(f"\n--- Computing top-k precision for {cls_name} ---")
+    print(f"\n─── Computing top-k precision for {cls_name} ────────────────────")
     for name, pipe, _ in pipelines:
         print(f"Running: {name}")
         prec_at_k = {k: [] for k in k_values}
@@ -220,7 +218,9 @@ def plot_top_k_precision(pipelines, X, y, cv, groups,
                 fold_cv.split(X, y, groups=groups)):
             est = clone(pipe)
             est.fit(X[tr_idx], y[tr_idx])
-            proba = est.predict_proba(X[va_idx])[:, positive_class]
+            probabilities = est.predict_proba(X[va_idx])
+            matches = np.flatnonzero(est.classes_ == positive_class)
+            proba = probabilities[:, matches[0]] if len(matches) else np.zeros(len(va_idx))
             y_bin = (y[va_idx] == positive_class).astype(int)
 
             order = np.argsort(-proba)
@@ -270,14 +270,14 @@ def plot_top_k_precision(pipelines, X, y, cv, groups,
                  label=f"Random baseline = {prevalence:.3f}")
     ax_p.set_xlabel("k (# top picks)")
     ax_p.set_ylabel(f"Precision@k for {cls_name}")
-    ax_p.set_title(f"Top-k Precision - {cls_name} vs Rest")
+    ax_p.set_title(f"Top-k Precision — {cls_name} vs Rest")
     ax_p.set_ylim(0, 1.02)
     ax_p.legend(fontsize=9, loc="best")
     ax_p.grid(alpha=0.25)
 
     ax_h.set_xlabel("k (# top picks)")
     ax_h.set_ylabel(f"Hit-rate@k for {cls_name}")
-    ax_h.set_title(f"Top-k Hit Rate - ≥1 {cls_name} in top-k (BO-relevant)")
+    ax_h.set_title(f"Top-k Hit Rate — ≥1 {cls_name} in top-k (BO-relevant)")
     ax_h.set_ylim(0, 1.02)
     ax_h.legend(fontsize=9, loc="best")
     ax_h.grid(alpha=0.25)
@@ -292,7 +292,7 @@ def plot_top_k_precision(pipelines, X, y, cv, groups,
     print("Saved: top_k_precision_summary.csv")
     print("Saved: top_k_precision_per_fold.csv")
 
-    print(f"\n--- Top-k summary ({cls_name}) ---")
+    print(f"\n─── Top-k summary ({cls_name}) ───────────────────────────────────")
     pivot_p = summary_df.pivot(index="pipeline", columns="k",
                                values="precision_at_k_mean")
     pivot_h = summary_df.pivot(index="pipeline", columns="k",
@@ -758,95 +758,30 @@ def run_shap_analysis(pipes, X, y) -> None:
 # SECTION B  --  Propagate names through pipeline VT + [CL] + MI
 # ---
 
-def transform_with_names(fitted_pipe, X_in, names_in, groups_in, label=""):
-    # Run X through impute -> vt -> [cl] -> mi, tracking which features survive
-    # each selection step.  Stops before 'smote' and the final ordinal model.
-    # Returns (X_model, feat_names_arr, feat_groups_arr).
-    Xt    = X_in.copy()
-    names = np.array(names_in,  dtype=object)
-    grps  = np.array(groups_in, dtype=object)
-
-    for step_name, step in fitted_pipe.steps:
-        if step_name in ("smote", "ordinal_xgb", "ordinal_rf"):
-            break
-
-        if step_name == "impute":
-            Xt = step.transform(Xt)
-            # SimpleImputer keeps all columns; names unchanged
-
-        elif step_name == "vt":
-            Xt    = step.transform(Xt)
-            mask  = step.get_support()
-            names = names[mask]
-            grps  = grps[mask]
-
-        elif step_name == "cl":
-            Xt    = step.transform(Xt)
-            n_out = Xt.shape[1]
-            emb   = getattr(step, "embedding_dim", n_out)
-            # If concat_original=True the output is [CL_emb | original_features]
-            cl_n  = [f"cl_emb_{i:03d}" for i in range(min(emb, n_out))]
-            cl_g  = ["CL Embedding"] * len(cl_n)
-            if n_out > emb:
-                n_orig = n_out - emb
-                orig_n = (list(names[:n_orig]) if len(names) >= n_orig
-                          else [f"orig_{i}" for i in range(n_orig)])
-                orig_g = (list(grps[:n_orig])  if len(grps)  >= n_orig
-                          else ["CL Original"] * n_orig)
-                names = np.array(cl_n + orig_n, dtype=object)
-                grps  = np.array(cl_g + orig_g, dtype=object)
-            else:
-                names = np.array(cl_n, dtype=object)
-                grps  = np.array(cl_g, dtype=object)
-
-        elif step_name == "mi":
-            Xt    = step.transform(Xt)
-            mask  = step.get_support()
-            names = names[mask]
-            grps  = grps[mask]
-
-        elif step_name == "kmeans_aug":
-            # KMeansFeatureAugmenter outputs np.hstack([X, cluster_OHE]).
-            # Existing names stay attached; append one name per cluster column.
-            n_in   = Xt.shape[1]
-            Xt     = step.transform(Xt)
-            n_new  = Xt.shape[1] - n_in
-            n_clust = getattr(step, "n_clusters", n_new)
-            ohe_names = [f"kmeans_cluster_{i}" for i in range(n_new)]
-            ohe_grps  = ["KMeans Cluster OHE"] * n_new
-            if len(names) == n_in:
-                names = np.array(list(names) + ohe_names, dtype=object)
-                grps  = np.array(list(grps)  + ohe_grps,  dtype=object)
-            else:
-                # Defensive: if upstream name tracking drifted, still label
-                # the new OHE columns rather than wiping everything.
-                print(f"  [warn] kmeans_aug: names had {len(names)} entries "
-                      f"but input width was {n_in}; padding to align.")
-                pad = max(0, n_in - len(names))
-                base_names = list(names) + [f"unknown_{i}" for i in range(pad)]
-                base_grps  = list(grps)  + ["Unknown"] * pad
-                names = np.array(base_names[:n_in] + ohe_names, dtype=object)
-                grps  = np.array(base_grps[:n_in]  + ohe_grps,  dtype=object)
-
+def transform_with_names(fitted_pipe, X_in, names_in, groups_in, label=''):
+    """Use the fitted pipeline's exact name propagation, without padding."""
+    names = np.asarray(names_in, dtype=object)
+    groups = np.asarray(groups_in, dtype=object)
+    if len(names) != np.asarray(X_in).shape[1] or len(groups) != len(names):
+        raise ValueError('Interpretation schema does not match the raw matrix.')
+    prefix = fitted_pipe[:-1]
+    transformed = prefix.transform(X_in)
+    output_names = np.asarray(prefix.get_feature_names_out(names), dtype=object)
+    if len(output_names) != transformed.shape[1]:
+        raise ValueError('Transformed feature names do not match the fitted representation.')
+    lookup = dict(zip(names, groups))
+    output_groups = []
+    for name in output_names:
+        plain = str(name).removeprefix('process__')
+        if plain.startswith('contrastive_'):
+            output_groups.append('CL Embedding')
+        elif plain.endswith('__missing'):
+            output_groups.append('Missingness: ' + str(lookup.get(plain[:-9], 'Unspecified')))
+        elif plain in lookup:
+            output_groups.append(lookup[plain])
         else:
-            try:
-                Xt_new = step.transform(Xt)
-                if Xt_new.shape[1] == Xt.shape[1]:
-                    Xt = Xt_new
-                else:
-                    print(f"  [warn] '{step_name}' changed shape "
-                          f"{Xt.shape[1]}->{Xt_new.shape[1]}; names reset.")
-                    Xt    = Xt_new
-                    names = np.array([f"{step_name}_{i}"
-                                      for i in range(Xt.shape[1])], dtype=object)
-                    grps  = np.array(["Unknown"] * Xt.shape[1], dtype=object)
-            except Exception as err:
-                print(f"  [warn] Could not transform '{step_name}': {err}")
-
-    if label:
-        print(f"  [{label}] features entering XGB: {Xt.shape[1]} "
-              f" (names tracked: {len(names)})")
-    return Xt, names, grps
+            raise ValueError('Transformed feature has no verified interpretation schema.')
+    return transformed, output_names, np.asarray(output_groups, dtype=object)
 
 
 # ---

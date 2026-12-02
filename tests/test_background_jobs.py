@@ -63,6 +63,18 @@ raise SystemExit(run_job(job_id, executor=execute))
 '''
 
 
+class LightweightControllerImportTests(unittest.TestCase):
+    def test_controller_import_stays_lightweight_in_fresh_process(self):
+        completed = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; from app.services import bo_runner; "
+             "assert not ({'main', 'torch'} & set(sys.modules))"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+
 class BackgroundJobTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -104,6 +116,7 @@ class BackgroundJobTests(unittest.TestCase):
         return status
 
     def test_result_survives_reconnect_and_preserves_exact_request(self):
+        previously_loaded = set(sys.modules)
         stdout = sys.stdout
         status = bo_runner.start_recommend(
             linker_smiles="C", precursor_smiles="[Au]", modulator_smiles=None,
@@ -123,8 +136,7 @@ class BackgroundJobTests(unittest.TestCase):
         self.assertEqual(request["args"]["bo_acquisition"], "lfbo_ssl")
         self.assertTrue(request["args"]["bo_observed_pairs"])
         self.assertEqual(request["args"]["bo_batch_size"], 3)
-        self.assertNotIn("main", sys.modules)
-        self.assertNotIn("torch", sys.modules)
+        self.assertFalse({"main", "torch"} & (set(sys.modules) - previously_loaded))
 
     def test_recommend_service_defaults_to_lfbo(self):
         with patch.object(bo_runner, "start_job") as launch:
@@ -368,6 +380,8 @@ class BackgroundJobTests(unittest.TestCase):
         ]}
         joblib.dump(state, checkpoint)
         original_bytes = checkpoint.read_bytes()
+        campaign = checkpoint.parent / "campaign_test.pkl"
+        joblib.dump({"campaign_id": "test", "trust_region": {}}, campaign)
         with patch.object(status_service, "RECOMMEND_STATE", str(checkpoint)), patch.object(trainer, "RECOMMEND_STATE", str(checkpoint)):
             active = bo_runner.start_job("recommend", {"_test_wait": True})
             directory = bo_runner.job_directory(active.job_id)
@@ -384,7 +398,9 @@ class BackgroundJobTests(unittest.TestCase):
                 data_writer.update_recommendation_batch(1, [{"temperature_k": 350}])
             self.assertEqual(joblib.load(checkpoint)["recommendations"][0]["top_candidates"], [{"temperature_k": 350}])
             self.assertTrue(trainer.reset_recommend_state())
-            self.assertFalse(checkpoint.exists())
+            self.assertTrue(checkpoint.exists())  # Request provenance survives a campaign reset.
+            self.assertFalse(campaign.exists())
+            self.assertEqual(len(list((checkpoint.parent / "campaign_resets").glob("*/campaign_test.pkl"))), 1)
 
 
 if __name__ == "__main__":

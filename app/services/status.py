@@ -1,4 +1,4 @@
-"""Read-only status helpers - dataset stats, BO history, model freshness.
+"""Read-only status helpers — dataset stats, BO history, model freshness.
 
 Backs the Home page and the Model-Confidence page.  All paths are resolved
 relative to the project root, which is the parent of the ``app/`` directory.
@@ -14,9 +14,9 @@ from typing import Any, Optional
 import joblib
 import pandas as pd
 
-from config import BO_CHECKPOINT_DIR, DATA_FILE_PATH
+from config import BO_CHECKPOINT_DIR, BO_DEFAULT_SURROGATE, DATA_FILE_PATH
 
-# -- Path constants ---
+# ── Path constants ───────────────────────────────────────────────────────────
 PROJECT_ROOT      = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CHECKPOINT_DIR    = os.path.join(PROJECT_ROOT, "checkpoints")
 # The BO loop's BOCheckpointer writes its state under ``checkpoints/bo/`` (see
@@ -46,7 +46,7 @@ class DatasetSummary:
         if self.best_score is None:
             return "n/a"
         s = int(self.best_score)
-        if s >= 7:
+        if s >= 6:
             return f"{s} (crystalline)"
         if s >= 3:
             return f"{s} (partial)"
@@ -71,13 +71,46 @@ class IterationHistory:
 
 @dataclass
 class ModelStatus:
-    """Whether the surrogate has been tuned and when."""
+    """Whether saved tuning is usable for the currently selected surrogate."""
 
     tuned: bool
     tuned_at: Optional[datetime]
+    surrogate_name: str = BO_DEFAULT_SURROGATE
+    reason: Optional[str] = None
+    selection_run: Optional[str] = None
+
+    @property
+    def label(self) -> str:
+        if self.tuned:
+            date = f" ({self.tuned_at:%Y-%m-%d})" if self.tuned_at else ""
+            return f"Tuned settings available for {self.surrogate_name}{date}"
+        return f"Tuned settings unavailable for {self.surrogate_name}"
+
+    @property
+    def detail(self) -> str:
+        messages = {
+            "no_tuning_checkpoint": "No saved tuning is available for the selected model.",
+            "unreadable_tuning_checkpoint": "The saved tuning file could not be read.",
+            "invalid_tuning_checkpoint": "The saved tuning file is invalid.",
+            "scientific_version_changed": "Saved tuning belongs to an earlier scientific implementation.",
+            "current_inputs_unavailable": "The current scientific inputs could not be verified.",
+            "current_feature_provenance_unavailable": "Current feature provenance is unavailable.",
+            "missing_feature_bundle": "Verified features for the current dataset are unavailable.",
+            "unreadable_feature_bundle": "The saved feature bundle could not be read.",
+            "invalid_feature_bundle": "The saved feature bundle failed its integrity checks.",
+            "stale_feature_bundle": "Saved features differ from the current data, code, descriptors, or software.",
+            "feature_schema_changed": "The input feature schema differs from the saved tuning.",
+            "data_code_or_environment_changed": "Saved tuning differs from the current data, code, descriptors, or software.",
+            "no_parameters_for_selected_model": "Saved tuning has no parameter set for the selected model.",
+            "invalid_selected_model_parameters": "The selected model's saved parameter set is invalid.",
+            "unknown_surrogate": "The selected model is not supported.",
+        }
+        if self.tuned:
+            return "Saved tuning matches the current scientific inputs. Predictive validation is reported separately in Model Confidence."
+        return messages.get(self.reason, "Saved tuning is unavailable for the selected model.")
 
 
-# -- Loaders ---
+# ── Loaders ──────────────────────────────────────────────────────────────────
 
 def dataset_summary() -> DatasetSummary:
     """Read the experiment Excel file and return basic stats.
@@ -134,13 +167,64 @@ def iteration_history() -> IterationHistory:
     )
 
 
-def model_status() -> ModelStatus:
-    """Whether ``best_params.pkl`` exists (i.e. tuning has been run)."""
+def model_status(surrogate_name: Optional[str] = None) -> ModelStatus:
+    """Check tuning against current inputs without fitting or changing files.
+
+    Validate the authoritative raw feature bundle, not its disposable schema
+    companion. Inference recreates that companion from the same bundle before
+    applying ``validated_parameter_checkpoint``.
+    """
+    from scientific_provenance import (input_identity, validated_feature_bundle,
+                                       validated_parameter_checkpoint)
+
+    selected = BO_DEFAULT_SURROGATE if surrogate_name is None else surrogate_name
+
+    def unavailable(reason):
+        return ModelStatus(tuned=False, tuned_at=None,
+                           surrogate_name=selected, reason=reason)
+
     if not os.path.exists(BEST_PARAMS):
-        return ModelStatus(tuned=False, tuned_at=None)
+        return unavailable("no_tuning_checkpoint")
+    try:
+        parameters = joblib.load(BEST_PARAMS)
+    except Exception:
+        return unavailable("unreadable_tuning_checkpoint")
+
+    # Classify malformed/legacy files before touching the feature matrix.
+    _, preliminary = validated_parameter_checkpoint(parameters, surrogate_name=selected)
+    if preliminary["reason"] != "current_feature_provenance_unavailable":
+        return unavailable(preliminary["reason"])
+    try:
+        current = input_identity(DATA_FILE)
+    except Exception:
+        return unavailable("current_inputs_unavailable")
+    if not os.path.exists(FEATURES_CKPT):
+        return unavailable("missing_feature_bundle")
+    try:
+        bundle = joblib.load(FEATURES_CKPT)
+    except Exception:
+        return unavailable("unreadable_feature_bundle")
+    if not isinstance(bundle, dict):
+        return unavailable("invalid_feature_bundle")
+    if bundle.get("provenance") != current:
+        return unavailable("stale_feature_bundle")
+    try:
+        validated_feature_bundle(bundle, provenance=current)
+    except Exception:
+        return unavailable("invalid_feature_bundle")
+    _, selection = validated_parameter_checkpoint(
+        parameters, schema=bundle["feature_schema"], provenance=current,
+        surrogate_name=selected,
+    )
+    if selection["source"] != "matching_tuning_checkpoint":
+        return unavailable(selection["reason"])
+    try:
+        tuned_at = datetime.fromtimestamp(os.path.getmtime(BEST_PARAMS))
+    except OSError:
+        return unavailable("unreadable_tuning_checkpoint")
     return ModelStatus(
-        tuned=True,
-        tuned_at=datetime.fromtimestamp(os.path.getmtime(BEST_PARAMS)),
+        tuned=True, tuned_at=tuned_at, surrogate_name=selected,
+        selection_run=selection.get("selection_run"),
     )
 
 
@@ -216,7 +300,7 @@ def shap_csv_index() -> list[ShapCsvEntry]:
       ``shap_importance_{pipe_slug}_{kind}.csv`` where ``pipe_slug`` is
       ``pipe_label.replace(" ", "_").replace("|", "-")`` and ``kind`` is
       ``aggregated`` / ``threshold_0`` / ``threshold_1``.
-    - Current (``evaluation.py`` plotting helper):
+    - Notebook cell (current ``evaluation.py`` plotting helper):
       ``shap_named_{safe_label}.csv`` where ``safe_label`` only strips
       shell-unsafe characters from the pipe label (spaces and pipes
       survive as themselves and become ``  _``).
@@ -241,7 +325,7 @@ def shap_csv_index() -> list[ShapCsvEntry]:
         # Strip prefix + ``.csv`` so we can decode the pipe label.
         if fname.startswith("shap_importance_"):
             stem = fname[len("shap_importance_"):-len(".csv")]
-            # Legacy slug: "RF__-_MI_only_aggregated" - chop the kind suffix.
+            # Legacy slug: "RF__-_MI_only_aggregated" — chop the kind suffix.
             for kind in ("_aggregated", "_threshold_0", "_threshold_1"):
                 if stem.endswith(kind):
                     stem = stem[:-len(kind)]

@@ -121,7 +121,10 @@ def reconcile_source(live: str, baseline: str, repaired: str, filename: str = "m
 
     def public_text(node, indent):
         value = "".join(public_lines[node_start(node)-1:node.end_lineno])
-        value = textwrap.dedent(value).replace("\r\n", "\n")
+        # Normalize before dedenting: otherwise a blank CRLF line contributes
+        # a zero-indented carriage return and retains the original indentation.
+        # Adding the target indent would silently nest a class method.
+        value = textwrap.dedent(value.replace("\r\n", "\n"))
         value = textwrap.indent(value, " " * indent)
         return value.replace("\n", newline)
 
@@ -160,6 +163,13 @@ def reconcile_source(live: str, baseline: str, repaired: str, filename: str = "m
                     header = copy.deepcopy(node); header.body = []
                     headers.append(canonical(header))
                 if len(set(headers)) != 1:
+                    # A reviewed base-class or decorator correction replaces
+                    # the class only when the entire deployed definition
+                    # matches the public baseline. Private methods, members,
+                    # and header changes must still stop the repair.
+                    if headers[0] != headers[1] and canonical(target) == canonical(base_node):
+                        edits.append((offsets[node_start(target)-1], offsets[target.end_lineno], public_text(updated, target.col_offset)))
+                        continue
                     raise ValueError("changed_class_contract")
                 child_indent = next((item.col_offset for item in target.body if not isinstance(item, ast.Expr)), target.col_offset + 4)
                 reconcile_body(target.body, base_node.body, updated.body, child_indent)

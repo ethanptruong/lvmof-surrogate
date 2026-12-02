@@ -12,82 +12,24 @@ from config import COLMAP
 
 # -- SMILES utilities ---
 
+
+from modulator_presence import effective_modulator_view
+
+
+from scientific_contracts import (validate_experiment_ids, validate_pxrd_scores,
+                                  precursor_graph, canonical_chemistry_groups, canonical_molecular_identity)
+
 def canonicalize_smiles(smiles):
-    """Converts a SMILES string to its unique, standard canonical form."""
-    if pd.isna(smiles) or not isinstance(smiles, str) or smiles.strip() == "":
+    if smiles is None or pd.isna(smiles) or not isinstance(smiles, str) or not smiles.strip():
         return None
-    try:
-        mol = Chem.MolFromSmiles(smiles)
-        if mol:
-            return Chem.MolToSmiles(mol, canonical=True)
-    except:
-        pass
-    return None
+    return canonical_molecular_identity(smiles)[0]
 
 
 def deconstruct_precursor(smiles):
-    """
-    Deconstructs a precursor SMILES by removing metal atoms and counting the remaining ligand fragments.
-    Explicitly handles coordination complexes by removing the metal node from the graph.
-    """
-    target_metals = {'Pd', 'Rh', 'Pt', 'Ag', 'Ir', 'Au', 'Cu', 'Co', 'Ni', 'Fe', 'Ru', 'Os'}
-
-    if not isinstance(smiles, str):
-        return None, {}
-
-    # Disable RDKit error logs temporarily
-    rdBase.DisableLog('rdApp.error')
-
-    try:
-        # Attempt to create molecule
-        mol = Chem.MolFromSmiles(smiles)
-
-        # Fallback to unsanitized if standard parsing fails
-        if mol is None:
-            mol = Chem.MolFromSmiles(smiles, sanitize=False)
-
-        if mol is None:
-            rdBase.EnableLog('rdApp.error')
-            return None, {}
-
-        # Convert to editable molecule
-        rwmol = Chem.RWMol(mol)
-
-        # Identify metal atoms
-        metal_indices = []
-        found_metal_symbol = None
-
-        for atom in rwmol.GetAtoms():
-            if atom.GetSymbol() in target_metals:
-                metal_indices.append(atom.GetIdx())
-                if found_metal_symbol is None:
-                    found_metal_symbol = atom.GetSymbol()
-
-        # Remove metal atoms (descending order)
-        metal_indices.sort(reverse=True)
-        for idx in metal_indices:
-            rwmol.RemoveAtom(idx)
-
-        # Extract remaining fragments
-        # Convert back to Mol to ensure stability for GetMolFrags
-        frag_mol = rwmol.GetMol()
-        fragments = Chem.GetMolFrags(frag_mol, asMols=True, sanitizeFrags=False)
-
-        # Convert fragments to SMILES and count
-        ligand_counts = Counter()
-        for frag in fragments:
-            try:
-                lig_smiles = Chem.MolToSmiles(frag, canonical=True)
-                if lig_smiles:
-                    ligand_counts[lig_smiles] += 1
-            except:
-                pass
-
-        return found_metal_symbol, dict(ligand_counts)
-
-    finally:
-        # Ensure logs are re-enabled even if an error occurs
-        rdBase.EnableLog('rdApp.error')
+    """Graph-derived ligand inventory; disconnected species are retained."""
+    graph = precursor_graph(smiles)
+    metal = graph['metal_symbols'][0] if len(graph['metal_symbols']) == 1 else None
+    return metal, graph['ligands']
 
 
 def assert_required_columns(df: pd.DataFrame, colmap: dict, required_keys=("id","precursor","linker1","modulator")):
@@ -106,8 +48,7 @@ def assert_required_columns(df: pd.DataFrame, colmap: dict, required_keys=("id",
     if null_ids > 0:
         raise ValueError(f"{id_col} has {null_ids} null values (merge/key will break).")
     if dup_ids > 0:
-        # not always fatal, but usually indicates you need a compound key
-        print(f"WARNING: {id_col} has {dup_ids} duplicate values.")
+        raise ValueError("Duplicate experiment identifiers require explicit resolution.")
 
 
 def clean_smiles(x):
@@ -158,42 +99,30 @@ def add_parse_diagnostics(df, colmap, keys=("precursor","linker1","modulator","l
 # -- Data loading ---
 
 def load_data(file_path: str) -> pd.DataFrame:
-    """Load the experiment dataset from an Excel file."""
+    """Read and validate records without silently modifying measured values."""
     df = pd.read_excel(file_path)
-    # Drop artifact columns (unnamed Excel leftovers that are 100% empty)
-    unnamed = [c for c in df.columns if str(c).startswith("Unnamed")]
-    df = df.drop(columns=unnamed, errors="ignore")
+    unnamed = [c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()]
+    df = df.drop(columns=unnamed)
+    validate_experiment_ids(df)
+    if 'pxrd_score' not in df:
+        raise ValueError('Dataset lacks the PXRD target column.')
+    validate_pxrd_scores(df['pxrd_score'], allow_missing=True)
     return df
 
 
 def add_solvent_cosmo_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Populate COSMO-RS mixture descriptors (Mix_*) for each experiment by
-    weighting per-solvent VT-2005 sigma profiles with the recorded
-    solvent_1/2/3 proportions.
+    """Recompute mixture descriptors on a copy from recorded composition.
 
-    Rows that already have Mix_M0_Area filled are preserved as-is
-    (overwrite=False); only rows missing the mixture features are
-    (re)computed.  This keeps the pipeline idempotent on pre-enriched
-    datasets while still handling newly-appended experiments.
-
-    Delegates to cosmo_features.enrich_with_cosmo_features, which is the
-    single source of truth for the mixture calculation.
+    Workbook Mix_* values lack verified resource provenance. Clear those
+    derived columns before recomputation so unsupported rows stay missing
+    instead of retaining stale values. Source records remain unchanged.
     """
     from cosmo_features import enrich_with_cosmo_features, COSMO_COLS
 
-    needs_compute = True
-    if all(c in df.columns for c in COSMO_COLS):
-        # If every row already has Mix_M0_Area we can skip the work entirely.
-        if df["Mix_M0_Area"].notna().all():
-            print("[COSMO] All rows already enriched - skipping recomputation.")
-            return df
-        n_missing = int(df["Mix_M0_Area"].isna().sum())
-        print(f"[COSMO] {n_missing}/{len(df)} rows missing Mix_* - enriching...")
-    else:
-        print(f"[COSMO] Mix_* columns absent - computing from solvent proportions...")
-
-    return enrich_with_cosmo_features(df, overwrite=False)
+    analysis = canonicalize_solvent_components(df)
+    analysis = analysis.drop(columns=[column for column in COSMO_COLS if column in analysis])
+    print(f'[COSMO] Recomputing mixture descriptors for {len(analysis)} rows from recorded composition.')
+    return enrich_with_cosmo_features(analysis, overwrite=True)
 
 
 # -- Missing value handling ---
@@ -216,109 +145,88 @@ _MEDIAN_IMPUTE_COLS = [
 
 
 def fix_missingness(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Apply physically-motivated missing-value treatment before featurization.
+    """Preserve unknown measurements for fold-local imputation.
 
-    - Structural absence columns (no second/third solvent): fill with 0.
-    - Data-quality gaps (reaction_hours, temperature_k): fill with column median
-      and add a binary <col>_missing indicator column so the model knows the
-      value was unknown rather than a real measurement.
-
-    All other columns are left as-is; the pipeline's SimpleImputer handles
-    any remaining NaN from featurization failures.
+    A missing amount is a structural zero only when its solvent is absent.
+    No medians or other population statistics are fitted here.
     """
     df = df.copy()
-
-    for col in _STRUCTURAL_ZERO_COLS:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-
+    for index in (2, 3):
+        identity = f'solvent_{index}_name'
+        if identity not in df:
+            identity = f'solvent_{index}'
+        absent = df[identity].isna() | df[identity].astype(str).str.strip().eq('') if identity in df else pd.Series(False, index=df.index)
+        for col in (f'solvent_{index}_volume_ml', f'solvent_{index}_fraction'):
+            if col in df:
+                values = pd.to_numeric(df[col], errors='coerce')
+                df[col] = values.mask(absent & values.isna(), 0.0)
     for col in _MEDIAN_IMPUTE_COLS:
-        if col in df.columns:
-            series = pd.to_numeric(df[col], errors="coerce")
-            df[f"{col}_missing"] = series.isna().astype(float)
-            df[col] = series.fillna(series.median())
-
+        if col in df:
+            values = pd.to_numeric(df[col], errors='coerce')
+            df[f'{col}_missing'] = values.isna().astype(float)
+            df[col] = values
     return df
 
 
 # -- Inventory construction ---
 
-def build_inventory(df: pd.DataFrame) -> pd.DataFrame:
+def build_inventory(df: pd.DataFrame, *, strict_amounts=False) -> pd.DataFrame:
+    """Ligand counts under the declared precursor-molecule recipe convention.
+
+    Historical ratio units are not verified for every precursor/campaign.
+    Unknown or nonpositive ratios leave positive/unknown-dose modulator counts
+    missing. Explicit zero free-modulator dose contributes nothing regardless
+    of ratio; precursor-bound ligands and original records remain intact. Candidate
+    generation uses strict_amounts=True after validating its recipe.
     """
-    Build a ligand inventory DataFrame by deconstructing precursor SMILES
-    and tracking modulator counts per experiment.
-    """
-    inventory_data = []
-
-    # Loop through the dataset
-    for index, row in df.iterrows():
-        # Deconstruct precursor using the helper function
-        metal, precursor_ligands = deconstruct_precursor(row['smiles_precursor'])
-
-        # Process modulator
-        mod_smiles_raw = row['smiles_modulator']
-        modulator_smiles = None
-
-        # Attempt to canonicalize if it's a string
-        if isinstance(mod_smiles_raw, str):
-            # Temporarily disable logs to avoid clutter from invalid SMILES
-            rdBase.DisableLog('rdApp.error')
-            canon = canonicalize_smiles(mod_smiles_raw)
-            rdBase.EnableLog('rdApp.error')
-
-            if canon:
-                modulator_smiles = canon
-            else:
-                # Fallback to raw value if parsing fails
-                modulator_smiles = mod_smiles_raw
-        else:
-            # Use raw value if not a string (e.g., NaN or other types)
-            modulator_smiles = mod_smiles_raw
-
-        # Retrieve equivalents
-        try:
-            if pd.notnull(row['equivalents']):
-                mod_equiv = float(row['equivalents'])
-            else:
-                mod_equiv = 0.0
-        except (ValueError, TypeError):
-            mod_equiv = 0.0
-
-        # Initialize row dict
-        row_dict = {
-            'experiment_id': row['experiment_id'],
-            'metal_atom': metal
-        }
-
-        # Add precursor ligands
-        for lig, count in precursor_ligands.items():
-            key = f'Total_{lig}'
-            row_dict[key] = row_dict.get(key, 0.0) + count
-
-        # Add modulator if valid
-        # Check if it is a non-empty string and not NaN (pandas treat NaN as float usually, but check notnull just in case)
-        if isinstance(modulator_smiles, str) and modulator_smiles:
-            key = f'Total_{modulator_smiles}'
-            row_dict[key] = row_dict.get(key, 0.0) + mod_equiv
-
-        inventory_data.append(row_dict)
-
-    # Create DataFrame
-    df_inventory = pd.DataFrame(inventory_data)
-
-    # Fill NaNs with 0
-    df_inventory = df_inventory.fillna(0)
-
-    return df_inventory
+    validate_experiment_ids(df)
+    effective = effective_modulator_view(df)
+    rows = []
+    for _, row in effective.iterrows():
+        if strict_amounts:
+            try:
+                ratio = float(row.get('metal_over_linker_ratio'))
+            except (TypeError, ValueError):
+                ratio = np.nan
+            if not np.isfinite(ratio) or ratio <= 0:
+                raise ValueError('Candidate inventory requires a finite positive precursor/linker ratio.')
+        metal, ligands = deconstruct_precursor(row.get('smiles_precursor'))
+        result = {'experiment_id': row['experiment_id'], 'metal_atom': metal}
+        for smiles, count in ligands.items():
+            result[f'Total_{smiles}'] = float(count)
+        mod = clean_smiles(row.get('smiles_modulator'))
+        if mod:
+            canonical = canonicalize_smiles(mod)
+            if canonical is None:
+                raise ValueError('Modulator identity is not a valid molecular graph.')
+            try:
+                equivalents = float(row.get('equivalents'))
+                ratio = float(row.get('metal_over_linker_ratio'))
+            except (TypeError, ValueError):
+                equivalents = ratio = np.nan
+            valid = np.isfinite(equivalents) and equivalents >= 0 and np.isfinite(ratio) and ratio > 0
+            if strict_amounts and not valid:
+                raise ValueError('Candidate modulator inventory requires finite amounts and a positive precursor/linker ratio.')
+            count = equivalents / ratio if valid else np.nan
+            key = f'Total_{canonical}'
+            result[key] = result.get(key, 0.0) + count
+        rows.append(result)
+    cols = sorted({key for row in rows for key in row if key.startswith('Total_')})
+    for row in rows:
+        for key in cols:
+            row.setdefault(key, 0.0)
+    return pd.DataFrame(rows, columns=['experiment_id', 'metal_atom', *cols])
 
 
 # -- Merge ---
 
 def merge_data(df: pd.DataFrame, df_inventory: pd.DataFrame) -> pd.DataFrame:
-    """Merge the main dataset with the ligand inventory on experiment_id."""
-    df_merged = pd.merge(df, df_inventory, on="experiment_id", how="left")
-    return df_merged
+    """One-to-one inventory merge preserving exact row order."""
+    validate_experiment_ids(df)
+    validate_experiment_ids(df_inventory)
+    if set(df['experiment_id']) != set(df_inventory['experiment_id']):
+        raise ValueError('Inventory identifiers do not match experiment identifiers.')
+    return pd.merge(df, df_inventory, on='experiment_id', how='left', validate='one_to_one', sort=False)
 
 
 # -- Process variable audit ---
@@ -436,3 +344,89 @@ def get_worst_experiments(df_merged: pd.DataFrame, worst_ids: list) -> pd.DataFr
                     'total_solvent_volume_ml', 'solvent_1_fraction',
                     'temperature_k', 'reaction_hours']
     return df_merged.loc[worst_mask, ['experiment_id'] + solvent_cols]
+
+def canonicalize_solvent_components(df: pd.DataFrame) -> pd.DataFrame:
+    """Sort all recorded solvent components with quantities kept together.
+
+    This returns a copy. Fractions are neither rounded nor renormalized.
+    Duplicate names are combined by sums; conflicting names or measurements
+    fail explicitly. Missing measurements remain missing.
+    """
+    result = df.copy()
+    absent = {'', 'NA', 'N/A', 'NAN', 'NONE', 'NULL'}
+
+    def identity(value):
+        if value is None or pd.isna(value):
+            return ''
+        value = str(value).strip().upper()
+        return '' if value in absent else value
+
+    def numeric(value):
+        if value is None or pd.isna(value):
+            return np.nan
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Solvent quantities must be numeric when recorded.') from exc
+        if not np.isfinite(number) or number < 0:
+            raise ValueError('Solvent quantities must be finite and nonnegative.')
+        return number
+
+    suffixes = sorted({column.split('_', 2)[2] for column in df.columns
+                       if any(column.startswith(f'solvent_{slot}_') for slot in (1, 2, 3))}
+                      - {'fraction', 'volume_ml', 'name'})
+    for index, row in df.iterrows():
+        components = {}
+        for slot in (1, 2, 3):
+            direct, alias = identity(row.get(f'solvent_{slot}')), identity(row.get(f'solvent_{slot}_name'))
+            if direct and alias and direct != alias:
+                raise ValueError('Solvent identity and name alias conflict.')
+            name = direct or alias
+            fraction = numeric(row.get(f'solvent_{slot}_fraction'))
+            volume = numeric(row.get(f'solvent_{slot}_volume_ml'))
+            if np.isfinite(fraction) and fraction > 1:
+                raise ValueError('Recorded solvent fraction exceeds one.')
+            if not name:
+                if (np.isfinite(fraction) and fraction > 0) or (np.isfinite(volume) and volume > 0):
+                    raise ValueError('A positive solvent quantity lacks an identity.')
+                continue
+            if ((fraction == 0 and np.isfinite(volume) and volume > 0)
+                    or (volume == 0 and np.isfinite(fraction) and fraction > 0)):
+                raise ValueError('Recorded solvent fraction and volume conflict.')
+            if fraction == 0 or volume == 0:
+                continue
+            extras = {suffix: row.get(f'solvent_{slot}_{suffix}') for suffix in suffixes}
+            if name in components:
+                old = components[name]
+                old['fraction'] += fraction
+                old['volume_ml'] += volume
+                for suffix, value in extras.items():
+                    existing = old['extras'][suffix]
+                    if pd.notna(existing) and pd.notna(value) and existing != value:
+                        raise ValueError('Duplicate solvent metadata conflict.')
+                    if pd.isna(existing):
+                        old['extras'][suffix] = value
+            else:
+                components[name] = {'fraction': fraction, 'volume_ml': volume, 'extras': extras}
+        ordered = sorted(components.items())
+        fractions = np.array([item['fraction'] for _, item in ordered])
+        volumes = np.array([item['volume_ml'] for _, item in ordered])
+        total = numeric(row.get('total_solvent_volume_ml'))
+        if len(fractions) and np.isfinite(fractions).all() and not np.isclose(fractions.sum(), 1., rtol=0, atol=1e-6):
+            raise ValueError('Recorded solvent fractions do not sum to one; records were not normalized.')
+        if len(volumes) and np.isfinite(volumes).all() and np.isfinite(total) and not np.isclose(volumes.sum(), total, rtol=1e-6, atol=1e-9):
+            raise ValueError('Recorded solvent volumes differ from the recorded total.')
+        if np.isfinite(total) and total > 0:
+            for _, item in ordered:
+                if np.isfinite(item['fraction']) and np.isfinite(item['volume_ml']) and not np.isclose(item['fraction'] * total, item['volume_ml'], rtol=1e-6, atol=1e-9):
+                    raise ValueError('Recorded solvent volume and fraction disagree.')
+        for slot in (1, 2, 3):
+            name, item = ordered[slot - 1] if slot <= len(ordered) else ('', {'fraction': 0., 'volume_ml': 0., 'extras': {}})
+            result.at[index, f'solvent_{slot}'] = name or None
+            if f'solvent_{slot}_name' in result:
+                result.at[index, f'solvent_{slot}_name'] = name or None
+            for field in ('fraction', 'volume_ml'):
+                result.at[index, f'solvent_{slot}_{field}'] = item[field]
+            for suffix in suffixes:
+                result.at[index, f'solvent_{slot}_{suffix}'] = item['extras'].get(suffix, np.nan)
+    return result

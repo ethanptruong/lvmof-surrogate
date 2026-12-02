@@ -78,6 +78,33 @@ class RecommendPageTests(unittest.TestCase):
             self.assertIsNone(app.session_state["rec_csv"])
             self.assertTrue(any(e.value == status.error for e in app.error))
 
+
+    def test_similarity_panel_separates_component_maxima_and_missing_roles(self):
+        status = bo_runner.RunStatus(
+            job_id="9" * 32, kind="recommend", running=False, phase="Done",
+            result={"meta": {"similarity": {"fingerprint": {
+                "radius": 2, "n_bits": 2048,
+                "components": {
+                    "linker": {"maximum_similarity": 1.},
+                    "precursor": {"maximum_similarity": 1.},
+                    "modulator": {"maximum_similarity": None},
+                },
+                "nearest_joint_match": {"components": {"linker": .25, "precursor": 1., "modulator": None}},
+            }}}},
+        )
+        with patch.object(bo_runner, "load_job", return_value=status):
+            app = self.page()
+            app.query_params["job"] = status.job_id
+            app.run()
+            self.assertFalse(app.exception)
+            table = next(item.value for item in app.dataframe if "Component" in item.value.columns)
+            self.assertEqual(table.loc[0, "Independent maximum Tanimoto"], "1.000")
+            self.assertEqual(table.loc[0, "At highest weighted fingerprint match"], "0.250")
+            self.assertEqual(table.loc[2, "Independent maximum Tanimoto"], "Unavailable")
+            self.assertEqual(table.loc[2, "At highest weighted fingerprint match"], "Unavailable")
+            self.assertTrue(any("different training rows" in item.value for item in app.caption))
+            self.assertTrue(any("radius 2, 2048 bits" in item.value for item in app.caption))
+
     def test_invalid_job_reference_does_not_start_work(self):
         with patch.object(bo_runner, "load_job", return_value=None), \
              patch.object(bo_runner, "start_recommend") as start:
@@ -98,7 +125,10 @@ class RecommendPageTests(unittest.TestCase):
             acquisition = next(item for item in app.selectbox
                                if item.label == "Acquisition function")
             self.assertEqual(acquisition.value, "lfbo")
-            self.assertIn("lfbo_ssl", acquisition.options)
+            self.assertNotIn("lfbo_ssl", acquisition.options)
+            self.assertEqual(app.selectbox(key="rec_surrogate").value, "rf_mi")
+            self.assertEqual(app.slider(key="rec_batch_size").value, 3)
+            self.assertEqual(app.number_input(key="rec_duration").value, 72.0)
             app.text_input(key="rec_linker").set_value("C")
             app.text_input(key="rec_precursor").set_value("[Au]")
             app.run()
@@ -109,7 +139,11 @@ class RecommendPageTests(unittest.TestCase):
             self.assertEqual(start.call_args.kwargs["linker_smiles"], "C")
             self.assertEqual(start.call_args.kwargs["precursor_smiles"], "[Au]")
             self.assertEqual(start.call_args.kwargs["acquisition"], "lfbo")
-            self.assertEqual(app.query_params["job"], [status.job_id])
+            self.assertEqual(start.call_args.kwargs["surrogate"], "rf_mi")
+            self.assertEqual(start.call_args.kwargs["batch_size"], 3)
+            # Streamlit AppTest versions return either the sole value or its
+            # one-element list. Both must identify exactly this job.
+            self.assertIn(app.query_params["job"], (status.job_id, [status.job_id]))
             self.assertTrue(app.button[0].disabled)
             app.run()
             start.assert_called_once()
@@ -159,9 +193,10 @@ class RecommendPageTests(unittest.TestCase):
             self.assertEqual(app.slider(key="rec_batch_size").value, 7)
             self.assertEqual(app.selectbox(key="rec_surrogate").value, "rf_mi")
             self.assertEqual(app.selectbox(key="rec_acquisition").value, "lfbo_ssl")
-            self.assertTrue(app.checkbox(key="rec_feasibility").value)
+            self.assertFalse(any(item.key == "rec_feasibility" for item in app.checkbox))
             self.assertFalse(app.checkbox(key="rec_observed_pairs").value)
             self.assertTrue(app.checkbox(key="rec_include_mlr").value)
+            self.assertTrue(app.button[0].disabled)  # Historical SSL must not start a new request.
             app.selectbox(key="rec_acquisition").set_value("lfbo").run()
             self.assertEqual(app.selectbox(key="rec_acquisition").value, "lfbo")
             start.assert_not_called()
@@ -180,7 +215,7 @@ class RecommendPageTests(unittest.TestCase):
             app.query_params["job"] = original.job_id
             app.run()
             self.assertFalse(app.exception)
-            self.assertEqual(app.query_params["job"], [replacement.job_id])
+            self.assertIn(app.query_params["job"], (replacement.job_id, [replacement.job_id]))
             self.assertEqual(app.session_state["rec_status"].job_id, replacement.job_id)
             self.assertEqual(app.selectbox(key="rec_acquisition").value, "lfbo")
             self.assertEqual(app.slider(key="rec_batch_size").value, 4)
@@ -204,7 +239,7 @@ class RecommendPageTests(unittest.TestCase):
                 app.query_params["job"] = original.job_id
                 app.run()
                 self.assertFalse(app.exception)
-                self.assertEqual(app.query_params["job"], [original.job_id])
+                self.assertIn(app.query_params["job"], (original.job_id, [original.job_id]))
                 self.assertEqual(app.status[0].label, "Calculation cancelled")
                 start.assert_not_called()
 

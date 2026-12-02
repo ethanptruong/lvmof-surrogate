@@ -23,6 +23,7 @@ if _PROJECT_ROOT not in sys.path:
 os.chdir(_PROJECT_ROOT)
 
 import streamlit as st  # noqa: E402
+from config import BO_DEFAULT_ACQUISITION, BO_DEFAULT_SURROGATE  # noqa: E402
 
 from app.services import bo_runner, trainer  # noqa: E402  (trainer used for reset_recommend_state)
 from app.services.status import (CHECKPOINT_DIR, checkpoint_inventory,
@@ -46,27 +47,30 @@ st.markdown(
     "Use this to eyeball a specific surrogate/acquisition combo.\n"
     "- **Evaluate** - same loop, but repeated over N seeds with per "
     "chemistry-cluster AF/EF/hit-rate reported as mean ± std. Slower "
-    "(roughly N× a single simulate) but gives statistically meaningful "
-    "comparisons between configurations."
+    "(roughly N× a single simulate) and records variation under the declared replay. These are not independent laboratory "
+    "campaigns or novel-chemistry validation."
 )
 
 _SURROGATES = ["rf_mi", "rf_cl_mi", "rf_cl_only",
                "xgb_mi", "xgb_cl_mi", "xgb_cl_only"]
-_ACQUISITIONS = ["lfbo", "lfbo_ssl", "ei", "thompson"]
+_ACQUISITIONS = ["lfbo", "ei", "thompson", "random"]
+_ACQUISITION_LABELS = {"lfbo": "LFBO (published weighting)", "ei": "EI (ensemble spread heuristic)",
+                       "thompson": "Ensemble member sampling (heuristic)", "random": "Uniform random priority"}
 
 sim_tab, eval_tab = st.tabs(["Simulate (1 seed)", "Evaluate (multi-seed)"])
 
 with sim_tab:
-    st.caption("Runs `main.py --bo --bo-mode simulate`. Outputs convergence + "
-               "calibration plots used by the Model Confidence page.")
+    st.caption("Runs known-family replay diagnostics. These outputs are separate from "
+               "nested prediction validation on withheld chemistry groups.")
     col_s1, col_s2 = st.columns(2)
     with col_s1:
         sim_surrogate = st.selectbox(
-            "Surrogate", _SURROGATES, index=0, key="admin_sim_surrogate",
+            "Surrogate", _SURROGATES, index=_SURROGATES.index(BO_DEFAULT_SURROGATE), key="admin_sim_surrogate",
         )
     with col_s2:
         sim_acq = st.selectbox(
-            "Acquisition", _ACQUISITIONS, index=0, key="admin_sim_acq",
+            "Acquisition", _ACQUISITIONS, index=_ACQUISITIONS.index(BO_DEFAULT_ACQUISITION), key="admin_sim_acq",
+            format_func=_ACQUISITION_LABELS.get,
         )
     if st.button("Run simulation", type="primary", key="admin_sim_btn"):
         st.session_state["admin_sim"] = bo_runner.start_simulate(
@@ -87,11 +91,12 @@ with eval_tab:
     col_e1, col_e2, col_e3 = st.columns(3)
     with col_e1:
         eval_surrogate = st.selectbox(
-            "Surrogate", _SURROGATES, index=0, key="admin_eval_surrogate",
+            "Surrogate", _SURROGATES, index=_SURROGATES.index(BO_DEFAULT_SURROGATE), key="admin_eval_surrogate",
         )
     with col_e2:
         eval_acq = st.selectbox(
-            "Acquisition", _ACQUISITIONS, index=0, key="admin_eval_acq",
+            "Acquisition", _ACQUISITIONS, index=_ACQUISITIONS.index(BO_DEFAULT_ACQUISITION), key="admin_eval_acq",
+            format_func=_ACQUISITION_LABELS.get,
         )
     with col_e3:
         eval_seeds = st.number_input(
@@ -117,8 +122,7 @@ st.divider()
 
 # -- Reset BO state ---
 st.subheader("Reset BO recommend state")
-st.caption("Deletes `checkpoints/recommend_state.pkl` so the iteration counter "
-           "starts at 0. Existing experiment data is **not** touched.")
+st.caption("Archives the per-campaign search states. Recorded requests and experiment links remain available. Completed linked outcomes are assimilated again from the corrected records when a campaign restarts.")
 typed = st.text_input("Type RESET to confirm", key="admin_reset_typed")
 if st.button("Reset BO state", type="secondary", disabled=(typed != "RESET")):
     try:
@@ -127,9 +131,9 @@ if st.button("Reset BO state", type="secondary", disabled=(typed != "RESET")):
         st.error(str(exc))
     else:
         if cleared:
-            st.success("BO recommend state cleared.")
+            st.success("Campaign search state archived.")
         else:
-            st.info("There was no BO recommend state to clear.")
+            st.info("There was no campaign search state to archive.")
 
 st.divider()
 

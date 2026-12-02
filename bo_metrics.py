@@ -424,80 +424,55 @@ def plot_simple_regret(histories, labels, y_all, save_path="docs/bo_simple_regre
     print(f"[bo_metrics] Saved simple regret plot → {save_path}")
 
 
-def compute_surrogate_calibration(surrogate, X_test, y_test):
-    """Evaluate how well the surrogate's uncertainty estimates (sigma) are calibrated.
+def compute_surrogate_calibration(surrogate, X_test, y_test, *,
+                                  validation_population="unspecified"):
+    """Describe interval coverage on a declared evaluation population.
 
-    A perfectly calibrated surrogate satisfies:
-      z = (y_true - mu) / sigma  ~  N(0, 1)
-
-    This means:
-      - z-score mean  ≈ 0   (no systematic bias)
-      - z-score std   ≈ 1   (sigma matches actual error magnitude)
-      - ~68% of points fall within 1σ, ~95% within 2σ
-
-    Parameters
-    ---
-    surrogate : RegressionSurrogate - already fitted surrogate
-    X_test    : array (n_test, n_features)
-    y_test    : array (n_test,) - true pxrd_scores
-
-    Returns
-    ---
-    dict with keys:
-      z_scores, mu, sigma, y_true,
-      mean_z, std_z,
-      fraction_within_1sigma, fraction_within_2sigma, fraction_within_3sigma,
-      n_valid, n_zero_sigma, calibration_error
+    Zero-width predictions remain in every coverage denominator. Standardized
+    residual summaries use positive widths only and report their own count.
+    These diagnostics do not establish coverage for other chemistry families.
     """
-    y_test = np.asarray(y_test, dtype=float)
-    mu, sigma = surrogate.predict(X_test)
-
-    valid = sigma > 1e-10
-    n_valid = int(valid.sum())
-    n_zero_sigma = int((~valid).sum())
-
-    if n_valid < 5:
-        return {
-            "error": f"Too few non-zero sigma values ({n_valid}). "
-                     "Surrogate may not support uncertainty estimation.",
-            "n_valid": n_valid,
-            "n_zero_sigma": n_zero_sigma,
-        }
-
-    mu_v = mu[valid]
-    sigma_v = sigma[valid]
-    y_v = y_test[valid]
-
-    z_scores = (y_v - mu_v) / sigma_v
-
-    frac_1 = float((np.abs(z_scores) <= 1.0).mean())
-    frac_2 = float((np.abs(z_scores) <= 2.0).mean())
-    frac_3 = float((np.abs(z_scores) <= 3.0).mean())
-
-    # Calibration error: mean absolute difference between observed and expected coverage
-    # across a grid of confidence levels
-    confidence_levels = np.linspace(0.05, 0.95, 19)
-    z_quantiles = scipy_norm.ppf((1 + confidence_levels) / 2)
-    observed_coverage = np.array(
-        [(np.abs(z_scores) <= zq).mean() for zq in z_quantiles]
-    )
-    calibration_error = float(np.mean(np.abs(observed_coverage - confidence_levels)))
-
+    y_test = np.asarray(y_test, dtype=float).reshape(-1)
+    mu, sigma = (np.asarray(v, dtype=float).reshape(-1)
+                 for v in surrogate.predict(X_test))
+    if mu.shape != y_test.shape or sigma.shape != y_test.shape:
+        raise ValueError("Prediction, spread and outcome lengths must match.")
+    finite = np.isfinite(y_test) & np.isfinite(mu) & np.isfinite(sigma) & (sigma >= 0)
+    n_total = len(y_test)
+    n_invalid = int((~finite).sum())
+    n_zero = int((finite & (sigma == 0)).sum())
+    base = {
+        "status": "diagnostic_only", "validation_population": validation_population,
+        "n_total": n_total, "n_valid": int(finite.sum()),
+        "n_invalid": n_invalid, "n_zero_sigma": n_zero,
+    }
+    if not n_total or n_invalid:
+        return {**base, "status": "unavailable", "error":
+                "Coverage requires finite outcomes and predictions with nonnegative spread "
+                "for every evaluation row; invalid rows are not silently discarded."}
+    absolute_error = np.abs(y_test - mu)
+    positive = sigma > 0
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        z_scores = (y_test[positive] - mu[positive]) / sigma[positive]
+    finite_z = z_scores[np.isfinite(z_scores)]
+    levels = np.linspace(0.05, 0.95, 19)
+    quantiles = scipy_norm.ppf((1 + levels) / 2)
+    observed = np.array([(absolute_error <= q * sigma).mean() for q in quantiles])
     return {
-        "z_scores": z_scores,
-        "mu": mu_v,
-        "sigma": sigma_v,
-        "y_true": y_v,
-        "mean_z": float(z_scores.mean()),
-        "std_z": float(z_scores.std()),
-        "fraction_within_1sigma": frac_1,
-        "fraction_within_2sigma": frac_2,
-        "fraction_within_3sigma": frac_3,
-        "calibration_error": calibration_error,
-        "confidence_levels": confidence_levels,
-        "observed_coverage": observed_coverage,
-        "n_valid": n_valid,
-        "n_zero_sigma": n_zero_sigma,
+        **base, "z_scores": finite_z, "mu": mu, "sigma": sigma, "y_true": y_test,
+        "n_standardized": len(finite_z),
+        "n_unbounded_standardized": int(len(z_scores) - len(finite_z)),
+        "mean_z": float(finite_z.mean()) if len(finite_z) else float("nan"),
+        "std_z": float(finite_z.std()) if len(finite_z) else float("nan"),
+        "mean_residual": float((y_test - mu).mean()),
+        "mean_absolute_error": float(absolute_error.mean()),
+        "mean_interval_width_1sigma": float((2 * sigma).mean()),
+        "mean_interval_width_2sigma": float((4 * sigma).mean()),
+        "fraction_within_1sigma": float((absolute_error <= sigma).mean()),
+        "fraction_within_2sigma": float((absolute_error <= 2 * sigma).mean()),
+        "fraction_within_3sigma": float((absolute_error <= 3 * sigma).mean()),
+        "calibration_error": float(np.abs(observed - levels).mean()),
+        "confidence_levels": levels, "observed_coverage": observed,
     }
 
 
@@ -508,16 +483,16 @@ def plot_calibration(
 ):
     """Plot surrogate calibration diagnostics: z-score histogram + coverage curve.
 
-    Left panel  - z-score histogram with N(0,1) reference.
-                  A well-calibrated surrogate should look approximately normal.
+    Left panel  — z-score histogram with N(0,1) reference.
+                  Normal residuals are a reference assumption, not a consequence of scaling.
 
-    Right panel - reliability diagram: observed coverage vs expected coverage at
+    Right panel — reliability diagram: observed coverage vs expected coverage at
                   each confidence level.  Perfect calibration = diagonal line.
-                  Points above the diagonal → overconfident (sigma too small).
-                  Points below → underconfident (sigma too large).
+                  Points above the diagonal have greater coverage than nominal.
+                  Points below have less coverage than nominal.
 
     Parameters
-    ---
+    ----------
     cal_dict      : dict returned by compute_surrogate_calibration()
     surrogate_name: str, used in plot title
     save_path     : output path
@@ -533,10 +508,10 @@ def plot_calibration(
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
-    # -- Left: z-score histogram ---
+    # ── Left: z-score histogram ───────────────────────────────────────────────
     z_clip = np.clip(z, -5, 5)
     ax1.hist(z_clip, bins=30, density=True, alpha=0.7, color="steelblue",
-             label=f"Observed z-scores (n={cal_dict['n_valid']})")
+             label=f"Finite positive-width z-scores (n={len(z)})")
     x_ref = np.linspace(-5, 5, 300)
     ax1.plot(x_ref, scipy_norm.pdf(x_ref), "r-", linewidth=2, label="N(0,1) ideal")
     ax1.axvline(0, color="gray", linestyle="--", alpha=0.5)
@@ -544,9 +519,10 @@ def plot_calibration(
     stats_text = (
         f"mean={cal_dict['mean_z']:.2f}  std={cal_dict['std_z']:.2f}\n"
         f"within 1σ: {cal_dict['fraction_within_1sigma']*100:.1f}%  "
-        f"(ideal 68.3%)\n"
+        f"(normal reference 68.3%)\n"
         f"within 2σ: {cal_dict['fraction_within_2sigma']*100:.1f}%  "
-        f"(ideal 95.4%)"
+        f"(normal reference 95.4%)\n"
+        f"Coverage n={cal_dict['n_valid']}; zero-width={cal_dict['n_zero_sigma']}"
     )
     ax1.text(
         0.03, 0.97, stats_text,
@@ -556,11 +532,11 @@ def plot_calibration(
     )
     ax1.set_xlabel("Standardised residual  (y_true − μ) / σ")
     ax1.set_ylabel("Density")
-    ax1.set_title(f"Surrogate Calibration - {surrogate_name}\nZ-score Distribution")
+    ax1.set_title(f"Surrogate Calibration — {surrogate_name}\nZ-score Distribution")
     ax1.legend(loc="upper right", fontsize=9)
     ax1.grid(True, alpha=0.3)
 
-    # -- Right: reliability diagram ---
+    # ── Right: reliability diagram ────────────────────────────────────────────
     ax2.plot([0, 1], [0, 1], "r--", linewidth=1.5, label="Perfect calibration")
     ax2.plot(conf, obs_cov, "o-", color="steelblue", linewidth=2,
              markersize=5, label="Observed coverage")
@@ -578,9 +554,10 @@ def plot_calibration(
         verticalalignment="top",
         bbox=dict(boxstyle="round,pad=0.4", facecolor="lightyellow", alpha=0.8),
     )
-    ax2.set_xlabel("Expected coverage (confidence level)")
+    ax2.set_xlabel("Nominal coverage under a normal residual assumption")
     ax2.set_ylabel("Observed coverage")
-    ax2.set_title(f"Reliability Diagram - {surrogate_name}")
+    ax2.set_title(f"Coverage diagnostic — {surrogate_name}\n"
+                  f"{cal_dict.get('validation_population', 'unspecified population')}")
     ax2.legend(loc="lower right", fontsize=8)
     ax2.grid(True, alpha=0.3)
     ax2.set_xlim(0, 1)

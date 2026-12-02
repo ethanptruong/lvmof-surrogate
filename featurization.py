@@ -3,6 +3,9 @@ featurization.py - All featurization functions for the LVMOF-Surrogate pipeline.
 """
 
 import re
+
+from functools import lru_cache
+
 import threading
 import numpy as np
 import pandas as pd
@@ -19,9 +22,10 @@ import lightgbm as lgb
 import torch
 from transformers import AutoTokenizer, AutoModel
 
+
 from config import (
     TARGET_METALS, ROMAN_TO_INT, GROUP11_METALS, PRECURSOR_CBC, GEOMETRY_LABELS,
-    ION_MAP, CHEMBERTA_MODEL, BERT_DIM, TEP_MODEL_URL,
+    ION_MAP, CHEMBERTA_MODEL, CHEMBERTA_REVISION, BERT_DIM, TEP_MODEL_URL, TEP_MODEL_SHA256,
     _COLIGAND_LOOKUP, _COLIGAND_FEATURE_NAMES, _COLIGAND_DIM,
     _METAL_OX_STATE_FALLBACK, METAL_BLOCK_DIM, COLIGAND_BLOCK_DIM, COMPLEX_BLOCK_DIM,
     GROUP14_SYMBOLS, COORD_SYMBOLS, G14_ENEG, G14_COVRAD, G14_PERIOD,
@@ -32,10 +36,15 @@ from config import (
     ELEMENT_TO_Z, Z_TO_ELEMENT, SOAP_SPECIES,
     HALIDE_FEAT_COLS,
 )
+
 from data_processing import clean_smiles
 
 
 # -- Numpy patches for mordred compatibility ---
+
+from scientific_contracts import (parse_oxidation_assignment, precursor_graph,
+                                  molecular_graph, canonical_molecular_identity, METALS)
+
 if not hasattr(np, 'float'):
     np.float = float
 if not hasattr(np, 'product'):
@@ -59,7 +68,7 @@ num_descriptors = len(calc.descriptors)
 
 # -- Helpers ---
 
-def finite(x, default=0.0):
+def finite(x, default=np.nan):
     """Cast to float; replace NaN/inf/errors with default."""
     try:
         v = float(x)
@@ -68,7 +77,7 @@ def finite(x, default=0.0):
         return default
 
 
-def _f(x, default=0.0):
+def _f(x, default=np.nan):
     """Safe float cast; replaces NaN/Inf with default."""
     try:
         v = float(x)
@@ -79,111 +88,51 @@ def _f(x, default=0.0):
 
 # -- Metal descriptors (mendeleev) ---
 
+@lru_cache(maxsize=64)
 def get_metal_descriptors(symbol: str) -> dict:
-    """
-    Fetch atomic descriptors for a metal element using mendeleev.
-    Returns a flat dict of float values. Missing values → 0.0.
-    All values are physically meaningful scalars - no hallucination risk.
-    """
+    """Documented elemental values; unavailable values remain missing."""
+    names = ['metal_atomic_number', 'metal_period', 'metal_group', 'metal_en_pauling',
+        'metal_en_allen', 'metal_covalent_radius_pm', 'metal_atomic_radius_pm',
+        'metal_vdw_radius_pm', 'metal_ionization_energy1_eV', 'metal_ionization_energy2_eV',
+        'metal_electron_affinity_eV', 'metal_nvalence', 'metal_max_oxidation_state',
+        'metal_min_oxidation_state', 'metal_common_oxidation_states_count',
+        'metal_mendeleev_number', 'metal_hardness_eV', 'metal_dipole_polarizability_bohr3',
+        'metal_missing_flag']
+    result = dict.fromkeys(names, np.nan)
+    result['metal_missing_flag'] = 1.0
     try:
-        el = mendeleev.element(symbol)
-    except Exception:
-        # Unknown symbol - return all zeros with missing flag
-        return {
-            'metal_atomic_number':       0.0,
-            'metal_period':              0.0,
-            'metal_group':               0.0,
-            'metal_en_pauling':          0.0,
-            'metal_en_allen':            0.0,
-            'metal_covalent_radius_pm':  0.0,
-            'metal_atomic_radius_pm':    0.0,
-            'metal_vdw_radius_pm':       0.0,
-            'metal_ionization_energy1_eV': 0.0,
-            'metal_ionization_energy2_eV': 0.0,
-            'metal_electron_affinity_eV': 0.0,
-            'metal_nvalence':            0.0,
-            'metal_max_oxidation_state': 0.0,
-            'metal_min_oxidation_state': 0.0,
-            'metal_common_oxidation_states_count': 0.0,
-            'metal_mendeleev_number':    0.0,
-            'metal_hardness_eV':         0.0,
-            'metal_dipole_polarizability_bohr3': 0.0,
-            'metal_missing_flag':        1.0,
-        }
-
-    # --- Helper: safe float conversion ---
-    def safe(val):
+        element = mendeleev.element(symbol)
+    except (ValueError, KeyError):
+        return result
+    attributes = {'metal_atomic_number': 'atomic_number', 'metal_period': 'period',
+        'metal_group': 'group_id', 'metal_en_pauling': 'en_pauling', 'metal_en_allen': 'en_allen',
+        'metal_covalent_radius_pm': 'covalent_radius_pyykko',
+        'metal_atomic_radius_pm': 'atomic_radius', 'metal_vdw_radius_pm': 'vdw_radius',
+        'metal_electron_affinity_eV': 'electron_affinity',
+        'metal_mendeleev_number': 'mendeleev_number',
+        'metal_dipole_polarizability_bohr3': 'dipole_polarizability'}
+    for name, attribute in attributes.items():
+        result[name] = finite(getattr(element, attribute, None))
+    energies = getattr(element, 'ionenergies', {})
+    result['metal_ionization_energy1_eV'] = finite(energies.get(1))
+    result['metal_ionization_energy2_eV'] = finite(energies.get(2))
+    for name, method in [('metal_nvalence', 'nvalence'), ('metal_hardness_eV', 'hardness')]:
         try:
-            v = float(val)
-            return v if np.isfinite(v) else 0.0
-        except (TypeError, ValueError):
-            return 0.0
-
-    # --- Ionization energies (1st and 2nd) ---
+            result[name] = finite(getattr(element, method)())
+        except (TypeError, ValueError, AttributeError):
+            pass
+    states = getattr(element, 'oxidation_states', None)
     try:
-        ie_dict = el.ionenergies  # {1: float, 2: float, ...}
-        ie1 = safe(ie_dict.get(1, 0.0))
-        ie2 = safe(ie_dict.get(2, 0.0))
-    except Exception:
-        ie1, ie2 = 0.0, 0.0
-
-    # --- Oxidation states (main only) ---
-    try:
-        ox_states = [os.oxidation_state for os in el.oxidation_states
-                     if os.category == 'main']
-        if not ox_states:
-            # Fallback to all if 'main' is empty
-            ox_states = [os.oxidation_state for os in el.oxidation_states]
-        max_ox = safe(max(ox_states)) if ox_states else 0.0
-        min_ox = safe(min(ox_states)) if ox_states else 0.0
-        n_ox   = float(len(ox_states))
-    except Exception:
-        max_ox, min_ox, n_ox = 0.0, 0.0, 0.0
-
-    # --- Number of valence electrons ---
-    try:
-        nval = safe(el.nvalence())
-    except Exception:
-        nval = 0.0
-
-    # --- Hardness (Pearson absolute hardness = (IE1 - EA) / 2) ---
-    #     mendeleev computes this as el.hardness (eV)
-    try:
-        hardness = safe(el.hardness())
-    except Exception:
-        # Manual fallback
-        ea = safe(el.electron_affinity) if el.electron_affinity is not None else 0.0
-        hardness = (ie1 - ea) / 2.0 if ie1 > 0 else 0.0
-
-    # --- Covalent radius: prefer Pyykko single-bond, fallback Bragg ---
-    try:
-        cov_r = safe(el.covalent_radius_pyykko)
-        if cov_r == 0.0:
-            cov_r = safe(el.covalent_radius_bragg)
-    except Exception:
-        cov_r = 0.0
-
-    return {
-        'metal_atomic_number':           safe(el.atomic_number),
-        'metal_period':                  safe(el.period),
-        'metal_group':                   safe(el.group_id),
-        'metal_en_pauling':              safe(el.en_pauling),
-        'metal_en_allen':                safe(el.en_allen),
-        'metal_covalent_radius_pm':      cov_r,
-        'metal_atomic_radius_pm':        safe(el.atomic_radius),
-        'metal_vdw_radius_pm':           safe(el.vdw_radius),
-        'metal_ionization_energy1_eV':   ie1,
-        'metal_ionization_energy2_eV':   ie2,
-        'metal_electron_affinity_eV':    safe(el.electron_affinity),
-        'metal_nvalence':                nval,
-        'metal_max_oxidation_state':     max_ox,
-        'metal_min_oxidation_state':     min_ox,
-        'metal_common_oxidation_states_count': n_ox,
-        'metal_mendeleev_number':        safe(el.mendeleev_number),
-        'metal_hardness_eV':             hardness,
-        'metal_dipole_polarizability_bohr3': safe(el.dipole_polarizability),
-        'metal_missing_flag':            0.0,
-    }
+        states = states() if callable(states) else states
+        values = [float(getattr(state, 'oxidation_state', state)) for state in states]
+        if values:
+            result['metal_max_oxidation_state'] = max(values)
+            result['metal_min_oxidation_state'] = min(values)
+            result['metal_common_oxidation_states_count'] = float(len(values))
+    except (TypeError, ValueError):
+        pass
+    result['metal_missing_flag'] = 0.0
+    return result
 
 
 def lookup_metal_descriptors(metal_symbol, metal_descriptor_cache, zero_descriptor):
@@ -204,111 +153,42 @@ def lookup_metal_descriptors(metal_symbol, metal_descriptor_cache, zero_descript
 
 # -- Oxidation state and CBC ---
 
-def parse_oxidation_state(iupac_name: str) -> float:
-    if not isinstance(iupac_name, str):
-        return 0.0
-    # Match trailing Roman numerals or '0' at end of name
-    m = re.search(r'((?:VIII|VII|VI|IV|V|III|II|I|0))$', iupac_name.strip())
-    if m:
-        return float(ROMAN_TO_INT.get(m.group(1).upper(), 0))
-    return 0.0  # default: assume 0 if unparseable
+def parse_oxidation_state(iupac_name: str, explicit=None) -> float:
+    return parse_oxidation_assignment(iupac_name, explicit)
 
 
+@lru_cache(maxsize=64)
 def get_d_electron_count(metal_symbol: str, oxidation_state: float) -> float:
-    """
-    Returns the d-electron count for a transition metal in a given oxidation state.
-
-    Formula:
-      - Group 3-10:  d^n = group_number - oxidation_state
-      - Group 11:    d^n = 10 - oxidation_state  (d10s1 neutral; s1 excluded)
-
-    Args:
-        metal_symbol:    Element symbol, e.g. 'Pd', 'Cu', 'Rh'
-        oxidation_state: Numeric oxidation state, e.g. 0, 1, 2
-
-    Returns:
-        d-electron count as float, clamped to [0, 10].
-    """
+    """Cache exact scalar results; unknown oxidation states remain missing."""
+    if not np.isfinite(oxidation_state):
+        return np.nan
     try:
-        el = mendeleev.element(metal_symbol)
-        group = el.group_id          # e.g., Pd→10, Rh→9, Fe→8, Cu→11
-
-        if metal_symbol in GROUP11_METALS:
-            # d10s1 neutral: effective CBC d-count is 10 minus oxidation state
-            # BUG FIXED: NameError - 'oxidationstate' should be 'oxidation_state' (missing underscore, mismatches function parameter name)
-            d_count = 11 - int(oxidation_state) if oxidation_state >= 1 else 10
-        else:
-            # Standard CBC formula for groups 3-10 and 12
-            d_count = float(group - int(oxidation_state))
-
-        return float(max(0.0, min(10.0, d_count)))   # physically bounded [0,10]
-
-    except Exception:
-        return 0.0
+        group = mendeleev.element(metal_symbol).group_id
+        value = float(group) - float(oxidation_state)
+    except (TypeError, ValueError, AttributeError):
+        return np.nan
+    # Group-number electron counting is defined here only for a d0..d10 state.
+    return value if 0 <= value <= 10 else np.nan
 
 
 def get_cbc(iupac_name):
-    """Returns (nL, nX) for a precursor. Defaults to (0, 0) if unknown."""
-    return PRECURSOR_CBC.get(str(iupac_name).strip(), (0, 0))
+    """Return only explicitly curated assignments; unknown is not zero ligation."""
+    return PRECURSOR_CBC.get(str(iupac_name).strip(), (np.nan, np.nan))
 
 
 # -- Geometry ---
 
 def get_precursor_geometry(smiles: str, metal_symbol: str, dcount: float):
-    result = {f'precgeom_{g}': 0.0 for g in GEOMETRY_LABELS}  # ← uses GEOMETRY_LABELS
-    coordn = 0.0
-
+    """SMILES connectivity alone does not establish three-dimensional geometry."""
+    result = {f'precgeom_{g}': 0.0 for g in GEOMETRY_LABELS}
+    result['precgeom_unknown'] = 1.0
     try:
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
-            result['precgeom_unknown'] = 1.0
-            return result, coordn
-
-        # -- Step 1: locate metal and check its degree ---
-        metal_degree = None
-        for atom in mol.GetAtoms():
-            if atom.GetSymbol() == metal_symbol:
-                metal_degree = atom.GetDegree()
-                break
-
-        if metal_degree is None:
-            result['precgeom_unknown'] = 1.0
-            return result, coordn
-
-        # -- Step 2: choose coordination number source ---
-        if metal_degree > 0:
-            coordn = float(metal_degree)
-        else:
-            frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
-            n_ligand_frags = sum(
-                1 for frag in frags
-                if not any(a.GetSymbol() == metal_symbol for a in frag.GetAtoms())
-            )
-            coordn = float(n_ligand_frags)
-
-        # -- Step 3: assign geometry ---
-        # FIX 1: strings now use underscores to match GEOMETRY_LABELS keys
-        # FIX 2: dcount == 8.0 only (not >= 8.0) - d10 Pd(0)/Ni(0) are tetrahedral
-        cn = int(coordn)
-        if cn == 2:
-            geom = 'linear'
-        elif cn == 3:
-            geom = 'trigonal_planar'
-        elif cn == 4:
-            geom = 'square_planar' if dcount == 8.0 else 'tetrahedral'
-        elif cn == 5:
-            geom = 'trigonal_bipyramidal'
-        elif cn == 6:
-            geom = 'octahedral'
-        else:
-            geom = 'unknown'
-
-        result[f'precgeom_{geom}'] = 1.0
-
-    except Exception:
-        result['precgeom_unknown'] = 1.0
-
-    return result, coordn
+        graph = precursor_graph(smiles)
+        counts = graph['coordination_counts']
+        coordination = float(np.mean(counts)) if counts and all(v > 0 for v in counts) else np.nan
+    except ValueError:
+        coordination = np.nan
+    return result, coordination
 
 
 # -- Morgan fingerprint ---
@@ -339,19 +219,10 @@ def generate_morgan_fp(smiles, n_bits=2048):
 
 
 def canonicalize_smiles_keep(smiles):
-    """
-    Return canonical SMILES if RDKit can parse; otherwise return the original string (NOT None).
-    """
-    if pd.isna(smiles) or not isinstance(smiles, str) or smiles.strip() == "":
+    """Canonical identity with shared, explicitly flagged coordination handling."""
+    if smiles is None or pd.isna(smiles) or not isinstance(smiles, str) or not smiles.strip():
         return None
-    s = smiles.strip()
-    try:
-        m = Chem.MolFromSmiles(s)
-        if m is None:
-            return s  # keep original
-        return Chem.MolToSmiles(m, canonical=True)
-    except Exception:
-        return s  # keep original
+    return canonical_molecular_identity(smiles)[0]
 
 
 def normalize_inventory_token(token):
@@ -454,7 +325,7 @@ def _mordred_result_to_vec_and_stats(results):
 
         if not np.isfinite(v):
             n_bad += 1
-            v = 0.0
+            v = np.nan
 
         vec[i] = v
 
@@ -469,17 +340,17 @@ def get_mordred_racs_smiles_with_stats(smiles):
     Returns (vec_clean, any_bad, frac_bad).
     """
     if pd.isna(smiles) or not isinstance(smiles, str) or smiles.strip() == "":
-        return np.zeros(num_descriptors, dtype=float), 1.0, 1.0
+        return np.full(num_descriptors, np.nan, dtype=float), 1.0, 1.0
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        return np.zeros(num_descriptors, dtype=float), 1.0, 1.0
+        return np.full(num_descriptors, np.nan, dtype=float), 1.0, 1.0
 
     try:
         results = calc(mol)
         return _mordred_result_to_vec_and_stats(results)
     except Exception:
-        return np.zeros(num_descriptors, dtype=float), 1.0, 1.0
+        return np.full(num_descriptors, np.nan, dtype=float), 1.0, 1.0
 
 
 # -- Metal center block (Block 16) ---
@@ -487,46 +358,51 @@ def get_mordred_racs_smiles_with_stats(smiles):
 _METAL_PROPS_CACHE = {}
 
 def _get_mendeleev_props(symbol: str) -> dict:
+    """Elemental properties with field-level missingness and ionization stages.
+
+    ``ionenergies`` is keyed by ionization stage, starting at 1. Unsupported
+    direct d/f population attributes remain missing: they are not inferred
+    from the precursor oxidation state or replaced by a neutral-atom guess.
+    The separate d-count slot uses an explicit precursor oxidation assignment.
+    """
     if symbol in _METAL_PROPS_CACHE:
         return _METAL_PROPS_CACHE[symbol]
+    props = dict.fromkeys(_MENDELEEV_PROP_KEYS, np.nan)
     try:
-        el = mendeleev.element(symbol)
-        def safe(v, default=0.0):
-            try:
-                f = float(v)
-                return f if np.isfinite(f) else default
-            except Exception:
-                return default
+        element = mendeleev.element(symbol)
+    except (ValueError, KeyError, TypeError):
+        _METAL_PROPS_CACHE[symbol] = props
+        return props
 
-        props = {
-            'atomic_number':   safe(el.atomic_number),
-            'period':          safe(el.period),
-            'group':           safe(el.group_id, 0.0),
-            'en_pauling':      safe(el.en_pauling),
-            'en_allen':        safe(el.en_allen),
-            'atomic_radius':   safe(el.atomic_radius),
-            'cov_radius':      safe(el.covalent_radius_pyykko),
-            'vdw_radius':      safe(el.vdw_radius),
-            'ie1':             safe(el.ionization_energies[0]
-                                    if el.ionization_energies else 0),
-            'ie2':             safe(el.ionization_energies[1]
-                                    if len(el.ionization_energies) > 1 else 0),
-            'electron_affinity': safe(el.electron_affinity),
-            'dipole_polarizability': safe(el.dipole_polarizability),
-            # d/f electron counts
-            'd_electrons':     safe(el.d_electrons),
-            'f_electrons':     safe(el.f_electrons),
-            'valence_electrons': safe(el.valence_electrons),
-            # block: s=0, p=1, d=2, f=3
-            'block_enc':       {'s': 0.0, 'p': 1.0,
-                                'd': 2.0, 'f': 3.0}.get(el.block, 2.0),
-        }
-    except Exception:
-        props = {k: 0.0 for k in [
-            'atomic_number','period','group','en_pauling','en_allen',
-            'atomic_radius','cov_radius','vdw_radius','ie1','ie2',
-            'electron_affinity','dipole_polarizability',
-            'd_electrons','f_electrons','valence_electrons','block_enc']}
+    attributes = {
+        'atomic_number': 'atomic_number', 'period': 'period', 'group': 'group_id',
+        'en_pauling': 'en_pauling', 'en_allen': 'en_allen',
+        'atomic_radius': 'atomic_radius', 'cov_radius': 'covalent_radius_pyykko',
+        'vdw_radius': 'vdw_radius', 'electron_affinity': 'electron_affinity',
+        'dipole_polarizability': 'dipole_polarizability',
+    }
+    for name, attribute in attributes.items():
+        try:
+            props[name] = finite(getattr(element, attribute, None))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    try:
+        energies = element.ionenergies
+    except (AttributeError, KeyError, TypeError, ValueError):
+        energies = {}
+    for name, stage in (('ie1', 1), ('ie2', 2)):
+        try:
+            props[name] = finite(energies.get(stage))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    try:
+        props['valence_electrons'] = finite(element.nvalence())
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    try:
+        props['block_enc'] = {'s': 0.0, 'p': 1.0, 'd': 2.0, 'f': 3.0}.get(element.block, np.nan)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
     _METAL_PROPS_CACHE[symbol] = props
     return props
 
@@ -539,254 +415,100 @@ _MENDELEEV_PROP_KEYS = [
 ]
 
 
-def _parse_oxidation_state(iupac_name: str, metal_symbol: str) -> float:
-    """Extract Roman numeral oxidation state from IUPAC name."""
-    if not isinstance(iupac_name, str):
-        return float(_METAL_OX_STATE_FALLBACK.get(metal_symbol, 0))
-    roman = {'I': 1, 'II': 2, 'III': 3, 'IV': 4,
-             'V': 5, 'VI': 6, '0': 0}
-    # Match pattern like "rhodium(I)" or "palladium(0)"
-    match = re.search(r'\(([IVX]+|0)\)', iupac_name, re.IGNORECASE)
-    if match:
-        return float(roman.get(match.group(1).upper(),
-                    _METAL_OX_STATE_FALLBACK.get(metal_symbol, 0)))
-    return float(_METAL_OX_STATE_FALLBACK.get(metal_symbol, 0))
+def _parse_oxidation_state(iupac_name: str, metal_symbol: str = None, explicit=None) -> float:
+    return parse_oxidation_assignment(iupac_name, explicit)
 
 
-def get_metal_center_block(smiles: str,
-                           iupac_name: str = '') -> np.ndarray:
-    out = np.zeros(METAL_BLOCK_DIM, dtype=float)
-    out[31] = 1.0  # assume missing
-
-    TARGET_METALS_SET = {'Pd','Rh','Pt','Ag','Ir','Au','Cu',
-                     'Co','Ni','Fe','Ru','Os','Re','W','Mo'}
-    if not isinstance(smiles, str) or not smiles.strip():
+def get_metal_center_block(smiles: str, iupac_name: str = '', explicit_oxidation=None) -> np.ndarray:
+    out = np.full(METAL_BLOCK_DIM, np.nan, dtype=float)
+    out[31] = 1.0
+    try:
+        graph = precursor_graph(smiles)
+    except ValueError:
         return out
-
-    mol = Chem.MolFromSmiles(smiles, sanitize=False)
-    if mol is None:
+    if len(graph['metal_symbols']) != 1:
         return out
-
-    metal_atoms = [a for a in mol.GetAtoms()
-                   if a.GetSymbol() in TARGET_METALS_SET]
-    if not metal_atoms:
-        return out
-
-    # Use the first unique metal found (these are all mononuclear or
-    # homo-metallic precursors)
-    metal_sym = metal_atoms[0].GetSymbol()
-    props = _get_mendeleev_props(metal_sym)
-
-    # Fill mendeleev properties (slots 0-15)
+    symbol = graph['metal_symbols'][0]
+    props = _get_mendeleev_props(symbol)
     for i, key in enumerate(_MENDELEEV_PROP_KEYS):
         out[i] = props[key]
-
-    # Oxidation state (slot 16)
-    ox = _parse_oxidation_state(iupac_name, metal_sym)
+    ox = parse_oxidation_assignment(iupac_name, explicit_oxidation)
     out[16] = ox
-
-    # d-electron count in complex: d^n = group - oxidation_state
-    # e.g. Rh(I) is group 9, d8; Pd(0) is group 10, d10
-    group = props['group']
-    d_count = group - ox  # approximate, works for groups 8-12
-    d_count = max(0.0, min(10.0, d_count))
+    d_count = get_d_electron_count(symbol, ox)
     out[17] = d_count
-
-    # d-count flags
-    out[18] = 1.0 if abs(d_count - 8)  < 0.5 else 0.0  # d8
-    out[19] = 1.0 if abs(d_count - 10) < 0.5 else 0.0  # d10
-    out[20] = 1.0 if abs(d_count - 6)  < 0.5 else 0.0  # d6
-
-    # Estimated coordination number from fragment count
-    # (number of non-metal heavy-atom neighbors across all metal atoms)
-    total_bonds = sum(a.GetDegree() for a in metal_atoms)
-    coord_num = total_bonds / max(len(metal_atoms), 1)
-    out[21] = coord_num
-
-    # Geometry flags from d-count + coord num heuristic
-    is_sq = (abs(d_count - 8) < 0.5 and coord_num >= 3.5)
-    is_tet = (abs(d_count - 10) < 0.5 and coord_num < 5)
-    is_oct = (coord_num >= 5.5)
-    out[22] = 1.0 if is_sq  else 0.0  # square planar
-    out[23] = 1.0 if is_tet else 0.0  # tetrahedral
-    out[24] = 1.0 if is_oct else 0.0  # octahedral
-
-    # Period flags (3d/4d/5d)
-    period = int(props['period'])
-    out[25] = 1.0 if period == 4 else 0.0  # 3d metals (period 4)
-    out[26] = 1.0 if period == 5 else 0.0  # 4d metals (period 5)
-    out[27] = 1.0 if period == 6 else 0.0  # 5d metals (period 6)
-
-    # Group flags (relevant for these precursors)
-    out[28] = 1.0 if abs(group - 9)  < 0.5 else 0.0   # group 9 (Rh, Ir, Co)
-    out[29] = 1.0 if abs(group - 10) < 0.5 else 0.0   # group 10 (Pd, Pt, Ni)
-    out[30] = 1.0 if abs(group - 11) < 0.5 else 0.0   # group 11 (Cu, Ag, Au)
-
-    out[31] = 0.0  # success
-    bad = ~np.isfinite(out)
-    out[bad] = 0.0
+    if np.isfinite(d_count):
+        out[18:21] = [float(d_count == v) for v in (8, 10, 6)]
+    counts = graph['coordination_counts']
+    out[21] = float(np.mean(counts)) if all(counts) else np.nan
+    # Slots 22:25 formerly inferred geometries from electron counts; removed.
+    period, group = props.get('period', np.nan), props.get('group', np.nan)
+    if np.isfinite(period):
+        out[25:28] = [float(period == v) for v in (4, 5, 6)]
+    if np.isfinite(group):
+        out[28:31] = [float(group == v) for v in (9, 10, 11)]
+    out[31] = 0.0
     return out
 
 
 def get_coligand_block(smiles: str) -> np.ndarray:
-    """
-    Characterizes co-ligands attached to the metal in the precursor.
-    Separates simple ligands (CO, halide) using lookup and
-    complex ligands (phosphines) using known structural flags.
-    """
-    out = np.zeros(COLIGAND_BLOCK_DIM, dtype=float)
-    if not isinstance(smiles, str) or not smiles.strip():
+    """Graph-derived counts and charges; no fabricated electronic scales."""
+    out = np.full(COLIGAND_BLOCK_DIM, np.nan, dtype=float)
+    try:
+        graph = precursor_graph(smiles)
+    except ValueError:
         return out
-
-    # Split on '.' to get individual fragments (SMILES disconnected)
-    frags = smiles.split('.')
-    TARGET_METALS_SET = {'Pd','Rh','Pt','Ag','Ir','Au','Cu',
-                     'Co','Ni','Fe','Ru','Os'}
-
-    co_vec      = np.zeros(_COLIGAND_DIM)
-    halide_vec  = np.zeros(_COLIGAND_DIM)
-    phos_count  = 0
-    other_count = 0
-
-    for frag in frags:
-        frag = frag.strip()
-        if not frag:
-            continue
-        # Skip fragments that contain a metal atom
-        mol_frag = Chem.MolFromSmiles(frag, sanitize=False)
-        if mol_frag and any(a.GetSymbol() in TARGET_METALS_SET
-                            for a in mol_frag.GetAtoms()):
-            continue
-
-        # Simple lookup
-        if frag in _COLIGAND_LOOKUP:
-            props = np.array(_COLIGAND_LOOKUP[frag])
-            if props[5] > 0:   # is_carbonyl
-                co_vec += props
-            else:              # is_halide
-                halide_vec += props
-            continue
-
-        # Phosphine detection: must contain P with aryl substituents
-        if 'P' in frag or 'p' in frag:
-            if mol_frag is not None:
-                has_P = any(a.GetSymbol() == 'P'
-                            for a in mol_frag.GetAtoms())
-                if has_P:
-                    phos_count += 1
-                    continue
-
-        other_count += 1
-
-    # Pack: 6 CO props, 6 halide props, phos_count, other_count
-    out[0:6]   = co_vec
-    out[6:12]  = halide_vec
-    out[12]    = float(phos_count)
-    out[13]    = float(other_count)
-
-    # Scalar summary counts
-    out[14] = float(co_vec[5])       # n_CO (summed carbonyl flag)
-    out[15] = float(halide_vec[4])   # n_halide (summed halide flag)
-    out[16] = float(phos_count)
-    out[17] = float(other_count)
-
-    # Electronic balance: σ-donor sum - π-acceptor sum
-    # High = electron-rich metal center, low = electron-poor
-    sigma_sum = co_vec[1] + halide_vec[1]
-    pi_sum    = co_vec[2] + halide_vec[2]
-    out[18]   = sigma_sum
-    out[19]   = pi_sum
-    out[20]   = sigma_sum - pi_sum  # net donor character
-
-    # Net charge of co-ligands (from lookup charges)
-    out[21] = co_vec[3] + halide_vec[3]
-
-    # Flags
-    out[22] = 1.0 if co_vec[5] > 0 else 0.0    # has_CO
-    out[23] = 1.0 if halide_vec[4] > 0 else 0.0 # has_halide
-    out[24] = 1.0 if 'Cl' in smiles else 0.0
-    out[25] = 1.0 if 'Br' in smiles else 0.0
-    out[26] = 1.0 if 'I'  in smiles and 'Ir' not in smiles else 0.0
-    out[27] = 1.0 if phos_count > 0 else 0.0
-
-    bad = ~np.isfinite(out)
-    out[bad] = 0.0
+    carbonyl = halide = phosphine = other = 0.0
+    carbonyl_charge = halide_charge = 0.0
+    halogens = set()
+    for smiles_fragment, count in graph['ligands'].items():
+        # Use the fragment from the validated parent, preserving its context.
+        fragment = graph['ligand_graphs'][smiles_fragment]
+        symbols = [a.GetSymbol() for a in fragment.GetAtoms()]
+        charge = sum(a.GetFormalCharge() for a in fragment.GetAtoms())
+        # CO is a two-heavy-atom carbon/oxygen graph, not the substring 'CO'.
+        is_co = len(symbols) == 2 and sorted(symbols) == ['C', 'O'] and fragment.GetBondBetweenAtoms(0, 1).GetBondTypeAsDouble() >= 2
+        is_halide = len(symbols) == 1 and symbols[0] in {'F', 'Cl', 'Br', 'I'}
+        if is_co:
+            carbonyl += count
+            carbonyl_charge += count * charge
+        elif is_halide:
+            halide += count
+            halide_charge += count * charge
+            halogens.add(symbols[0])
+        elif 'P' in symbols:
+            phosphine += count
+        else:
+            other += count
+    out[3:6] = [carbonyl_charge, 0.0, carbonyl]
+    out[9:12] = [halide_charge, halide, 0.0]
+    out[12:18] = [phosphine, other, carbonyl, halide, phosphine, other]
+    # Unsupported Lever/trans-influence/field-strength and donor-balance slots
+    # stay missing and are removed as constant missing columns inside each fold.
+    out[21] = carbonyl_charge + halide_charge
+    out[22:28] = [float(carbonyl > 0), float(halide > 0), float('Cl' in halogens),
+                  float('Br' in halogens), float('I' in halogens), float(phosphine > 0)]
     return out
 
 
 def get_complex_level_block(smiles: str) -> np.ndarray:
-    out = np.zeros(COMPLEX_BLOCK_DIM, dtype=float)
+    """Observable graph facts, with unsupported kinetic/geometry proxies absent."""
+    out = np.full(COMPLEX_BLOCK_DIM, np.nan, dtype=float)
     out[11] = 1.0
-    if not isinstance(smiles, str) or not smiles.strip():
-        return out
-
-    mol = Chem.MolFromSmiles(smiles, sanitize=False)
-    if mol is None:
-        return out
-
-    TARGET_METALS_SET = {'Pd','Rh','Pt','Ag','Ir','Au','Cu',
-                     'Co','Ni','Fe','Ru','Os'}
-    metal_atoms = [a for a in mol.GetAtoms()
-                   if a.GetSymbol() in TARGET_METALS_SET]
-    n_metals = len(metal_atoms)
-    if n_metals == 0:
-        return out
-
-    out[0] = 1.0 if n_metals > 1 else 0.0   # is_dimer/cluster
-    out[1] = float(n_metals)
-
-    # Total bonds from metal atoms
-    total_bonds = sum(a.GetDegree() for a in metal_atoms)
-    out[2] = float(total_bonds)
-
-    # Homoleptic: all non-metal fragments are the same SMILES
-    frags = smiles.split('.')
-    lig_frags = [f for f in frags if not any(
-        m in f for m in TARGET_METALS_SET)]
-    out[3] = 1.0 if len(set(lig_frags)) <= 1 else 0.0
-
-    # Net charge estimate (count [X-] fragments)
-    neg_count = sum(1 for f in frags if f.strip().startswith('[')
-                    and f.strip().endswith('-]'))
-    out[4] = float(-neg_count)
-
-    # Unique ligand types
-    out[5] = float(len(set(f.strip() for f in lig_frags if f.strip())))
-
-    # Bridging halide (present in dimers like [Rh(CO)2Cl]2)
-    has_bridge_X = (n_metals > 1 and
-                    any(s in smiles for s in ['Cl', 'Br', 'I', 'F'])
-                    and 'CO' in smiles)
-    out[6] = 1.0 if has_bridge_X else 0.0
-
-    # M-M bond flag (check for direct metal-metal bond in graph)
-    has_mm = any(
-        n.GetSymbol() in TARGET_METALS_SET
-        for a in metal_atoms
-        for n in a.GetNeighbors()
-        if n.GetIdx() != a.GetIdx()
-    )
-    out[7] = 1.0 if has_mm else 0.0
-
-    # Lability proxy: d10 metals with no CO are labile (easily displace PPh3)
-    d_count = (mendeleev.element(metal_atoms[0].GetSymbol()).group_id or 10) - \
-              _METAL_OX_STATE_FALLBACK.get(metal_atoms[0].GetSymbol(), 0)
-    has_co = 'CO' in smiles or '[CO]' in smiles or 'OC' in smiles
-    out[8] = 1.0 if (d_count >= 9 and not has_co) else 0.0   # labile
-    out[9] = 1.0 if (abs(d_count - 8) < 1 and has_co) else 0.0  # robust
-
-    # Approx MW
     try:
-        from rdkit.Chem import Descriptors as _Desc
-        mol_san = Chem.MolFromSmiles(smiles)
-        if mol_san:
-            out[10] = float(_Desc.MolWt(mol_san))
+        graph = precursor_graph(smiles)
+    except ValueError:
+        return out
+    count = graph['metal_count']
+    ligands = graph['ligands']
+    out[:8] = [float(count > 1), count, sum(graph['coordination_counts']),
+               float(len(ligands) == 1), graph['formal_charge'], len(ligands),
+               float(graph['bridging_halides'] > 0), float(graph['metal_metal_bond'])]
+    # Slots 8/9 were unsupported 'labile'/'robust' assignments.
+    try:
+        out[10] = float(Descriptors.MolWt(graph['mol']))
     except Exception:
-        out[10] = 0.0
-
+        out[10] = np.nan
     out[11] = 0.0
-    bad = ~np.isfinite(out)
-    out[bad] = 0.0
     return out
 
 
@@ -841,22 +563,39 @@ _tep_features = None
 def _load_tepid_model():
     global _tepid_model, _tep_features
     if _tepid_model is None:
-        urllib.request.urlretrieve(TEP_MODEL_URL, "LGBMReg_model.pkl")
-        _tepid_model = joblib.load("LGBMReg_model.pkl")
-        try:
-            _tep_features = _tepid_model.feature_name_
-        except AttributeError:
+        import hashlib
+        import os
+        import tempfile
+        from pathlib import Path
+        path = Path(os.environ.get('COMPASS_TEP_MODEL_PATH', 'LGBMReg_model.pkl'))
+        if not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix='.tep-', dir=str(path.parent))
+            os.close(fd)
+            try:
+                urllib.request.urlretrieve(TEP_MODEL_URL, temporary)
+                if hashlib.sha256(Path(temporary).read_bytes()).hexdigest() != TEP_MODEL_SHA256:
+                    raise ValueError('Downloaded TEP weights do not match the frozen model artifact.')
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != TEP_MODEL_SHA256:
+            raise ValueError('TEP weights do not match the frozen model artifact.')
+        _tepid_model = joblib.load(path)
+        _tep_features = getattr(_tepid_model, 'feature_name_', None)
+        if _tep_features is None:
             _tep_features = _tepid_model.booster_.feature_name()
     return _tepid_model, _tep_features
 
 
 def get_tepid_value(smiles):
     if pd.isna(smiles) or not isinstance(smiles, str) or not smiles.strip():
-        return [0.0, 1.0]
+        return [np.nan, 1.0]
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        return [0.0, 1.0]
+        return [np.nan, 1.0]
 
     tepid_model, tep_features = _load_tepid_model()
 
@@ -867,13 +606,13 @@ def get_tepid_value(smiles):
             dtype=np.float64
         )   # shape (1, 19)
 
-        # Use booster_ directly - bypasses the broken sklearn wrapper
+        # Use booster_ directly — bypasses the broken sklearn wrapper
         tep_val = tepid_model.booster_.predict(x_input)[0]
         return [float(tep_val), 0.0]
 
     except Exception as e:
         print(f" ERROR [{type(e).__name__}]: {e}")
-        return [0.0, 1.0]
+        return [np.nan, 1.0]
 
 
 # -- Sterics (Morfeus) ---
@@ -954,11 +693,14 @@ def get_phosphine_sterics(smiles):
         p_atoms = [a for a in mol.GetAtoms() if a.GetSymbol() == "P"]
         if len(p_atoms) == 0:
             return 0.0, 0.0
+        if len(p_atoms) != 1:
+            return np.nan, np.nan  # No arbitrary choice among multiple donor centers.
 
         molH = Chem.AddHs(mol)
 
         ps = AllChem.ETKDGv3()
         ps.useRandomCoords = True
+        ps.randomSeed = 42
         ps.maxIterations = 2000
         if AllChem.EmbedMolecule(molH, ps) == -1:
             return np.nan, np.nan
@@ -999,7 +741,7 @@ def get_phosphine_sterics(smiles):
             return np.nan, np.nan
 
         # try increasing dummy distances to avoid vdW collisions
-        for dist in [2.28, 2.60, 3.00, 3.50, 4.00]:
+        for dist in [2.28]:  # One declared reference geometry; no error-dependent redefinition.
             dummy_pos = p_pos + lp_vec * dist
 
             elements = elements_heavy + ["Pd"]
@@ -1064,42 +806,30 @@ def _get_chemberta():
     with _cb_load_lock:
         if _cb_tok is None or _cb_mod is None:
             print(f"Loading {CHEMBERTA_MODEL} ...")
-            tokenizer = AutoTokenizer.from_pretrained(CHEMBERTA_MODEL)
-            model = AutoModel.from_pretrained(CHEMBERTA_MODEL)
+            tokenizer = AutoTokenizer.from_pretrained(CHEMBERTA_MODEL, revision=CHEMBERTA_REVISION)
+            model = AutoModel.from_pretrained(CHEMBERTA_MODEL, revision=CHEMBERTA_REVISION)
             model.eval()
             _cb_tok, _cb_mod = tokenizer, model
     return _cb_tok, _cb_mod
 
 
 def chemberta_batch(smiles_list, batch_size=32):
-    """
-    Returns CLS-token embeddings as np.ndarray (n, 384).
-    Invalid / missing SMILES → zero vector (NOT flagged separately;
-    the zero vector is a natural out-of-distribution signal).
-    """
-    n   = len(smiles_list)
-    out = np.zeros((n, BERT_DIM), dtype=float)
-    if n == 0:
-        return out
+    """Frozen CLS embeddings; missing identities remain missing, never methane."""
+    output = np.full((len(smiles_list), BERT_DIM), np.nan, dtype=float)
+    present = [i for i, value in enumerate(smiles_list)
+               if isinstance(value, str) and value.strip()]
+    if not present:
+        return output
     tokenizer, model = _get_chemberta()
-
-    for i in range(0, n, batch_size):
-        raw   = smiles_list[i : i + batch_size]
-        clean = [s if (isinstance(s, str) and s.strip()) else "C"
-                 for s in raw]                         # fallback = methane
-
-        enc = tokenizer(
-            clean,
-            padding=True,
-            truncation=True,
-            max_length=512,
-            return_tensors="pt",
-        )
+    for start in range(0, len(present), batch_size):
+        indices = present[start:start + batch_size]
+        identities = [canonical_molecular_identity(smiles_list[i])[0] for i in indices]
+        encoded = tokenizer(identities, padding=True, truncation=True,
+                            max_length=512, return_tensors='pt')
         with torch.no_grad():
-            h = model(**enc).last_hidden_state[:, 0, :].cpu().numpy()
-        out[i : i + len(clean)] = h
-
-    return out   # (n, 384)
+            embeddings = model(**encoded).last_hidden_state[:, 0, :].cpu().numpy()
+        output[indices] = embeddings
+    return output
 
 
 def chemberta_feature_names(prefix):
@@ -1229,32 +959,26 @@ assert len(ext_rdkit_feature_names("x")) == _N_TOTAL, \
 # -- 3D Shape ---
 
 def get_3d_shape(smiles, n_conf=1):
-    """
-    3D shape descriptors with multi-strategy embedding for large macrocycles.
-    Returns zeros with flag=-1.0 in last slot on failure.
-    Output: [NPR1, NPR2, Asphericity, Eccentricity, InertialShapeFactor,
-             PMI1, PMI2, PMI3, SpherocityIndex, missing_flag]
-    """
-    out = np.full(10, 0.0, dtype=float)
-    out[9] = -1.0  # assume failure initially
+    """Seeded conformer descriptors in the exact SHAPE_3D_NAMES order.
 
-    if pd.isna(smiles) or not isinstance(smiles, str) or not smiles.strip():
+    Unavailable values remain NaN. The existing conformer_failed flag is -1
+    if no conformer or any requested shape descriptor is unavailable, else 0.
+    """
+    out = np.full(len(SHAPE_3D_NAMES), np.nan, dtype=float)
+    out[-1] = -1.0
+    if not isinstance(smiles, str) or not smiles.strip():
         return out
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return out
-
     molH = Chem.AddHs(mol)
 
-    # Strategy 1: Standard ETKDGv3
     ps = AllChem.ETKDGv3()
     ps.useRandomCoords = True
     ps.randomSeed = 42
     ps.maxIterations = 2000
     ps.numThreads = 1
     result = AllChem.EmbedMolecule(molH, ps)
-
-    # Strategy 2: Disable pruning for macrocycles with large rings
     if result == -1:
         ps2 = AllChem.ETKDGv3()
         ps2.useRandomCoords = True
@@ -1263,37 +987,30 @@ def get_3d_shape(smiles, n_conf=1):
         ps2.pruneRmsThresh = -1.0
         ps2.numThreads = 1
         result = AllChem.EmbedMolecule(molH, ps2)
-
-    # Strategy 3: Distance geometry fallback
     if result == -1:
         try:
-            result = AllChem.EmbedMolecule(molH, AllChem.ETKDG())
+            fallback = AllChem.ETKDG()
+            fallback.randomSeed = 42
+            fallback.numThreads = 1
+            result = AllChem.EmbedMolecule(molH, fallback)
         except Exception:
             result = -1
-
     if result == -1:
-        return out  # all zeros, missing_flag=-1
-
+        return out
     try:
         AllChem.UFFOptimizeMolecule(molH, maxIters=500)
     except Exception:
         pass
 
-    try:
-        out[0] = finite(rdMolDescriptors.CalcNPR1(molH))
-        out[1] = finite(rdMolDescriptors.CalcNPR2(molH))
-        out[2] = finite(rdMolDescriptors.CalcAsphericity(molH))
-        out[3] = finite(rdMolDescriptors.CalcEccentricity(molH))
-        out[4] = finite(rdMolDescriptors.CalcInertialShapeFactor(molH))
-        pmi = rdMolDescriptors.CalcPMI(molH)
-        out[5] = finite(pmi[0])
-        out[6] = finite(pmi[1])
-        out[7] = finite(pmi[2])
-        out[8] = finite(rdMolDescriptors.CalcSpherocityIndex(molH))
-        out[9] = 0.0  # success
-    except Exception:
-        out[9] = -1.0
-
+    # RDKit exposes CalcPMI1/2/3 individually, not a CalcPMI tuple API.
+    # Use the declared names directly so metadata and values share one order.
+    for index, name in enumerate(SHAPE_3D_NAMES[:-1]):
+        try:
+            descriptor = getattr(rdMolDescriptors, 'Calc' + name)
+            out[index] = finite(descriptor(molH))
+        except Exception:
+            out[index] = np.nan
+    out[-1] = 0.0 if np.isfinite(out[:-1]).all() else -1.0
     return out
 
 
@@ -1943,11 +1660,19 @@ def get_estate_fp(smiles):
 def make_rxn_smiles(row):
     """
     Reactant side: precursor + linker + modulator (whatever is present).
-    Product side: empty - we are predicting the outcome, not encoding it.
+    Product side: empty — we are predicting the outcome, not encoding it.
     Prefers canonical SMILES; falls back to raw if canonical is unavailable.
     """
+    from modulator_presence import resolve_modulator_presence
+    effective_modulator, _ = resolve_modulator_presence(row)
     parts = []
-    for col in ['smiles_precursor', 'smiles_linker1', 'smiles_modulator']:
+    for col in ['smiles_precursor', 'smiles_linker_1', 'smiles_linker_2', 'smiles_modulator']:
+        if col == 'smiles_modulator':
+            if effective_modulator is not None:
+                canonical = row.get(f'{col}_canon')
+                value = canonical if pd.notna(canonical) and str(canonical).strip() else effective_modulator
+                parts.append(str(value).strip())
+            continue
         s_can = row.get(f'{col}_canon')
         s_raw = row.get(col)
         val = s_can if pd.notna(s_can) and str(s_can).strip() else s_raw
@@ -2025,9 +1750,12 @@ def embed_organic_3d(smiles):
             ps2.numThreads = 1
             result = AllChem.EmbedMolecule(molH, ps2)
 
-        # Strategy 3: Classic ETKDG fallback
+        # Strategy 3: Classic ETKDG fallback with an explicit deterministic seed.
         if result == -1:
-            result = AllChem.EmbedMolecule(molH, AllChem.ETKDG())
+            fallback = AllChem.ETKDG()
+            fallback.randomSeed = 42
+            fallback.numThreads = 1
+            result = AllChem.EmbedMolecule(molH, fallback)
 
         if result == -1:
             return None, None

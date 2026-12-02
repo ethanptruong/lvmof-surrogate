@@ -41,7 +41,7 @@ def start_retune(
     skip_tuning: bool = False,
     data_path: Optional[str] = None,
 ) -> RunStatus:
-    """Launch ``main.main(...)`` in the background.
+    """Launch a fresh nested evaluation or an explicit feature refresh.
 
     Parameters
     ---
@@ -64,9 +64,16 @@ def start_refeaturize(*, data_path: Optional[str] = None) -> RunStatus:
 
 
 def reset_recommend_state() -> bool:
-    """Delete the BO recommend checkpoint after the user types-confirms."""
+    """Archive campaign search state, preserving requests and experiment links."""
+    import uuid
+    from pathlib import Path
     with compute_state_guard():
-        if os.path.exists(RECOMMEND_STATE):
-            os.remove(RECOMMEND_STATE)
-            return True
-        return False
+        directory = Path(RECOMMEND_STATE).parent
+        paths = sorted(directory.glob("campaign_*.pkl"))
+        if not paths:
+            return False
+        archive = directory / "campaign_resets" / uuid.uuid4().hex
+        archive.mkdir(parents=True)
+        for path in paths:
+            os.replace(path, archive / path.name)
+        return True

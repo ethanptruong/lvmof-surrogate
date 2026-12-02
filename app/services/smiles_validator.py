@@ -15,7 +15,7 @@ from functools import lru_cache
 from typing import Optional
 
 # Import the existing canonicalizer rather than re-deriving it.
-from data_processing import canonicalize_smiles
+from scientific_contracts import canonical_molecular_identity, parse_molecular_graph
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ class SmilesCheck:
     canonical: Optional[str]
     ok: bool
     error: Optional[str]
+    quality: Optional[str] = None
 
     @property
     def is_blank(self) -> bool:
@@ -51,16 +52,13 @@ def validate(smiles: Optional[str]) -> SmilesCheck:
     if not raw:
         return SmilesCheck(raw="", canonical=None, ok=True, error=None)
 
-    canon = canonicalize_smiles(raw)
-    if canon is None:
-        return SmilesCheck(
-            raw=raw,
-            canonical=None,
-            ok=False,
-            error="RDKit could not parse this SMILES. Check for typos or "
-                  "stray whitespace.",
-        )
-    return SmilesCheck(raw=raw, canonical=canon, ok=True, error=None)
+    try:
+        canon, quality = canonical_molecular_identity(raw)
+    except ValueError as exc:
+        return SmilesCheck(raw=raw, canonical=None, ok=False, error=str(exc))
+    return SmilesCheck(raw=raw, canonical=canon, ok=True, error=None,
+                       quality=quality.get("status") if isinstance(quality, dict) else str(quality))
+
 
 
 @lru_cache(maxsize=256)
@@ -72,8 +70,9 @@ def _render_png_bytes(canonical_smiles: str, size_px: int) -> Optional[bytes]:
     except ImportError:
         return None
 
-    mol = Chem.MolFromSmiles(canonical_smiles)
-    if mol is None:
+    try:
+        mol, _quality = parse_molecular_graph(canonical_smiles)
+    except ValueError:
         return None
 
     img = Draw.MolToImage(mol, size=(size_px, size_px))

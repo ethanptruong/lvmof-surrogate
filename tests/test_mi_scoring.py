@@ -194,7 +194,7 @@ class MutualInformationParityTests(unittest.TestCase):
         X = np.tile(X, (1, 6))
         mask = np.tile(mask, 6)
         scenarios = [
-            {"k": 13},
+            {"k": 13, "base_discrete_mask": mask},
             {"k": 8, "k_continuous": 7, "base_discrete_mask": mask},
             {"k": "auto", "base_discrete_mask": mask},
             {"k": 9, "with_cl": True, "embedding_dim": 4,
@@ -216,6 +216,13 @@ class MutualInformationParityTests(unittest.TestCase):
                 np.testing.assert_array_equal(actual.get_support(indices=True), expected.get_support(indices=True))
                 np.testing.assert_array_equal(actual.transform(X), expected.transform(X))
                 self.assertEqual(actual.k_effective_, expected.k_effective_)
+
+    def test_selector_rejects_missing_explicit_feature_types(self):
+        X, y, _ = synthetic_features(33)
+        selector = self.namespace["AdaptiveSelectKBest"](k=13, random_state=42)
+        with self.assertRaisesRegex(ValueError, "explicit, transformed discrete mask"):
+            selector.fit(X, y)
+
 
 
 if __name__ == "__main__":

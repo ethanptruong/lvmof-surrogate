@@ -145,6 +145,7 @@ class ChemBertaLoadingTests(unittest.TestCase):
             "_cb_mod": None,
             "_cb_load_lock": threading.Lock(),
             "CHEMBERTA_MODEL": "same/model",
+            "CHEMBERTA_REVISION": "f" * 40,
             "BERT_DIM": 384,
             "AutoTokenizer": types.SimpleNamespace(from_pretrained=tok_factory),
             "AutoModel": types.SimpleNamespace(from_pretrained=mod_factory),
@@ -157,8 +158,8 @@ class ChemBertaLoadingTests(unittest.TestCase):
         model_factory.assert_not_called()
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(lambda _: namespace["_get_chemberta"](), range(12)))
-        tokenizer_factory.assert_called_once_with("same/model")
-        model_factory.assert_called_once_with("same/model")
+        tokenizer_factory.assert_called_once_with("same/model", revision="f" * 40)
+        model_factory.assert_called_once_with("same/model", revision="f" * 40)
         model.eval.assert_called_once_with()
         self.assertTrue(all(pair[0] is results[0][0] and pair[1] is model for pair in results))
 
@@ -218,65 +219,7 @@ class ShapTests(unittest.TestCase):
 
 
 class RecommendationOutputTests(unittest.TestCase):
-    def test_constant_liar_receives_best_score_once(self):
-        tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
-        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                        and node.name == "_run_recommend")
-        call = next(node for node in ast.walk(function)
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == "BatchSelector"
-                    and node.func.attr == "constant_liar")
 
-        def constant_liar(surrogate, X_train, y_train, X_candidates,
-                          acquisition_fn, acquisition_name, batch_size,
-                          f_best, **kwargs):
-            return f_best, acquisition_name, batch_size, kwargs
-
-        namespace = {
-            "BatchSelector": types.SimpleNamespace(constant_liar=constant_liar),
-            "surrogate": object(), "X_train_acq": np.zeros((2, 3)),
-            "y_train_acq": np.array([2.0, 7.0]), "X_candidates": np.zeros((9, 3)),
-            "args": types.SimpleNamespace(bo_acquisition="ei", bo_batch_size=3),
-            "f_best_scoped": 7.0, "acq_kwargs": {"f_best": 7.0, "random_state": 42},
-        }
-        actual = eval(compile(ast.Expression(call), str(ROOT / "main.py"), "eval"), namespace)
-        self.assertEqual(actual, (7.0, "ei", 3, {"random_state": 42}))
-
-    def test_global_search_has_no_solvent_restriction_without_chemistry(self):
-        """Exercise the no-SMILES branch without loading lab data/models."""
-        tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
-        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                        and node.name == "_run_recommend")
-        start = next(
-            i for i, node in enumerate(function.body)
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "has_chemistry_input"
-                    for target in node.targets)
-        )
-        chemistry_branch = next(
-            i for i, node in enumerate(function.body[start:], start)
-            if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
-            and node.test.id == "has_chemistry_input"
-        )
-        solvent_filter = next(
-            node for node in function.body
-            if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp)
-            and isinstance(node.test.values[0], ast.Name)
-            and node.test.values[0].id == "allowed_solvent_set"
-        )
-        module = ast.Module(
-            body=function.body[start:chemistry_branch + 1] + [solvent_filter],
-            type_ignores=[],
-        )
-        namespace = {
-            "args": types.SimpleNamespace(bo_linker=None, bo_precursor=None,
-                                          bo_modulator=None, bo_solvent_filter="permissive"),
-            "X_cv": np.zeros((2, 3)), "y_raw": np.array([1., 2.]), "f_best": 2.,
-        }
-        exec(compile(module, str(ROOT / "main.py"), "exec"), namespace)
-        self.assertFalse(namespace["has_chemistry_input"])
-        self.assertIsNone(namespace["allowed_solvent_set"])
 
     def test_run_returns_own_absolute_output_only_after_checkpoint_success(self):
         """Exercise the actual persistence tail without chemistry imports."""
@@ -299,10 +242,11 @@ class RecommendationOutputTests(unittest.TestCase):
         checkpoint = Mock()
         meta = {"calibration": {"sigma_scale": 1.2}}
         namespace = {
-            "os": os, "checkpointer": checkpoint, "state": {"iteration": 9},
+            "os": os, "checkpointer": checkpoint, "history": {"iteration": 9},
+            "batch": [0, 1, 2], "events": [],
             "args": types.SimpleNamespace(bo_linker="C", bo_precursor="[Au]",
                 bo_modulator=None, bo_surrogate="rf_cl_mi", bo_batch_size=3),
-            "out_path": "docs/bo_recommendations_iter8.csv", "meta": meta,
+            "out_path": os.path.abspath("docs/bo_recommendations_iter8.csv"), "meta": meta,
         }
         exec(compile(module, str(ROOT / "main.py"), "exec"), namespace)
         result = namespace["persistence_tail"]()

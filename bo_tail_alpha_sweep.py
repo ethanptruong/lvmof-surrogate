@@ -32,10 +32,12 @@ from scipy.stats import spearmanr
 from sklearn.model_selection import StratifiedKFold
 
 from bo_core import _compute_tail_weights
-from config import BO_TAIL_WEIGHT_THRESHOLD
 
 
 # ---- data + pipeline construction ---
+
+
+from config import BO_TAIL_WEIGHT_THRESHOLD, BO_TAIL_WEIGHT_ENABLED, BO_TAIL_WEIGHT_ALPHA
 
 def load_features(data_path=None):
     """Use the same loader BO simulate uses."""
@@ -162,9 +164,10 @@ def plot_results(results, alphas, save_path, surrogate_name,
                        facecolor="none", edgecolor="#c53030", lw=2.2,
                        zorder=5, label=f"best α = {alphas_arr[best_idx]}")
 
-        # Mark current default
-        ax.axvline(0.5, color="gray", ls="--", lw=0.9, alpha=0.6,
-                   label="config default (0.5)")
+        # Mark the effective serving default, including disabled weighting.
+        default_alpha = BO_TAIL_WEIGHT_ALPHA if BO_TAIL_WEIGHT_ENABLED else 0.0
+        ax.axvline(default_alpha, color="gray", ls="--", lw=0.9, alpha=0.6,
+                   label=f"serving default ({default_alpha:g})")
 
         ax.set_title(title, fontsize=11)
         ax.set_xlabel("alpha (BO_TAIL_WEIGHT_ALPHA)")
@@ -173,7 +176,7 @@ def plot_results(results, alphas, save_path, surrogate_name,
         ax.legend(loc="best", fontsize=8)
 
     fig.suptitle(
-        f"Tail-weight α sweep - surrogate={surrogate_name}, "
+        f"Tail-weight α sweep — surrogate={surrogate_name}, "
         f"threshold={BO_TAIL_WEIGHT_THRESHOLD} | "
         f"n={n_total}, tail (y≥{hit_threshold})={n_tail}",
         fontsize=12,

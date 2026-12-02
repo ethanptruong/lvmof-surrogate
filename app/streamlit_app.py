@@ -73,7 +73,10 @@ page_header(
 about_panel()
 
 dataset = dataset_summary()
-model   = model_status()
+model = model_status(st.session_state.get(
+    "rec_surrogate", st.session_state.get("status_surrogate")))
+# Keep the last chosen model after Streamlit removes another page's widget key.
+st.session_state["status_surrogate"] = model.surrogate_name
 
 # -- Recorded experiment count ---
 metric_card(
@@ -86,14 +89,8 @@ metric_card(
 st.write("")
 
 # -- Model status pill ---
-if model.tuned:
-    status_pill(
-        f"Model tuned ({model.tuned_at:%Y-%m-%d})" if model.tuned_at
-        else "Model tuned",
-        ok=True,
-    )
-else:
-    status_pill("Model not yet tuned - using default hyperparameters", ok=False)
+status_pill(model.label, ok=model.tuned)
+st.caption(model.detail)
 
 st.write("")
 st.divider()

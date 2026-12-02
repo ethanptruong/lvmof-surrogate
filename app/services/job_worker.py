@@ -147,8 +147,8 @@ def _execute(kind: str, arguments: dict):
         return ({"label": f"eval_{label}", "n_seeds": int(args.bo_eval_seeds)}
                 if kind == "evaluate" else {"label": label})
 
-    if kind in {"update", "refeaturize"}:
-        for filename in ("features.pkl", "data.pkl"):
+    if kind in {"update", "refeaturize", "retune"}:
+        for filename in ("features.pkl", "data.pkl", "feature_schema.pkl", "feature_schema.json"):
             path = PROJECT_ROOT / "checkpoints" / filename
             if path.exists():
                 path.unlink()

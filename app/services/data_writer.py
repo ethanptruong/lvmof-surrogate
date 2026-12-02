@@ -17,6 +17,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import math
+import tempfile
+import uuid
+from functools import wraps
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
@@ -49,6 +53,10 @@ REQUIRED_COLS: tuple[str, ...] = (
     "solvent_1_volume_ml",
     "total_solvent_volume_ml",
     "temperature_k",
+    "reaction_hours",
+    "equivalents",
+    "metal_over_linker_ratio",
+    "linker_conc",
     "pxrd_score",
 )
 
@@ -110,13 +118,81 @@ def _validate_row(row: dict[str, Any]) -> None:
         score_f = float(score)
     except (TypeError, ValueError) as exc:
         raise WriteError(f"pxrd_score must be a number, got {score!r}") from exc
-    if not (0 <= score_f <= 9):
-        raise WriteError(f"pxrd_score must be between 0 and 9, got {score_f}")
+    if not math.isfinite(score_f) or not score_f.is_integer() or not (0 <= score_f <= 9):
+        raise WriteError("pxrd_score must be a finite integer from zero to nine.")
+    if not str(row.get("experiment_id", "")).strip():
+        raise WriteError("experiment_id must not be blank.")
+    _validate_recipe(row)
+    try:
+        from campaign_state import canonical_target
+        canonical_target(row.get("smiles_precursor"), row.get("smiles_linker_1"), row.get("smiles_modulator"))
+    except ValueError as exc:
+        raise WriteError(f"Invalid molecular identity: {exc}") from exc
+
+
+def _validate_recipe(row):
+    for key in ("total_solvent_volume_ml", "temperature_k", "reaction_hours", "linker_conc", "metal_over_linker_ratio"):
+        if key in row and row[key] is not None:
+            try:
+                value = float(row[key])
+            except (TypeError, ValueError) as exc:
+                raise WriteError(f"{key} must be a positive finite number.") from exc
+            if not math.isfinite(value) or value <= 0:
+                raise WriteError(f"{key} must be a positive finite number.")
+    fractions = [row.get(f"solvent_{index}_fraction") for index in (1, 2, 3)]
+    if any(value is not None for value in fractions):
+        fractions = [0.0 if value is None else float(value) for value in fractions]
+        if any(not math.isfinite(value) or not 0 <= value <= 1 for value in fractions) or abs(sum(fractions) - 1.0) > 1e-6:
+            raise WriteError("Solvent fractions must be finite, nonnegative and sum to one.")
+        for index, fraction in enumerate(fractions, 1):
+            name = str(row.get(f"solvent_{index}") or "").strip()
+            if fraction > 0 and name.lower() in {"", "none", "nan", "na"}:
+                raise WriteError("Every nonzero solvent fraction requires a solvent identity.")
+    equivalents = float(row.get("equivalents", 0.0))
+    if not math.isfinite(equivalents) or equivalents < 0:
+        raise WriteError("Modulator equivalents must be finite and nonnegative.")
+    modulator = str(row.get("smiles_modulator") or "").strip().lower()
+    if modulator in {"", "nan", "none", "na"} and equivalents != 0:
+        raise WriteError("An absent modulator requires zero equivalents.")
+
+
+def _validate_identifiers(df):
+    if "experiment_id" not in df:
+        raise WriteError("The workbook lacks experiment_id.")
+    ids = df["experiment_id"].astype("string").str.strip()
+    if ids.isna().any() or (ids == "").any() or ids.duplicated().any():
+        raise WriteError("Experiment IDs must be nonblank and unique. Reconcile duplicate records explicitly.")
+
+
+def _atomic_write_frame(frame, path):
+    directory = os.path.dirname(os.path.abspath(path))
+    descriptor, temporary = tempfile.mkstemp(prefix=".experiments-", suffix=".xlsx", dir=directory)
+    os.close(descriptor)
+    try:
+        frame.to_excel(temporary, index=False)
+        with open(temporary, "rb") as stream:
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _guarded_mutation(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        from app.services.bo_runner import ComputeBusyError, compute_state_guard
+        try:
+            with compute_state_guard():
+                return function(*args, **kwargs)
+        except ComputeBusyError as exc:
+            raise WriteError(str(exc)) from exc
+    return guarded
 
 
 def _backup(src: str) -> str:
     _ensure_dir(BACKUP_DIR)
-    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ") + "_" + uuid.uuid4().hex[:8]
     name  = f"Experiments_{stamp}.xlsx"
     dst   = os.path.join(BACKUP_DIR, name)
     shutil.copy2(src, dst)
@@ -147,6 +223,7 @@ def next_experiment_id() -> str:
 
 # -- Public write API ---
 
+@_guarded_mutation
 def append_row(row: dict[str, Any]) -> WriteResult:
     """Append a single experiment row, returning a ``WriteResult``.
 
@@ -195,6 +272,7 @@ def _do_append(row: dict[str, Any]) -> WriteResult:
         if k not in new_row:
             new_row[k] = v
     df_new = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+    _validate_identifiers(df_new)
 
     # Populate Mix_* features for the appended row using the canonical wrapper.
     from data_processing import add_solvent_cosmo_features
@@ -212,7 +290,7 @@ def _do_append(row: dict[str, Any]) -> WriteResult:
         )
 
     try:
-        df_new.to_excel(DATA_FILE, index=False)
+        _atomic_write_frame(df_new, DATA_FILE)
     except PermissionError as exc:
         raise WriteError(
             "The data file is locked by another program (likely Excel). "
@@ -288,6 +366,7 @@ def _check_row_identity(
     return actual_id
 
 
+@_guarded_mutation
 def delete_row(row_index: int, *, expected_experiment_id: Any = None) -> DeleteResult:
     """Delete one row (by position) from the experiment file.
 
@@ -314,7 +393,7 @@ def _do_delete(row_index: int, expected_experiment_id: Any) -> DeleteResult:
     df_new = df.drop(index=row_index).reset_index(drop=True)
 
     try:
-        df_new.to_excel(DATA_FILE, index=False)
+        _atomic_write_frame(df_new, DATA_FILE)
     except PermissionError as exc:
         raise WriteError(
             "The data file is locked by another program (likely Excel). "
@@ -332,6 +411,7 @@ def _do_delete(row_index: int, expected_experiment_id: Any) -> DeleteResult:
     )
 
 
+@_guarded_mutation
 def update_row(
     row_index: int,
     updates: dict[str, Any],
@@ -356,8 +436,8 @@ def update_row(
             raise WriteError(
                 f"pxrd_score must be a number, got {updates['pxrd_score']!r}"
             ) from exc
-        if not (0 <= score_f <= 9):
-            raise WriteError(f"pxrd_score must be between 0 and 9, got {score_f}")
+        if not math.isfinite(score_f) or not score_f.is_integer() or not (0 <= score_f <= 9):
+            raise WriteError("pxrd_score must be a finite integer from zero to nine.")
 
     if _LOCK_AVAILABLE:
         lock = FileLock(LOCK_PATH, timeout=LOCK_TIMEOUT_S)
@@ -384,6 +464,9 @@ def _do_update(
         df.at[row_index, col] = val
         changed.append(col)
 
+    _validate_identifiers(df)
+    _validate_recipe(df.iloc[row_index].to_dict())
+
     # Recompute Mix_* solvent features so an edited solvent stays consistent
     # with its COSMO descriptors. Done before the backup/write so a featurizer
     # failure (e.g. an unknown solvent) aborts cleanly without touching disk.
@@ -399,7 +482,7 @@ def _do_update(
     backup = _backup(DATA_FILE)
 
     try:
-        df.to_excel(DATA_FILE, index=False)
+        _atomic_write_frame(df, DATA_FILE)
     except PermissionError as exc:
         raise WriteError(
             "The data file is locked by another program (likely Excel). "
@@ -523,6 +606,8 @@ def _update_recommendation_batch_unlocked(
     for entry in history:
         try:
             if int(entry.get("iteration", -1)) == iter_no:
+                if entry.get("request_id"):
+                    raise WriteError("Scored recommendations are immutable. Record executed changes with the result instead.")
                 entry["top_candidates"] = list(candidates)
                 found = True
                 break

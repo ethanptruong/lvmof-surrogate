@@ -186,6 +186,42 @@ class Predictor:
                 self.fixture("z_target.py", before, after, live)
                 self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
 
+    def test_reviewed_class_header_change_requires_complete_baseline_match(self):
+        before = "class Model(Base, Mixin):\n    def score(self, x):\n        return x + 1\n"
+        after = before.replace("Model(Base, Mixin)", "Model(Mixin, Base)")
+        live = before.replace("    def score", "    # A documentation-only difference.\n    def score")
+        result = repair.reconcile_source(live, before, after, "model.py")
+        self.assertIn("class Model(Mixin, Base):", result)
+        self.assertIn("return x + 1", result)
+
+        earlier = self.earlier_valid_changes()
+        variants = (
+            before.replace("return x + 1", "return x + 97"),
+            before + "\n    def private_method(self):\n        return 97\n",
+            before.replace("Model(Base, Mixin)", "Model(PrivateBase, Mixin)"),
+            "@private_decorator\n" + before,
+        )
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.fixture("z_target.py", before, after, variant)
+                self.assert_preflight_rejects(self.plan(*earlier, "z_target.py"))
+
+    def test_crlf_reviewed_methods_remain_methods_after_roundtrip(self):
+        before = "class Model:\n    def first(self):\n        return 1\n\n    def fit(self, x):\n        total = x + 1\n\n        return total\n"
+        after = before.replace("total = x + 1", "total = x + 2")
+        after += "\n    def predict(self, x):\n        result = x * 3\n\n        return result\n"
+        after = after.replace("\n", "\r\n")
+        for live in (before, before.replace("\n", "\r\n")):
+            with self.subTest(crlf_live="\r\n" in live):
+                public_result = repair.reconcile_source(live, before, after, "model.py")
+                result = repair.reconcile_source(before, live, public_result, "model.py")
+                namespace = {}
+                exec(compile(result, "model.py", "exec"), namespace)
+                model = namespace["Model"]()
+                self.assertEqual(model.first(), 1)
+                self.assertEqual(model.fit(2), 4)
+                self.assertEqual(model.predict(2), 6)
+
     def test_syntax_failure_and_new_file_collision_fail_before_writes(self):
         earlier = self.earlier_valid_changes()
         before = "def score():\n    return 1\n"
