@@ -295,6 +295,75 @@ class IdleProfileTests(unittest.TestCase):
                    "supervised_run_id": "PRIVATE", "runtime_receipts": {"owner": "PRIVATE"}}
         self.assertNotIn("PRIVATE", json.dumps(deploy.sanitize_smoke(private, [])))
 
+    def test_lifecycle_explicitly_starts_updated_owned_clone_before_health_checks(self):
+        started_at = deploy.datetime.fromisoformat("2026-12-03T12:00:00+00:00").timestamp()
+        state = {"owner": "a" * 16, "production_id": "production", "production_volume": "prod-volume",
+                 "smoke_machine": "clone", "smoke_volume": "clone-volume", "candidate_image": "candidate",
+                 "lifecycle_run_id": "b" * 32, "lifecycle_started_at": started_at,
+                 "lifecycle_job_directory": "/data/checkpoints/repair-smoke-jobs/synthetic-run2"}
+        config = {"image": "candidate", "guest": deploy.IDLE_GUEST.copy(),
+                  "mounts": [{"path": "/data", "volume": "clone-volume"}],
+                  "metadata": {deploy.OWNER_KEY: state["owner"]}, "init": {},
+                  "env": {"COMPASS_REPAIR_SMOKE": state["owner"],
+                          "COMPASS_JOB_DIR": state["lifecycle_job_directory"]}}
+        stopped = {"id": "clone", "state": "stopped", "instance_id": "old-instance", "config": config,
+                   "events": [{"request": {"exit_event": {"exited_at": "2026-12-03T12:05:00Z", "signal": -1}}}]}
+        second_stop = {**stopped, "events": [{"request": {"exit_event": {
+            "exited_at": "2026-12-03T12:09:00Z", "signal": -1}}}]}
+        proof = {"supervised_no_browser_sessions": True, "supervised_web_health": True,
+                 "supervised_run_identity_verified": True, "detached_worker_outlived_idle_timeout": True,
+                 "supervised_runtime_samples": 30, "recommendation_seconds": 300,
+                 "exported_csv_path": "/data/synthetic.csv", "exported_csv_sha256": "d" * 64}
+        identity = {"sha256": "e" * 64, "rows": 775}
+        probe = {
+            "capabilities": {"streamlit_version": "1.58.0", "server_backend": "starlette",
+                "javascript_html": True, "route_factory": True, "session_states": True, "supported": True},
+            "current": {"run_id": "c" * 32, "started_at": started_at + 360,
+                "server_pid": 20, "supervisor_pid": 1, "idle_timeout_seconds": 120},
+            "session_state": {"run_id": "c" * 32, "pid": 20, "ready": True, "connected": False},
+            "previous_exit": {"run_id": state["lifecycle_run_id"], "reason": "idle", "exit_code": 0,
+                "server_exit_code": 0, "signal": None, "idle_timeout_seconds": 120,
+                "started_at": started_at, "stopped_at": started_at + 300},
+            "artifact_sha256": proof["exported_csv_sha256"],
+        }
+        order = []
+        def request(method, path, body=None):
+            self.assertEqual(method, "POST")
+            if path == "/machines/clone":
+                order.append("update")
+                self.assertEqual(body["current_version"], stopped["instance_id"])
+                self.assertIs(body["skip_launch"], True)
+                self.assertIs(body["skip_service_registration"], True)
+                self.assertEqual(body["config"], deploy.stage_runtime_config(state, stopped, default_job_directory=True))
+                self.assertNotIn("COMPASS_JOB_DIR", body["config"]["env"])
+            elif path == "/machines/clone/start":
+                self.assertEqual(order, ["update"])
+                self.assertIsNone(body)
+                order.append("start")
+            else:
+                self.fail("unexpected machine operation")
+            return {}
+        def health(machine_id, manifest):
+            self.assertEqual(machine_id, "clone")
+            self.assertEqual(order, ["update", "start"])
+            order.append("health")
+        with patch.object(deploy, "wait_for", side_effect=[stopped, second_stop]) as wait, \
+                patch.object(deploy, "api", side_effect=request) as api, \
+                patch.object(deploy, "wait_health", side_effect=health), \
+                patch.object(deploy, "ssh", side_effect=[identity, probe]) as ssh, \
+                patch.object(deploy, "save_state"), patch.object(deploy, "emit") as emit:
+            deploy.finish_staging_lifecycle(state, {"files": []}, proof, identity)
+        self.assertEqual(order, ["update", "start", "health"])
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(wait.call_count, 2)
+        self.assertTrue(all(call.kwargs["seconds"] == 300 for call in wait.call_args_list))
+        self.assertEqual(ssh.call_args_list[0].args[1], deploy.remote_input_identity)
+        self.assertEqual(ssh.call_args_list[1].args[1], deploy.remote_idle_runtime)
+        self.assertEqual(ssh.call_args_list[1].args[2]["previous_job_dir"], state["lifecycle_job_directory"])
+        self.assertIs(state["lifecycle_verified"], True)
+        self.assertEqual(emit.call_args.args[0], "staging_lifecycle_verified")
+        self.assertIs(emit.call_args.kwargs["default_job_directory_idle_stop"], True)
+
     @contextmanager
     def fence_fixture(self):
         contract = deploy.deployment_fence_contract()

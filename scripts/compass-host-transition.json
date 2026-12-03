@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "enabled": true,
+  "app": "mof-compass",
+  "region": "sjc",
+  "source_machine_id": "78410e9cee7928",
+  "source_volume_id": "vol_491x968wyd7y8k5r",
+  "source_image": "registry.fly.io/mof-compass@sha256:f5d0bfb205ec4e1ad52973b5656c626e4bfe3ddbb1b7c5a4106de941f6869fc7",
+  "production_profile": "performance-4gb-idle-v1",
+  "capacity_evidence": {
+    "workflow_run_id": 47190401759,
+    "commit_sha": "9a406d7b3d02ba25d9f91e6145e0649433b9432a",
+    "category": "capacity_memory"
+  }
+}

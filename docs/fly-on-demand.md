@@ -1,8 +1,8 @@
 # On-demand Fly deployment
 
 The reviewed deployment profile uses one `performance-1x` Machine with 4096 MiB
-of RAM in San Jose. The existing persistent volume holds data, checkpoints, and
-recommendation exports.
+of RAM in San Jose. The persistent data volume holds experiments, checkpoints,
+and recommendation exports.
 
 ## Normal use
 
@@ -58,6 +58,39 @@ volume. They contain operational state rather than experiment contents. A
 stale or unreadable session monitor or work record prevents an unproven idle
 shutdown. Review the operational receipt and logs if shutdown does not occur.
 
+## Host transition after a capacity error
+
+The December 3 resource diagnostic confirmed a memory-capacity rejection on
+the original host. The reviewed transition driver is separate from the ordinary
+deployment path. Its exact source Machine, source volume, immutable image, and
+capacity evidence are pinned in `scripts/compass-host-transition.json`.
+
+The transition runs fresh scientific and idle validation before changing live
+routing. Private proof is saved under
+`checkpoints/deployments/<owner>/validated.json` on the original volume. The
+driver then blocks new jobs and data edits, verifies no active work, removes
+the original Machine from routing, and stops it. It forks the original volume
+onto another host sized for the reviewed CPU and memory profile. The disposable
+validation volume is never promoted.
+
+Before starting the application, a private check compares every copied file's
+bytes, paths, ownership, permissions, and symbolic links. The destination stays
+outside public routing through source, input, health, and supervisor checks.
+The serving handoff starts with the destination stopped and ready for autostart.
+Prepared and verified transition records accompany the validation receipt.
+
+The original Machine and volume are retained, stopped and outside request
+routing. They are a point-in-time rollback copy, not a synchronized replica.
+After public handoff begins, the driver refuses automatic rollback to this old
+copy because new experiments or results might already exist on the destination.
+Retained volumes and stopped root filesystems still incur storage charges.
+
+While the transition manifest is enabled, the ordinary deployment workflow
+skips its live steps. The transition workflow owns the full validation and
+deployment path. The driver is pinned to the original source and fails closed
+on a repeated transition after successful handoff. Later releases require a
+reviewed manifest for the new serving Machine and volume.
+
 Check the Machine state through the Fly dashboard or Machines API after the
 idle interval. Requesting the application itself wakes a stopped Machine.
 Compute billing stops while the Machine is stopped. Root filesystem, volume,
@@ -68,6 +101,8 @@ snapshot, and any other retained resource charges follow Fly's pricing.
 - [Fly autostop and autostart](https://docs.fly.io/reference/fly-proxy-autostop-autostart)
 - [Fly restart policy](https://docs.fly.io/machines/guides-examples/machine-restart-policy)
 - [Fly resource pricing](https://docs.fly.io/about/pricing)
+- [Fly volume forks](https://docs.fly.io/volumes/volume-manage)
+- [Confirmed capacity diagnostic](https://github.com/ethanptruong/lvmof-surrogate/actions/runs/47190401759)
 
 Configuration and behavior reviewed on December 3, 2026. Deployment receipts
 and live verification establish whether a particular release is active.

@@ -1,0 +1,77 @@
+name: Validate and transition COMPASS to reviewed host capacity
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/migrate_compass_host.py
+      - scripts/compass-host-transition.json
+      - tests/test_compass_host_transition.py
+      - .github/workflows/transition-compass-host.yml
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: Run the exact enabled and diagnosed host transition
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+
+jobs:
+  transition:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130' && (github.event_name == 'push' || inputs.execute)
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        timeout-minutes: 2
+        with:
+          python-version: '3.12'
+      - name: Verify source, idle, private proof and transition guards without credentials
+        timeout-minutes: 3
+        run: |
+          python3 scripts/deploy_compass.py --self-test
+          python3 -m unittest discover -s tests -p test_public_repair_transform.py
+          python3 -m unittest discover -s tests -p test_deploy_default_smoke.py
+          python3 -m unittest discover -s tests -p test_deploy_idle_profile.py
+          python3 -m unittest discover -s tests -p test_deploy_validation_receipt.py
+          python3 -m unittest discover -s tests -p test_compass_host_transition.py
+      - name: Verify idle runtime and browser behavior on deployed Streamlit version
+        timeout-minutes: 8
+        run: |
+          python3 -m venv "$RUNNER_TEMP/compass-ui-test-venv"
+          COMPASS_UI_PYTHON="$RUNNER_TEMP/compass-ui-test-venv/bin/python"
+          "$COMPASS_UI_PYTHON" -m pip install --disable-pip-version-check streamlit==1.58.0 filelock playwright
+          "$COMPASS_UI_PYTHON" -m playwright install --with-deps chromium
+          export COMPASS_BROWSER_TEST_PYTHON="$COMPASS_UI_PYTHON"
+          export COMPASS_REQUIRE_BROWSER_TESTS=1
+          "$COMPASS_UI_PYTHON" -m unittest discover -s tests -p test_idle_supervisor.py
+          "$COMPASS_UI_PYTHON" -m unittest discover -s tests -p test_idle_browser.py
+      - name: Install flyctl
+        timeout-minutes: 2
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Validate fresh proof and run the enabled exact host transition
+        timeout-minutes: 56
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/migrate_compass_host.py --run
+      - name: Recover only before public handoff and retain both durable volumes
+        if: always()
+        timeout-minutes: 5
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/migrate_compass_host.py --cleanup

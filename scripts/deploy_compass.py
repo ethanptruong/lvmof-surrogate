@@ -352,6 +352,179 @@ def remote_deployment_fence(request):
             raise ValueError("deployment_fence_not_enforced")
 
 
+def remote_validation_receipt(request):
+    """Validate and atomically retain private proof; return no scientific data."""
+    import hashlib
+    import json
+    import math
+    import os
+    import re
+    import secrets
+    import stat
+
+    limit = 262144
+    def require(condition, code="invalid_validation_receipt"):
+        if not condition:
+            raise ValueError(code)
+    def exact(value, keys):
+        require(isinstance(value, dict) and set(value) == set(keys))
+    def digest(value):
+        require(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None)
+    def number(value):
+        require(type(value) in (int, float) and math.isfinite(value))
+
+    action = request.get("action")
+    require(action in {"validate", "write"})
+    exact(request, {"action", "owner", "receipt"} | ({"receipt_sha256"} if action == "write" else set()))
+    owner, receipt = request["owner"], request["receipt"]
+    payload = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    require(len(payload) <= limit, "validation_receipt_too_large")
+    require(isinstance(owner, str) and re.fullmatch(r"[a-f0-9]{16}", owner) is not None)
+    exact(receipt, {"schema_version", "owner", "source_commit", "source_run", "validated_at",
+        "production_profile", "baseline_image", "candidate_image", "repair_id", "source_files", "runtime",
+        "original_volume_id", "staging_volume_id", "original_config_sha256", "input_identity",
+        "default_policy", "smoke_runs", "lifecycle"})
+    require(type(receipt["schema_version"]) is int and receipt["schema_version"] == 1)
+    require(receipt["owner"] == owner)
+    require(isinstance(receipt["source_run"], str) and re.fullmatch(r"[0-9]{1,20}-[0-9]{1,4}", receipt["source_run"]) is not None)
+    require(hashlib.sha256(receipt["source_run"].encode()).hexdigest()[:16] == owner, "validation_receipt_owner_mismatch")
+    require(isinstance(receipt["source_commit"], str) and re.fullmatch(r"[a-f0-9]{40}", receipt["source_commit"]) is not None)
+    number(receipt["validated_at"])
+    require(receipt["validated_at"] >= 1577836800)
+    require(receipt["production_profile"] == "performance-4gb-idle-v1")
+    for name in ("baseline_image", "candidate_image"):
+        require(isinstance(receipt[name], str) and re.fullmatch(r"registry\.fly\.io/mof-compass@sha256:[a-f0-9]{64}", receipt[name]) is not None)
+    for name in ("repair_id", "original_config_sha256"):
+        digest(receipt[name])
+    for name in ("original_volume_id", "staging_volume_id"):
+        require(isinstance(receipt[name], str) and re.fullmatch(r"vol_[a-z0-9]{8,40}", receipt[name]) is not None)
+    require(receipt["original_volume_id"] != receipt["staging_volume_id"])
+    files, paths = receipt["source_files"], set()
+    require(isinstance(files, list) and 1 <= len(files) <= 512)
+    for row in files:
+        exact(row, {"path", "before_sha256", "after_sha256"})
+        path = row["path"]
+        require(isinstance(path, str) and len(path) <= 240 and re.fullmatch(r"[A-Za-z0-9_./-]+", path) is not None
+                and not path.startswith("/") and all(part not in {"", ".", ".."} for part in path.split("/")) and path not in paths)
+        paths.add(path)
+        if row["before_sha256"] is not None:
+            digest(row["before_sha256"])
+        digest(row["after_sha256"])
+    entrypoint = next((row for row in files if row["path"] == "docker-entrypoint.sh"), None)
+    require(entrypoint is not None and entrypoint["before_sha256"] is not None)
+    exact(receipt["runtime"], {"streamlit_version", "installed_entrypoint_before_sha256", "installed_entrypoint_after_sha256"})
+    require(receipt["runtime"] == {"streamlit_version": "1.58.0",
+        "installed_entrypoint_before_sha256": entrypoint["before_sha256"],
+        "installed_entrypoint_after_sha256": entrypoint["after_sha256"]})
+    identity = receipt["input_identity"]
+    exact(identity, {"sha256", "rows"}); digest(identity["sha256"])
+    require(type(identity["rows"]) is int and identity["rows"] == 775)
+    policy = receipt["default_policy"]
+    exact(policy, {"surrogate", "acquisition", "batch_strategy", "batch_size", "diversity_lambda",
+        "acquisition_representation", "interactive_spread_calibration", "score_weight_policy", "lfbo_policy"})
+    require(policy["surrogate"] == "rf_mi" and policy["acquisition"] == "lfbo"
+        and policy["batch_strategy"] == "diverse_greedy" and type(policy["batch_size"]) is int and policy["batch_size"] == 3
+        and type(policy["diversity_lambda"]) is float and policy["diversity_lambda"] == 0.3
+        and policy["acquisition_representation"] == "surrogate" and policy["interactive_spread_calibration"] is False)
+    weights, lfbo = policy["score_weight_policy"], policy["lfbo_policy"]
+    exact(weights, {"enabled", "effective_alpha", "configured_alpha", "threshold", "min_frequency"})
+    require(weights["enabled"] is False and type(weights["effective_alpha"]) in (int, float) and weights["effective_alpha"] == 0)
+    for key in ("configured_alpha", "threshold", "min_frequency"):
+        number(weights[key])
+    exact(lfbo, {"gamma", "adaptive_gamma", "zero_utility_policy"})
+    require(type(lfbo["gamma"]) is float and lfbo["gamma"] == 0.15 and lfbo["adaptive_gamma"] is False and lfbo["zero_utility_policy"] == "equal_priority")
+    digests = {"raw_input_sha256_start", "raw_input_sha256_end", "request_sha256", "effective_settings_sha256",
+        "candidate_pool_sha256", "exported_scientific_sha256", "exported_csv_sha256", "campaign_start_sha256", "analysis_receipt_sha256"}
+    counts = {"candidate_pool_rows", "analysis_source_records", "analysis_eligible_records", "analysis_excluded_records", "analysis_scored_records"}
+    runs = receipt["smoke_runs"]
+    require(isinstance(runs, list) and len(runs) == 2)
+    for index, run in enumerate(runs, 1):
+        exact(run, digests | counts | {"run_index", "recommendation_seconds", "worker_exit_code", "oom_kill_count",
+            "actual_acquisition_route", "full_classifier_path", "final_acquisition", "fallback_triggered"})
+        require(type(run["run_index"]) is int and run["run_index"] == index)
+        for key in digests:
+            digest(run[key])
+        require(run["raw_input_sha256_start"] == run["raw_input_sha256_end"] == identity["sha256"])
+        for key in counts:
+            require(type(run[key]) is int and 0 <= run[key] <= 100000000)
+        require(run["candidate_pool_rows"] > 0 and run["analysis_source_records"] == identity["rows"]
+            and run["analysis_eligible_records"] + run["analysis_excluded_records"] == identity["rows"]
+            and run["analysis_scored_records"] == run["analysis_eligible_records"])
+        number(run["recommendation_seconds"]); require(run["recommendation_seconds"] > 0)
+        require(all(type(run[key]) is int and run[key] == 0 for key in ("worker_exit_code", "oom_kill_count")))
+        require(run["final_acquisition"] == "lfbo" and run["fallback_triggered"] is False)
+        require((run["actual_acquisition_route"] == "classifier" and run["full_classifier_path"] is True)
+            or (run["actual_acquisition_route"] == "equal_priority" and run["full_classifier_path"] is False))
+    for key in ("request_sha256", "effective_settings_sha256", "candidate_pool_sha256", "exported_scientific_sha256", "campaign_start_sha256"):
+        require(runs[0][key] == runs[1][key])
+    lifecycle = receipt["lifecycle"]
+    proof_flags = {"detached_worker_outlived_idle_timeout", "no_browser_sessions", "clean_idle_exit", "restart_web_health",
+        "original_input_preserved", "exported_result_preserved", "default_job_directory_idle_stop"}
+    exact(lifecycle, proof_flags | {"final_machine_state", "idle_timeout_seconds", "supervised_run_id", "restart_run_id",
+        "supervised_started_at", "restart_started_at"})
+    require(all(lifecycle[key] is True for key in proof_flags) and lifecycle["final_machine_state"] == "stopped")
+    require(type(lifecycle["idle_timeout_seconds"]) is int and lifecycle["idle_timeout_seconds"] == 120)
+    for key in ("supervised_run_id", "restart_run_id"):
+        require(isinstance(lifecycle[key], str) and re.fullmatch(r"[a-f0-9]{32}", lifecycle[key]) is not None)
+    require(lifecycle["supervised_run_id"] != lifecycle["restart_run_id"])
+    for key in ("supervised_started_at", "restart_started_at"):
+        number(lifecycle[key])
+    require(1577836800 <= lifecycle["supervised_started_at"] < lifecycle["restart_started_at"] <= receipt["validated_at"]
+        and runs[1]["recommendation_seconds"] > lifecycle["idle_timeout_seconds"])
+    identity_digest = hashlib.sha256(payload).hexdigest()
+    if action == "validate":
+        return {"receipt_sha256": identity_digest}
+    digest(request["receipt_sha256"])
+    require(request["receipt_sha256"] == identity_digest, "validation_receipt_identity_mismatch")
+
+    # Descriptor-relative opens prevent symlink replacement along the path.
+    descriptors, temporary = [], None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        directory = os.open("/data", flags); descriptors.append(directory)
+        for part in ("checkpoints", "deployments", owner):
+            if part != "checkpoints":
+                try: os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError: pass
+            directory = os.open(part, flags, dir_fd=directory); descriptors.append(directory)
+            info = os.fstat(directory)
+            require(stat.S_ISDIR(info.st_mode), "unsafe_validation_receipt_directory")
+            if part != "checkpoints":
+                require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "unsafe_validation_receipt_directory")
+        def read_existing():
+            descriptor = os.open("validated.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(descriptor, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= limit, "unsafe_validation_receipt_file")
+                return handle.read(limit + 1)
+        try:
+            existing = read_existing()
+        except FileNotFoundError:
+            temporary = ".validated-" + secrets.token_hex(12) + ".tmp"
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            with os.fdopen(descriptor, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(payload); handle.flush(); os.fsync(handle.fileno())
+            try:
+                # Atomic publication without replacing an existing receipt.
+                os.link(temporary, "validated.json", src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            os.unlink(temporary, dir_fd=directory); temporary = None
+            os.fsync(directory)
+            existing = read_existing()
+        require(existing == payload and hashlib.sha256(existing).hexdigest() == identity_digest,
+                "validation_receipt_identity_mismatch")
+        return {"saved": True, "receipt_sha256": identity_digest}
+    finally:
+        if temporary is not None and descriptors:
+            try: os.unlink(temporary, dir_fd=descriptors[-1])
+            except FileNotFoundError: pass
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
 def remote_input_identity(request):
     """Read a stable active-workbook identity; returned digests remain private."""
     import ast
@@ -747,7 +920,7 @@ def remote_smoke(request):
                 or matrix_rows != [scored]
                 or not isinstance(precision, dict) or precision.get("source_records_modified") is not False):
             raise ValueError("analysis_receipt_unproven")
-        result.update(analysis_receipt_verified=True, analysis_source_records=source,
+        result.update(analysis_receipt_sha256=digest, analysis_receipt_verified=True, analysis_source_records=source,
             analysis_eligible_records=eligible, analysis_excluded_records=excluded,
             analysis_scored_records=scored)
         for source_key, report_key in (("rows_reconciled", "analysis_fraction_rows_derived"),
@@ -1836,6 +2009,7 @@ def build_candidate(plan, image_ref, state, live_probe):
     if image_ref.get("registry") != "registry.fly.io" or image_ref.get("repository") != APP or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
         raise RepairError("invalid_live_image_digest")
     base = "registry.fly.io/" + APP + "@" + digest
+    state["baseline_image"] = base
     tag = "registry.fly.io/" + APP + ":repair-" + state["owner"]
     repaired, repair_id = public_repair_inputs(plan)
     capture(["flyctl", "auth", "docker"], timeout=60)
@@ -1853,6 +2027,9 @@ def build_candidate(plan, image_ref, state, live_probe):
             raise RepairError("runtime_entrypoint_mismatch")
     if base_probe.get("repair_id") == repair_id and live_probe.get("repair_id") == repair_id:
         manifest = {"repair_id": repair_id, "files": [{"path": name, "before_sha256": value, "after_sha256": value} for name, value in base_probe["hashes"].items()]}
+        state["candidate_image"] = base
+        state["runtime_manifest"] = manifest
+        save_state(state)
         return base, manifest, True
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="compass-build-") as directory:
         context = Path(directory)
@@ -1972,6 +2149,7 @@ def start_staging_runtime(state, manifest):
     current = api("GET", "/machines/" + machine_id)
     updated = stage_runtime_config(state, current)
     state["lifecycle_job_directory"] = updated["env"]["COMPASS_JOB_DIR"]
+    state["validated_streamlit_version"] = capabilities["streamlit_version"]
     save_state(state)
     api("POST", "/machines/" + machine_id,
         {"config": updated, "current_version": current["instance_id"], "skip_service_registration": True})
@@ -2077,7 +2255,11 @@ def finish_staging_lifecycle(state, manifest, smoke, input_identity):
     # including stale historical job records and any admission barriers.
     updated = stage_runtime_config(state, stopped, default_job_directory=True)
     api("POST", "/machines/" + machine_id,
-        {"config": updated, "current_version": stopped["instance_id"], "skip_service_registration": True})
+        {"config": updated, "current_version": stopped["instance_id"],
+         "skip_service_registration": True, "skip_launch": True})
+    # A stopped clone remained stopped after a successful config update in the
+    # live lifecycle validation. Make the intended second boot explicit.
+    api("POST", "/machines/" + machine_id + "/start")
     wait_health(machine_id, manifest)
     if input_identity is not None:
         require_input_identity(ssh(machine_id, remote_input_identity, {}, timeout=60),
@@ -2097,11 +2279,81 @@ def finish_staging_lifecycle(state, manifest, smoke, input_identity):
                        lambda value: value.get("state") == "stopped", seconds=STAGED_IDLE_TIMEOUT_SECONDS + 180)
     require_clean_machine_stop(stopped, not_before=probe["current"]["started_at"])
     state["lifecycle_verified"] = True
+    state["lifecycle_proof"] = {
+        "detached_worker_outlived_idle_timeout": True, "no_browser_sessions": True,
+        "clean_idle_exit": True, "restart_web_health": True, "original_input_preserved": True,
+        "exported_result_preserved": True, "default_job_directory_idle_stop": True,
+        "final_machine_state": "stopped", "idle_timeout_seconds": STAGED_IDLE_TIMEOUT_SECONDS,
+        "supervised_run_id": state["lifecycle_run_id"], "restart_run_id": probe["current"]["run_id"],
+        "supervised_started_at": state["lifecycle_started_at"], "restart_started_at": probe["current"]["started_at"],
+    }
     save_state(state)
     emit("staging_lifecycle_verified", detached_worker_outlived_idle_timeout=True,
          no_browser_sessions=True, clean_idle_exit=True, restart_web_health=True,
          original_input_preserved=True, exported_result_preserved=True,
          default_job_directory_idle_stop=True, final_machine_state="stopped")
+
+
+def validation_receipt(state, plan, manifest, input_identity):
+    """Build proof only after the existing scientific and lifecycle gates pass."""
+    if production_profile(plan) != IDLE_PRODUCTION_PROFILE or state.get("lifecycle_verified") is not True:
+        raise RepairError("validation_receipt_gates_unproven")
+    runs = state.get("smoke_runs")
+    if not isinstance(runs, list) or len(runs) != 2:
+        raise RepairError("validation_receipt_gates_unproven")
+    require_input_identity(input_identity, expected_rows=775)
+    for index, smoke in enumerate(runs):
+        require_smoke_contract(smoke, use_current_defaults=True)
+        require_smoke_identity(smoke, input_identity, previous=runs[index - 1] if index else None)
+    require_supervised_smoke(runs[-1])
+    if runs[0].get("current_default_policy") != runs[1].get("current_default_policy"):
+        raise RepairError("validation_receipt_policy_changed")
+    keys = {"raw_input_sha256_start", "raw_input_sha256_end", "request_sha256", "effective_settings_sha256",
+        "candidate_pool_sha256", "exported_scientific_sha256", "exported_csv_sha256", "campaign_start_sha256",
+        "analysis_receipt_sha256", "candidate_pool_rows", "analysis_source_records", "analysis_eligible_records",
+        "analysis_excluded_records", "analysis_scored_records", "recommendation_seconds", "worker_exit_code",
+        "oom_kill_count", "actual_acquisition_route", "full_classifier_path", "final_acquisition", "fallback_triggered"}
+    entrypoint = next((row for row in manifest["files"] if row["path"] == "docker-entrypoint.sh"), {})
+    receipt = {
+        "schema_version": 1, "owner": state["owner"], "source_commit": os.environ.get("GITHUB_SHA"),
+        "source_run": os.environ.get("GITHUB_RUN_ID", "") + "-" + os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+        "validated_at": time.time(), "production_profile": IDLE_PRODUCTION_PROFILE,
+        "baseline_image": state.get("baseline_image"), "candidate_image": state["candidate_image"],
+        "repair_id": manifest["repair_id"], "source_files": copy.deepcopy(manifest["files"]),
+        "runtime": {"streamlit_version": state.get("validated_streamlit_version"),
+            "installed_entrypoint_before_sha256": entrypoint.get("before_sha256"),
+            "installed_entrypoint_after_sha256": entrypoint.get("after_sha256")},
+        "original_volume_id": state["production_volume"], "staging_volume_id": state["smoke_volume"],
+        "original_config_sha256": hashlib.sha256(json.dumps(state["original_config"], sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode()).hexdigest(),
+        "input_identity": copy.deepcopy(input_identity), "default_policy": copy.deepcopy(runs[-1]["current_default_policy"]),
+        "smoke_runs": [{"run_index": index, **{key: smoke.get(key) for key in keys}} for index, smoke in enumerate(runs, 1)],
+        "lifecycle": copy.deepcopy(state.get("lifecycle_proof")),
+    }
+    remote_validation_receipt({"action": "validate", "owner": state["owner"], "receipt": receipt})
+    return receipt
+
+
+def persist_validation_receipt(state, plan, manifest, input_identity):
+    receipt = validation_receipt(state, plan, manifest, input_identity)
+    digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    result = ssh(state["production_id"], remote_validation_receipt, {
+        "action": "write", "owner": state["owner"], "receipt": receipt, "receipt_sha256": digest,
+    }, timeout=60)
+    if not isinstance(result, dict) or result.get("saved") is not True or result.get("receipt_sha256") != digest:
+        raise RepairError("validation_receipt_write_unverified")
+    state["validation_receipt_sha256"] = digest
+    save_state(state)
+    emit("validation_receipt_saved", validation_receipt_saved=True)
+    return receipt
+
+
+def validate_candidate_only(plan):
+    """Run the exact reviewed idle plan and return private proof, without promotion."""
+    if (plan != load_manifest(ROOT / "scripts/compass-repair.json") or plan.get("enabled") is not True
+            or production_profile(plan) != IDLE_PRODUCTION_PROFILE):
+        raise RepairError("validation_only_plan_unreviewed")
+    return deploy(plan, smoke_only=True)
 
 
 def get_lease(machine_id):
@@ -2539,7 +2791,7 @@ def deploy(plan, *, smoke_only=False):
         if profile is not None:
             STAGE = "verify_staging_idle_lifecycle"
             finish_staging_lifecycle(state, manifest, smoke_runs[-1], input_identity)
-        if smoke_only:
+        if smoke_only and profile is None:
             emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=smoke["full_classifier_path"],
                  actual_acquisition_route=smoke["actual_acquisition_route"], source_files=len(paths),
                  completed_requests=len(smoke_runs), repeat_identity_verified=smoke.get("repeat_identity_verified", False))
@@ -2555,12 +2807,25 @@ def deploy(plan, *, smoke_only=False):
             if checked.get("original_identity_verified") is not True: raise RepairError("original_job_changed")
         else:
             require_idle_production(preflight)
-        if source_state(preflight, manifest) != "before": raise RepairError("production_changed")
+        if source_state(preflight, manifest) != ("after" if already_applied else "before"):
+            raise RepairError("production_changed")
         if input_identity is not None:
             require_input_identity(ssh(production["id"], remote_input_identity, {}, timeout=60),
                                    expected_rows=expected_rows, expected=input_identity)
         required = int(sum(run.get("scratch_bytes_used_peak", 0) for run in smoke_runs) * 1.2) + 256 * 1024 * 1024
         if not preflight.get("scratch_disk_backed") or preflight["scratch_available_bytes"] < required: raise RepairError("insufficient_production_scratch")
+        if profile is not None:
+            STAGE = "retain_private_validation_receipt"
+            receipt = persist_validation_receipt(state, plan, manifest, input_identity)
+            STAGE = "predeployment_snapshot"
+        if smoke_only:
+            emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=smoke["full_classifier_path"],
+                 actual_acquisition_route=smoke["actual_acquisition_route"], source_files=len(paths),
+                 completed_requests=len(smoke_runs), repeat_identity_verified=smoke.get("repeat_identity_verified", False))
+            # This return stays private to a calling driver. The CLI discards
+            # it; public logs contain only the verified boolean above.
+            return {"production_id": production["id"], "owner": owner,
+                    "receipt_sha256": state["validation_receipt_sha256"], "receipt": receipt}
         fresh_snapshot(volume_id)
         STAGE = "update_production"
         lease = api("POST", "/machines/" + production["id"] + "/lease", {"ttl": 600, "description": "Reviewed COMPASS repair"})
@@ -3083,7 +3348,7 @@ def self_test():
             self.assertFalse(any(method == "DELETE" for method, _ in calls))
 
         def test_remote_functions_are_self_contained_syntax(self):
-            for function in (remote_probe, remote_input_identity, remote_idle_runtime, remote_deployment_fence, remote_smoke, remote_restart, remote_watch_restart):
+            for function in (remote_probe, remote_input_identity, remote_idle_runtime, remote_deployment_fence, remote_validation_receipt, remote_smoke, remote_restart, remote_watch_restart):
                 compile(inspect.getsource(function), "<remote-helper>", "exec")
 
         def test_cleanup_waits_for_volume_detachment(self):
