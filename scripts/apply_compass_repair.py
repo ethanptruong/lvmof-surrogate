@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import difflib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,14 @@ PUNCTUATION = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2018": "'", "\u201
 PURE_PRINT_CALLS = {"len", "str", "int", "float", "round", "sum", "min", "max", "sorted", "repr", "format", "type", "isinstance"}
 PURE_PRINT_METHODS = {"to_string", "head", "tail", "item", "tolist", "round", "upper", "lower", "join", "strip", "keys", "values", "items", "get", "mean", "min", "max", "sum", "std", "median", "isfinite", "isnan", "percentile", "nanmean", "nanmedian"}
 DEPLOYMENT_FILES = {"docker-entrypoint.sh", "fly.toml"}
+BUILD_MARKER = "COMPASS_REPAIR_BUILD_V1 "
+FAILURE_CODES = {
+    "ambiguous_or_missing_public_scope", "changed_private_scope", "ambiguous_public_change",
+    "changed_class_contract", "new_public_scope_collision", "overlapping_public_changes",
+    "unsafe_source_path", "source_symlink_rejected", "unsupported_plan", "invalid_changed_paths",
+    "changed_private_deployment_file", "unsupported_deployment_comment_context",
+    "invalid_entrypoint_syntax", "new_public_file_collision",
+}
 
 
 def diagnostic_print(node):
@@ -224,6 +234,44 @@ def safe_path(root: Path, name: str):
     return current
 
 
+def reconcile_deployment_source(live: str, baseline: str, repaired: str, name: str) -> str:
+    """Preserve live comments while changing only reviewed deployment hunks.
+
+    Public sanitization replaced typographic punctuation in full-line comments.
+    Admit precisely that difference. Executable/configuration lines, shebangs,
+    comment text, line counts, and line endings still require an exact match.
+    """
+    actual_lines, baseline_lines, updated_lines = (value.splitlines(keepends=True)
+                                                  for value in (live, baseline, repaired))
+    if name not in DEPLOYMENT_FILES or len(actual_lines) != len(baseline_lines):
+        raise ValueError("changed_private_deployment_file")
+    for actual, before in zip(actual_lines, baseline_lines):
+        if actual == before:
+            continue
+        comment = before.lstrip(" \t")
+        if (not comment.startswith("#") or comment.startswith("#!")
+                or actual.translate(PUNCTUATION) != before):
+            raise ValueError("changed_private_deployment_file")
+    if live != baseline:
+        # Do not treat text inside a heredoc or multiline string as comments.
+        # Single-line code is already byte-identical; this lexical check is
+        # an additional boundary on the narrow comment-punctuation exception.
+        executable = "".join(line for line in baseline_lines if not line.lstrip(" \t").startswith("#"))
+        if "<<" in executable or "'''" in executable or '\"\"\"' in executable:
+            raise ValueError("unsupported_deployment_comment_context")
+        if name == "docker-entrypoint.sh":
+            if shlex.split(live, comments=True) != shlex.split(baseline, comments=True):
+                raise ValueError("unsupported_deployment_comment_context")
+        elif tomllib.loads(live) != tomllib.loads(baseline):
+            raise ValueError("unsupported_deployment_comment_context")
+    result = []
+    for action, before_start, before_end, after_start, after_end in difflib.SequenceMatcher(
+            a=baseline_lines, b=updated_lines, autojunk=False).get_opcodes():
+        result.extend(actual_lines[before_start:before_end] if action == "equal"
+                      else updated_lines[after_start:after_end])
+    return "".join(result)
+
+
 def apply_public_repair(root: Path, baseline_root: Path, repaired_root: Path, plan: dict):
     if plan.get("schema_version") != 2:
         raise ValueError("unsupported_plan")
@@ -237,11 +285,11 @@ def apply_public_repair(root: Path, baseline_root: Path, repaired_root: Path, pl
         repaired = safe_path(repaired_root, name)
         public_after = repaired.read_bytes().decode("utf-8")
         if name in DEPLOYMENT_FILES:
-            # Shell/TOML do not use the Python scoped merge. Exact bytes must
-            # match the reviewed baseline, including any private settings.
-            if not baseline.is_file() or not actual.is_file() or actual.read_bytes() != baseline.read_bytes():
+            if not baseline.is_file() or not actual.is_file():
                 raise ValueError("changed_private_deployment_file")
-            result, mode = public_after, actual.stat().st_mode & 0o777
+            result = reconcile_deployment_source(actual.read_bytes().decode("utf-8"),
+                baseline.read_bytes().decode("utf-8"), public_after, name)
+            mode = actual.stat().st_mode & 0o777
             if name == "fly.toml":
                 tomllib.loads(result)
             else:
@@ -272,12 +320,31 @@ def apply_public_repair(root: Path, baseline_root: Path, repaired_root: Path, pl
     return {"changed_files": len(prepared)}
 
 
+def failure_report(exc):
+    """Return only fixed diagnostic codes, never exception/source text."""
+    if isinstance(exc, ValueError) and exc.args and isinstance(exc.args[0], str) and exc.args[0] in FAILURE_CODES:
+        code = exc.args[0]
+    elif isinstance(exc, tomllib.TOMLDecodeError):
+        code = "invalid_toml_syntax"
+    elif isinstance(exc, SyntaxError):
+        code = "invalid_python_syntax"
+    elif isinstance(exc, FileNotFoundError):
+        code = "source_file_missing"
+    elif isinstance(exc, UnicodeError):
+        code = "invalid_source_encoding"
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        code = "entrypoint_syntax_check_timeout"
+    else:
+        code = "repair_exception"
+    return {"status": "repair_failed", "code": code}
+
+
 if __name__ == "__main__":
     try:
         if len(sys.argv) != 5:
             raise ValueError("usage")
         result = apply_public_repair(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), json.loads(Path(sys.argv[4]).read_text()))
         print(json.dumps({"status": "repair_verified", **result}, sort_keys=True))
-    except Exception:
-        print(json.dumps({"status": "repair_failed"}))
+    except Exception as exc:
+        print(BUILD_MARKER + json.dumps(failure_report(exc), sort_keys=True), flush=True)
         raise SystemExit(1)

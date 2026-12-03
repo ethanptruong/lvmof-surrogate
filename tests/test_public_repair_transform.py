@@ -79,6 +79,54 @@ class PublicRepairTransformTests(unittest.TestCase):
         self.assertEqual((self.live / "docker-entrypoint.sh").read_text(), shell_after)
         self.assertEqual(stat.S_IMODE((self.live / "docker-entrypoint.sh").stat().st_mode), 0o750)
 
+    def test_deployment_comment_punctuation_preserves_live_unchanged_comments(self):
+        for name, before, after, live in (
+            ("docker-entrypoint.sh", "#!/bin/sh\n# Public - description\n# 'safe'\nexec old\n",
+             "#!/bin/sh\n# Public - description\n# 'safe'\nexec new\n",
+             "#!/bin/sh\n# Public — description\n# ‘safe’\nexec old\n"),
+            ("fly.toml", '# Wait 1-2 minutes\n# Old policy\nvalue = "old"\n',
+             '# Wait 1-2 minutes\n# New policy\nvalue = "new"\n',
+             '# Wait 1–2 minutes\n# Old policy\nvalue = "old"\n'),
+        ):
+            with self.subTest(name=name):
+                self.fixture(name, before, after, live)
+                repair.apply_public_repair(self.live, self.before, self.after, self.plan(name))
+                expected = live.replace('exec old', 'exec new').replace('# Old policy', '# New policy').replace('value = "old"', 'value = "new"')
+                self.assertEqual((self.live / name).read_text(), expected)
+
+    def test_deployment_punctuation_exception_never_accepts_code_or_new_content(self):
+        before = '#!/bin/sh\n# Public - comment\nprintf "old-value"\n'
+        after = before.replace('"old-value"', '"new-value"')
+        for live in (before.replace('old-value', 'old–value'),
+                     before.replace('# Public - comment', '# Private — comment'),
+                     before.replace('# Public - comment', '# Public … comment'),
+                     before.replace('#!/bin/sh', '#!/bin/bash'),
+                     before.replace('\n', '\r\n'), before + '# additional\n'):
+            with self.subTest(live=live):
+                self.fixture("docker-entrypoint.sh", before, after, live)
+                self.assert_preflight_rejects(self.plan("docker-entrypoint.sh"))
+        self.fixture("fly.toml", '# Public - comment\nvalue = "old-value"\n',
+                     '# Public - comment\nvalue = "new-value"\n',
+                     '# Public — comment\nvalue = "old–value"\n')
+        self.assert_preflight_rejects(self.plan("fly.toml"))
+
+    def test_comment_punctuation_exception_rejects_heredoc_and_multiline_contexts(self):
+        for name, before in (
+            ("docker-entrypoint.sh", '#!/bin/sh\ncat <<EOF\n# Public - comment\nEOF\n'),
+            ("docker-entrypoint.sh", '#!/bin/sh\nprintf "line\n# Public - comment\n"\n'),
+            ("fly.toml", 'value = """line\n# Public - comment\n"""\n'),
+        ):
+            with self.subTest(name=name, before=before):
+                self.fixture(name, before, before, before.replace('Public -', 'Public —'))
+                self.assert_preflight_rejects(self.plan(name))
+
+    def test_failure_report_excludes_private_exception_details(self):
+        self.assertEqual(repair.failure_report(ValueError("changed_private_deployment_file")),
+                         {"status": "repair_failed", "code": "changed_private_deployment_file"})
+        for error in (ValueError("PRIVATE SOURCE"), ValueError({"PRIVATE": "source"}),
+                      RuntimeError("PRIVATE SOURCE"), FileNotFoundError("PRIVATE PATH")):
+            self.assertNotIn("PRIVATE", json.dumps(repair.failure_report(error)))
+
     def test_private_deployment_edits_fail_before_any_source_writes(self):
         earlier = self.earlier_valid_changes()
         for name, before, after, live in (
@@ -335,7 +383,9 @@ class Predictor:
             capture_output=True, text=True, check=False, timeout=10,
         )
         self.assertNotEqual(child.returncode, 0)
-        self.assertEqual(json.loads(child.stdout), {"status": "repair_failed"})
+        self.assertTrue(child.stdout.startswith(repair.BUILD_MARKER))
+        self.assertEqual(json.loads(child.stdout[len(repair.BUILD_MARKER):]),
+                         {"status": "repair_failed", "code": "changed_private_scope"})
         self.assertEqual(child.stderr, "")
         self.assertNotIn(sentinel, child.stdout + child.stderr)
         self.assertNotIn(str(self.live), child.stdout + child.stderr)

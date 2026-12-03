@@ -36,6 +36,19 @@ def original_config():
 
 
 class IdleProfileTests(unittest.TestCase):
+    def test_build_diagnostics_allow_only_fixed_codes(self):
+        marker = b"#9 0.2 COMPASS_REPAIR_BUILD_V1 "
+        record = {"status": "repair_failed", "code": "changed_private_deployment_file",
+                  "private": "PRIVATE SOURCE AND PATH"}
+        with patch.object(deploy, "emit") as emit:
+            deploy.report_build_failure(b"PRIVATE OUTPUT", marker + json.dumps(record).encode())
+        emit.assert_called_once_with("repair_build_diagnostic", code="changed_private_deployment_file")
+        for invalid in ({**record, "code": "PRIVATE"}, {**record, "code": {"PRIVATE": "value"}},
+                        {**record, "status": "PRIVATE"}):
+            with patch.object(deploy, "emit") as emit:
+                deploy.report_build_failure(marker + json.dumps(invalid).encode(), b"PRIVATE")
+            emit.assert_not_called()
+
     def test_performance_promotion_requires_exact_reviewed_profile(self):
         plan = profile_plan()
         self.assertEqual(deploy.smoke_guest(plan, smoke_only=False), deploy.IDLE_GUEST)

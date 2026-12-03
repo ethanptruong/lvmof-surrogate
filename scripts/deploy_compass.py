@@ -47,6 +47,30 @@ def emit(status, **fields):
     print(json.dumps({"status": status, **fields}, sort_keys=True), flush=True)
 
 
+def report_build_failure(stdout, stderr):
+    """Extract a fixed repair category without exposing private build logs."""
+    allowed = {"ambiguous_or_missing_public_scope", "changed_private_scope", "ambiguous_public_change",
+        "changed_class_contract", "new_public_scope_collision", "overlapping_public_changes",
+        "unsafe_source_path", "source_symlink_rejected", "unsupported_plan", "invalid_changed_paths",
+        "changed_private_deployment_file", "unsupported_deployment_comment_context",
+        "invalid_entrypoint_syntax", "new_public_file_collision", "invalid_python_syntax",
+        "invalid_toml_syntax", "source_file_missing", "invalid_source_encoding",
+        "entrypoint_syntax_check_timeout", "repair_exception"}
+    for payload in (stdout, stderr):
+        for line in payload[-1048576:].splitlines():
+            _, marker, tail = line.partition(b"COMPASS_REPAIR_BUILD_V1 ")
+            if not marker:
+                continue
+            try:
+                record, _ = json.JSONDecoder().raw_decode(tail.decode("utf-8"))
+            except (ValueError, UnicodeError):
+                continue
+            if (isinstance(record, dict) and record.get("status") == "repair_failed"
+                    and isinstance(record.get("code"), str) and record["code"] in allowed):
+                emit("repair_build_diagnostic", code=record["code"])
+                return
+
+
 def capture(command, *, input_bytes=None, timeout=60, cwd=None):
     contexts = {("flyctl", "auth", "docker"): "registry_auth", ("docker", "pull"): "image_pull", ("docker", "run"): "image_probe", ("git", "ls-tree"): "public_baseline_inventory", ("git", "show"): "public_baseline_read", ("docker", "build"): "image_build", ("docker", "push"): "image_push", ("docker", "image", "inspect"): "image_digest", ("flyctl", "ssh", "console"): "remote_python"}
     context = next((name for prefix, name in contexts.items() if tuple(command[:len(prefix)]) == prefix), "unknown")
@@ -60,6 +84,8 @@ def capture(command, *, input_bytes=None, timeout=60, cwd=None):
         emit("command_unavailable", context=context)
         raise RepairError("command_" + context + "_unavailable") from None
     if result.returncode:
+        if context == "image_build":
+            report_build_failure(result.stdout, result.stderr)
         emit("command_failed", context=context, exit_code=result.returncode)
         raise RepairError("command_" + context + "_failed")
     if len(result.stdout) > 8 * 1024 * 1024:
