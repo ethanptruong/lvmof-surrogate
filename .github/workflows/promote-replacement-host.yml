@@ -1,0 +1,46 @@
+name: Promote exact verified COMPASS replacement to 4 GB idle profile
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/promote_replacement_host.py
+      - tests/test_promote_replacement_host.py
+      - .github/workflows/promote-replacement-host.yml
+permissions:
+  contents: read
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        timeout-minutes: 2
+        with:
+          python-version: '3.12'
+      - name: Verify exact replacement promotion guards
+        timeout-minutes: 2
+        run: python3 -m unittest discover -s tests -p 'test_promote_replacement_host.py' -v
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+        timeout-minutes: 2
+      - name: Promote retained validated candidate on exact replacement volume
+        timeout-minutes: 19
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/promote_replacement_host.py --run
+      - name: Recover only before admission handoff and release owned lease
+        if: always()
+        timeout-minutes: 10
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/promote_replacement_host.py --cleanup
