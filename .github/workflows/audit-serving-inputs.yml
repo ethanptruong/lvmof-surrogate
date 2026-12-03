@@ -1,0 +1,41 @@
+name: Audit serving input contracts privately
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/audit_serving_inputs.py
+      - tests/test_serving_input_audit.py
+      - .github/workflows/audit-serving-inputs.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-serving-input-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install synthetic workbook test dependencies
+        run: python3 -m pip install numpy pandas openpyxl
+      - name: Verify source preservation and aggregate-only output
+        run: python3 -m unittest discover -s tests -p test_serving_input_audit.py
+      - name: Install Fly CLI
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Audit every serving row and its existing private freeze
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NO_COLOR: '1'
+        run: python3 scripts/audit_serving_inputs.py --run
