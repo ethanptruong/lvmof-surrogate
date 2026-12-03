@@ -1,0 +1,45 @@
+name: Read-only diagnosis of retained COMPASS validation proof
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/diagnose_host_handoff.py
+      - .github/workflows/diagnose-host-handoff.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        timeout-minutes: 2
+        with:
+          python-version: '3.12'
+      - name: Verify read-only scope and private output guards
+        timeout-minutes: 1
+        run: python3 scripts/diagnose_host_handoff.py --self-test
+      - name: Install flyctl
+        timeout-minutes: 2
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Compare exact private receipt with live original identities
+        timeout-minutes: 5
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/diagnose_host_handoff.py --run
