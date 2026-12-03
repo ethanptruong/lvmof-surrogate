@@ -4,6 +4,12 @@ The reviewed deployment profile uses one `performance-1x` Machine with 4096 MiB
 of RAM in San Jose. The persistent data volume holds experiments, checkpoints,
 and recommendation exports.
 
+The December 3, 2026 promotion updated the existing serving Machine
+`78410e9cee7928` on verified volume `vol_rnz0j1xm8gxgnk0r`. The promotion
+workflow verified the candidate and handed the Machine back to public routing
+in the stopped state. A subsequent public visit successfully woke the website
+and displayed the current 775-experiment dataset.
+
 ## Normal use
 
 Open the website to start a stopped Machine. The first visit includes server
@@ -15,8 +21,13 @@ starting, running, or cancelling work. An untouched browser tab navigates to a
 static pause page after 600 seconds without input. That page has a Resume link
 and no background requests or WebSocket. Under normal browser scheduling, an
 unattended tab therefore permits shutdown after about 20 minutes. Closing the
-tab permits shutdown after about 10 minutes. A running calculation extends
-those times until the calculation finishes.
+last connected browser permits shutdown after about 10 minutes. The server
+idle interval starts after both the last browser disconnect and final job
+completion, whichever occurs later. A job finishing 30 minutes after a tab
+closes therefore permits shutdown around 40 minutes after the tab closed.
+
+There is no scheduled wake. An ordinary request to the website starts a stopped
+Machine when the lab needs a recommendation.
 
 Save form changes before leaving. Pausing a tab discards unsaved form entries.
 Browser freezing or timer throttling can delay the client pause. Closing the
@@ -52,44 +63,61 @@ deadline. Validation then requires natural shutdown, restart, byte-identical
 saved results, unchanged source input, and another natural shutdown using the
 copied production job directory. Synthetic browser tests separately check
 inactivity, human input, automatic polling, and the non-reconnecting pause page.
+Both real requests completed without an out-of-memory termination. Each used
+775 source records, 772 eligible records, three exclusions, and the full
+classifier acquisition path.
 
 Runtime receipts are stored under `checkpoints/jobs/runtime` on the persistent
 volume. They contain operational state rather than experiment contents. A
 stale or unreadable session monitor or work record prevents an unproven idle
 shutdown. Review the operational receipt and logs if shutdown does not occur.
 
-## Host transition after a capacity error
+## Current promotion and volume history
 
 The December 3 resource diagnostic confirmed a memory-capacity rejection on
-the original host. The reviewed transition driver is separate from the ordinary
-deployment path. Its exact source Machine, source volume, immutable image, and
-capacity evidence are pinned in `scripts/compass-host-transition.json`.
+the original host. A later attempted volume fork failed before creating a
+destination Machine. During recovery, the same serving Machine became attached
+to replacement volume `vol_rnz0j1xm8gxgnk0r`. The original volume
+`vol_491x968wyd7y8k5r` was subsequently observed detached and in
+`pending_destroy` state. The replacement's origin was not independently
+established: the inspected event data did not contain a true `migrated` flag.
 
-The transition runs fresh scientific and idle validation before changing live
-routing. Private proof is saved under
-`checkpoints/deployments/<owner>/validated.json` on the original volume. The
-driver then blocks new jobs and data edits, verifies no active work, removes
-the original Machine from routing, and stops it. It forks the original volume
-onto another host sized for the reviewed CPU and memory profile. The disposable
-validation volume is never promoted.
+A separate read-only diagnostic verified the replacement before promotion.
+The current configuration matched the historical configuration after changing
+only the mounted volume ID. Source files, installed entrypoint, runtime,
+775-row workbook, recommendation request, campaign state, and private
+validation and prepared records matched the retained evidence. The encrypted
+5 GB replacement volume preserved the observed backup policy. Health checks
+passed and no active or uncertain jobs were present.
 
-Before starting the application, a private check compares every copied file's
-bytes, paths, ownership, permissions, and symbolic links. The destination stays
-outside public routing through source, input, health, and supervisor checks.
-The serving handoff starts with the destination stopped and ready for autostart.
-Prepared and verified transition records accompany the validation receipt.
+The successful route, `scripts/promote_replacement_host.py`, updated this same
+Machine to the previously validated immutable candidate and 4 GB performance
+profile. It performed no additional volume fork or scientific run. The prior
+admission fence remained in place through candidate verification. The new
+execution used its own lease and audit owner while retaining the historical
+validation and fence provenance.
 
-The original Machine and volume are retained, stopped and outside request
-routing. They are a point-in-time rollback copy, not a synchronized replica.
-After public handoff begins, the driver refuses automatic rollback to this old
-copy because new experiments or results might already exist on the destination.
-Retained volumes and stopped root filesystems still incur storage charges.
+The promotion verified the exact replacement identity and configuration,
+source, input, request, campaign, supervisor capabilities, and unchanged
+historical receipt. It then released the prior fence, stopped the Machine,
+and restored public routing for automatic wake. Automatic rollback was closed
+before admission release. Prepared and verified promotion records are retained
+under `checkpoints/deployments/<execution-owner>/`; the original scientific
+receipt remains under `checkpoints/deployments/27db59ef8cdc5f09/validated.json`.
+
+The deployment uses one serving Machine and the verified replacement volume.
+There is no separate stopped rollback Machine. The historical volume in
+`pending_destroy` is not an operational rollback copy or a second active data
+volume. Its destruction timing and any remaining resource charges are governed
+by Fly's resource state and billing.
 
 While the transition manifest is enabled, the ordinary deployment workflow
-skips its live steps. The transition workflow owns the full validation and
-deployment path. The driver is pinned to the original source and fails closed
-on a repeated transition after successful handoff. Later releases require a
-reviewed manifest for the new serving Machine and volume.
+skips its live steps. The older migration route still requires volume
+`vol_491x968wyd7y8k5r` and fails closed against the current
+replacement. The one-time replacement promotion is separately guarded and
+also refuses a repeated promotion once the original runtime has changed.
+Later releases require a reviewed manifest for the current serving Machine,
+volume, and runtime.
 
 Check the Machine state through the Fly dashboard or Machines API after the
 idle interval. Requesting the application itself wakes a stopped Machine.
@@ -103,6 +131,10 @@ snapshot, and any other retained resource charges follow Fly's pricing.
 - [Fly resource pricing](https://docs.fly.io/about/pricing)
 - [Fly volume forks](https://docs.fly.io/volumes/volume-manage)
 - [Confirmed capacity diagnostic](https://github.com/ethanptruong/lvmof-surrogate/actions/runs/47190401759)
+- [Completed scientific and idle validation](https://github.com/ethanptruong/lvmof-surrogate/actions/runs/47199111100)
+- [Read-only replacement identity diagnostic](https://github.com/ethanptruong/lvmof-surrogate/actions/runs/47208626896)
+- [Successful same-Machine promotion](https://github.com/ethanptruong/lvmof-surrogate/actions/runs/47210105088)
 
-Configuration and behavior reviewed on December 3, 2026. Deployment receipts
-and live verification establish whether a particular release is active.
+Configuration and promotion verified on December 3, 2026, using promotion
+commit `6fe8bfffa996105da31dd55f978bee151cf3f846`. Runtime receipts and the Fly
+Machine state establish subsequent idle shutdown without waking the website.
