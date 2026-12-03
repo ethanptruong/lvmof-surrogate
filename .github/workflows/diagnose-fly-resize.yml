@@ -34,6 +34,11 @@ jobs:
         timeout-minutes: 1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        timeout-minutes: 1
+        with:
+          python-version: "3.12"
       - name: Verify resource-only guards without credentials
         timeout-minutes: 1
         run: python3 scripts/diagnose_fly_resize.py --self-test

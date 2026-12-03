@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 from contextlib import contextmanager
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -16,7 +17,9 @@ import os
 from pathlib import Path
 import re
 import signal
+import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -34,6 +37,22 @@ MAX_ERROR_BYTES = 65536
 CATEGORIES = {"capacity_cpu", "capacity_memory", "lease", "version", "unclassified"}
 STATE_FILE = "compass-resize-diagnostic-state.json"
 ERROR_FILE = "compass-resize-http-error.bin"
+SSH_STDOUT_FILE = "compass-resize-ssh-stdout.bin"
+SSH_STDERR_FILE = "compass-resize-ssh-stderr.bin"
+SSH_ERROR_MARKER = "COMPASS_RESIZE_EXCEPTION_V1 "
+SSH_PHASES = {"initial_probe", "admission_probe", "admission_acquire",
+              "post_resize_probe", "admission_release"}
+REMOTE_EXCEPTION_TYPES = {"ValueError", "TypeError", "KeyError", "IndexError",
+    "AttributeError", "FileNotFoundError", "PermissionError", "OSError",
+    "ModuleNotFoundError", "ImportError", "SyntaxError", "TimeoutError",
+    "JSONDecodeError", "Timeout"}
+REMOTE_ERROR_CODES = {"unsafe_source_path", "unsupported_streamlit_version_format",
+    "invalid_deployment_fence_request", "invalid_deployment_fence_contract",
+    "live_admission_contract_mismatch", "unsafe_deployment_fence_directory",
+    "invalid_deployment_fence_marker", "deployment_fence_owned_elsewhere",
+    "production_cancellation_active", "deployment_fence_job_scan_limit",
+    "deployment_fence_job_state_unknown", "production_compute_job_active",
+    "deployment_fence_not_enforced"}
 OPERATION_BUDGET_SECONDS = 240
 CLEANUP_BUDGET_SECONDS = 75
 DEFINITIVE_REJECTION_STATUS = {400, 409, 412, 422}
@@ -109,6 +128,92 @@ def save_private(path: Path, payload: bytes) -> None:
 
 def save_state(state: dict) -> None:
     save_private(private_path(STATE_FILE), json.dumps(state, allow_nan=False).encode())
+
+
+def ssh_failure_details(stdout: bytes, stderr: bytes) -> dict:
+    """Return public enums only; private paths, messages and commands stay local."""
+    for line in stdout[:MAX_ERROR_BYTES].splitlines():
+        if not line.startswith(SSH_ERROR_MARKER.encode()):
+            continue
+        try:
+            value = json.loads(line[len(SSH_ERROR_MARKER):])
+        except (ValueError, UnicodeError):
+            continue
+        if (isinstance(value, dict) and set(value) == {"type", "code"}
+                and isinstance(value.get("type"), str) and isinstance(value.get("code"), str)
+                and value.get("type") in REMOTE_EXCEPTION_TYPES | {"unclassified"}
+                and value.get("code") in REMOTE_ERROR_CODES | {"unclassified"}):
+            return {"category": "remote_exception", "exception_type": value["type"],
+                    "code": value["code"]}
+    message = stderr[:MAX_ERROR_BYTES].decode("utf-8", errors="replace").lower()
+    categories = (
+        ("ssh_authentication", r"unable to authenticate|authentication failed|permission denied \(publickey\)"),
+        ("ssh_handshake", r"ssh: handshake failed"),
+        ("ssh_network", r"no route to host|network is unreachable|connection refused"),
+        ("ssh_timeout", r"i/o timeout|context deadline exceeded|connection timed out"),
+        ("ssh_machine_unavailable", r"no (?:running )?(?:machines|instances) (?:found|available)|machine is not running"),
+        ("ssh_remote_executable", r"python: (?:command )?not found|exec: \"python\": executable file not found"),
+    )
+    for category, pattern in categories:
+        if re.search(pattern, message):
+            return {"category": category}
+    return {"category": "unclassified"}
+
+
+def diagnostic_ssh(machine_id, function, payload, *, phase, timeout=60):
+    """The reviewed SSH operation with bounded, allowlisted failure evidence."""
+    if (phase not in SSH_PHASES or function not in (deploy.remote_probe, deploy.remote_deployment_fence)
+            or not re.fullmatch(r"[a-f0-9]{6,32}", machine_id)):
+        raise ResizeError("invalid_diagnostic_probe")
+    program = inspect.getsource(function)
+    program += "\nimport json, sys\ntry:\n    result=" + function.__name__ + "(json.loads(sys.stdin.buffer.read(4194305)))\n"
+    program += "    print(" + repr(deploy.MARKER) + "+json.dumps(result))\nexcept Exception as exc:\n"
+    program += "    kind=type(exc).__name__\n    code=exc.args[0] if exc.args and isinstance(exc.args[0], str) else ''\n"
+    program += "    safe={'type': kind if kind in " + repr(sorted(REMOTE_EXCEPTION_TYPES)) + " else 'unclassified', 'code': code if code in " + repr(sorted(REMOTE_ERROR_CODES)) + " else 'unclassified'}\n"
+    program += "    print(" + repr(SSH_ERROR_MARKER) + "+json.dumps(safe))\n    sys.exit(1)\n"
+    command = ["flyctl", "ssh", "console", "-a", deploy.APP, "--machine", machine_id,
+               "-q", "-C", "python -I -B -c " + shlex.quote(program)]
+    deploy.emit("resize_probe", phase=phase, state="started")
+    try:
+        result = subprocess.run(command, input=json.dumps(payload).encode(),
+                                capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        save_private(private_path(SSH_STDOUT_FILE), (exc.stdout or b"")[:MAX_ERROR_BYTES])
+        save_private(private_path(SSH_STDERR_FILE), (exc.stderr or b"")[:MAX_ERROR_BYTES])
+        deploy.emit("resize_probe_failed", phase=phase, category="ssh_timeout")
+        raise ResizeError("diagnostic_ssh_timeout") from None
+    except OSError:
+        deploy.emit("resize_probe_failed", phase=phase, category="ssh_unavailable")
+        raise ResizeError("diagnostic_ssh_unavailable") from None
+    if result.returncode:
+        save_private(private_path(SSH_STDOUT_FILE), result.stdout[:MAX_ERROR_BYTES])
+        save_private(private_path(SSH_STDERR_FILE), result.stderr[:MAX_ERROR_BYTES])
+        deploy.emit("resize_probe_failed", phase=phase, exit_code=result.returncode,
+                    **ssh_failure_details(result.stdout, result.stderr))
+        raise ResizeError("diagnostic_ssh_failed")
+    if len(result.stdout) > MAX_ERROR_BYTES:
+        deploy.emit("resize_probe_failed", phase=phase, category="response_too_large")
+        raise ResizeError("diagnostic_ssh_response_too_large")
+    try:
+        lines = [line[len(deploy.MARKER):] for line in result.stdout.decode().splitlines()
+                 if line.startswith(deploy.MARKER)]
+        if len(lines) != 1:
+            raise ValueError()
+        value = json.loads(lines[0])
+        if not isinstance(value, dict):
+            raise ValueError()
+    except (ValueError, UnicodeError):
+        save_private(private_path(SSH_STDOUT_FILE), result.stdout[:MAX_ERROR_BYTES])
+        save_private(private_path(SSH_STDERR_FILE), result.stderr[:MAX_ERROR_BYTES])
+        deploy.emit("resize_probe_failed", phase=phase, category="invalid_remote_response")
+        raise ResizeError("diagnostic_ssh_invalid_response") from None
+    deploy.emit("resize_probe", phase=phase, state="verified_response")
+    return value
+
+
+def remove_private_diagnostics():
+    for name in (ERROR_FILE, SSH_STDOUT_FILE, SSH_STDERR_FILE):
+        private_path(name).unlink(missing_ok=True)
 
 
 def api(method, path, body=None, *, nonce=None, missing_ok=False):
@@ -229,8 +334,9 @@ def verify_health_and_source(state: dict, *, seconds=180) -> str:
             time.sleep(3)
             continue
         if current.get("state") == "started":
-            probe = deploy.ssh(state["machine_id"], deploy.remote_probe,
-                               {"paths": state["source_paths"], "health": True}, timeout=30)
+            probe = diagnostic_ssh(state["machine_id"], deploy.remote_probe,
+                               {"paths": state["source_paths"], "health": True},
+                               phase="post_resize_probe", timeout=30)
             if (probe.get("hashes") != state["source_hashes"]
                     or probe.get("runtime_entrypoint_sha256") != state["entrypoint_sha256"]):
                 raise ResizeError("source_identity_changed")
@@ -243,7 +349,7 @@ def verify_health_and_source(state: dict, *, seconds=180) -> str:
 def cleanup() -> bool:
     path = private_path(STATE_FILE)
     if not path.exists():
-        private_path(ERROR_FILE).unlink(missing_ok=True)
+        remove_private_diagnostics()
         return True
     if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
         raise ResizeError("invalid_recovery_state")
@@ -254,9 +360,9 @@ def cleanup() -> bool:
     if state.get("fence_pending"):
         try:
             outcome = verify_health_and_source(state)
-            released = deploy.ssh(state["machine_id"], deploy.remote_deployment_fence,
+            released = diagnostic_ssh(state["machine_id"], deploy.remote_deployment_fence,
                                   {"owner": state["owner"], "contract": state["contract"],
-                                   "action": "release"}, timeout=60)
+                                   "action": "release"}, phase="admission_release", timeout=60)
             if released.get("released") is not True:
                 raise ResizeError("fence_release_unproven")
             state.update(fence_pending=False, observed_outcome=outcome)
@@ -279,12 +385,13 @@ def cleanup() -> bool:
             deploy.emit("resize_cleanup", lease_released=False, recovery_required=True)
     if complete:
         path.unlink(missing_ok=True)
-        private_path(ERROR_FILE).unlink(missing_ok=True)
+        remove_private_diagnostics()
         deploy.emit("resize_cleanup", fence_released=True, lease_released=True, recovery_required=False)
     return complete
 
 
 def run() -> int:
+    deploy.emit("resize_runtime", python_version=".".join(str(part) for part in sys.version_info[:3]))
     if private_path(STATE_FILE).exists():
         raise ResizeError("pending_resize_recovery")
     machine = select_production(api("GET", "/machines"))
@@ -299,16 +406,18 @@ def run() -> int:
     if volume.get("encrypted") is not True or volume.get("attached_machine_id") != machine["id"]:
         raise ResizeError("volume_identity_unproven")
     paths = deploy.load_manifest(deploy.ROOT / "scripts/compass-repair.json")["paths"]
-    probe = deploy.ssh(machine["id"], deploy.remote_probe,
-                       {"paths": paths, "health": True, "check_jobs": True}, timeout=60)
+    probe = diagnostic_ssh(machine["id"], deploy.remote_probe,
+                       {"paths": paths, "health": True, "check_jobs": True},
+                       phase="initial_probe", timeout=60)
     deploy.require_idle_production(probe)
     if (probe.get("health") is not True or not isinstance(probe.get("hashes"), dict)
             or set(probe["hashes"]) != set(paths)):
         raise ResizeError("initial_health_or_source_unproven")
     contract = deploy.deployment_fence_contract()
     identity = owner()
-    checked = deploy.ssh(machine["id"], deploy.remote_deployment_fence,
-                         {"owner": identity, "contract": contract, "action": "probe"}, timeout=60)
+    checked = diagnostic_ssh(machine["id"], deploy.remote_deployment_fence,
+                         {"owner": identity, "contract": contract, "action": "probe"},
+                         phase="admission_probe", timeout=60)
     if checked.get("admission_contract_verified") is not True:
         raise ResizeError("admission_contract_unproven")
     if target == original:
@@ -330,8 +439,9 @@ def run() -> int:
     require_original_machine(current, state)
     state["fence_pending"] = True
     save_state(state)
-    fenced = deploy.ssh(machine["id"], deploy.remote_deployment_fence,
-                        {"owner": identity, "contract": contract, "action": "acquire"}, timeout=60)
+    fenced = diagnostic_ssh(machine["id"], deploy.remote_deployment_fence,
+                        {"owner": identity, "contract": contract, "action": "acquire"},
+                        phase="admission_acquire", timeout=60)
     if fenced.get("fenced") is not True or fenced.get("admission_contract_verified") is not True:
         raise ResizeError("admission_fence_unproven")
     current = api("GET", "/machines/" + machine["id"])
@@ -413,6 +523,63 @@ def self_test() -> bool:
                 path = private_path(ERROR_FILE)
                 self.assertEqual(path.stat().st_size, MAX_ERROR_BYTES)
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+        def test_ssh_diagnostic_exposes_only_fixed_categories(self):
+            marker = SSH_ERROR_MARKER.encode()
+            self.assertEqual(ssh_failure_details(marker + b'{"type":"ValueError","code":"unsafe_source_path"}', b"PRIVATE"),
+                {"category": "remote_exception", "exception_type": "ValueError", "code": "unsafe_source_path"})
+            for value in ({"type": "PRIVATE", "code": "PRIVATE"},
+                          {"type": [], "code": "unsafe_source_path"},
+                          {"type": "ValueError", "code": "unsafe_source_path", "PRIVATE": True}):
+                self.assertEqual(ssh_failure_details(marker + json.dumps(value).encode(), b"PRIVATE"),
+                                 {"category": "unclassified"})
+            self.assertEqual(ssh_failure_details(b"PRIVATE", b"ssh: handshake failed PRIVATE"),
+                             {"category": "ssh_handshake"})
+            self.assertEqual(ssh_failure_details(b"", b"x" * MAX_ERROR_BYTES + b"ssh: handshake failed"),
+                             {"category": "unclassified"})
+
+        def test_ssh_failure_private_capture_is_bounded_and_restricted(self):
+            from contextlib import redirect_stdout
+            result = subprocess.CompletedProcess([], 1, b"PRIVATE" + b"x" * MAX_ERROR_BYTES,
+                                                 b"connection refused PRIVATE" + b"x" * MAX_ERROR_BYTES)
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"RUNNER_TEMP": directory}), \
+                    patch.object(subprocess, "run", return_value=result), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(ResizeError):
+                    diagnostic_ssh("a" * 14, deploy.remote_probe, {"PRIVATE": True}, phase="initial_probe")
+                self.assertNotIn("PRIVATE", output.getvalue())
+                self.assertIn('"category": "ssh_network"', output.getvalue())
+                for name in (SSH_STDOUT_FILE, SSH_STDERR_FILE):
+                    path = private_path(name)
+                    self.assertEqual(path.stat().st_size, MAX_ERROR_BYTES)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertTrue(cleanup())
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+        def test_generated_remote_program_catches_real_exception_without_message(self):
+            from contextlib import redirect_stdout
+            run_local = subprocess.run
+            def execute_program(command, **options):
+                self.assertEqual(command[:3], ["flyctl", "ssh", "console"])
+                remote = shlex.split(command[-1])
+                self.assertEqual(remote[:4], ["python", "-I", "-B", "-c"])
+                return run_local([sys.executable, "-I", "-B", "-c", remote[4]], **options)
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"RUNNER_TEMP": directory}), \
+                    patch.object(subprocess, "run", side_effect=execute_program), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(ResizeError):
+                    diagnostic_ssh("a" * 14, deploy.remote_probe, {"paths": ["../../PRIVATE"]},
+                                   phase="initial_probe")
+                self.assertNotIn("PRIVATE", output.getvalue())
+                self.assertIn('"exception_type": "ValueError"', output.getvalue())
+                self.assertIn('"code": "unsafe_source_path"', output.getvalue())
+                self.assertTrue(cleanup())
+
+        def test_ssh_success_preserves_private_result_without_logging(self):
+            from contextlib import redirect_stdout
+            value = {"PRIVATE": "PRIVATE_HASH"}
+            result = subprocess.CompletedProcess([], 0, (deploy.MARKER + json.dumps(value)).encode(), b"PRIVATE")
+            with patch.object(subprocess, "run", return_value=result), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(diagnostic_ssh("a" * 14, deploy.remote_probe, {}, phase="initial_probe"), value)
+                self.assertNotIn("PRIVATE", output.getvalue())
 
         def test_exact_original_or_target_required_for_cleanup(self):
             state = {"machine_id": "aaaaaaaaaaaaaa", "original_config": {"image": "old"},
@@ -500,7 +667,7 @@ def self_test() -> bool:
             with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                     "RUNNER_TEMP": directory, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}), \
                     patch.object(module, "api", side_effect=fake_api), \
-                    patch.object(deploy, "ssh", side_effect=fake_ssh), \
+                    patch.object(module, "diagnostic_ssh", side_effect=fake_ssh), \
                     patch.object(deploy, "load_manifest", return_value={"paths": ["Dockerfile"]}), \
                     patch.object(deploy, "deployment_fence_contract", return_value={"contract": "digest"}), \
                     patch.object(time, "monotonic", side_effect=itertools.count(0, 100)), \
