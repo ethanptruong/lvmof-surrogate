@@ -1,0 +1,36 @@
+name: Inspect archived COMPASS idle exit (read only)
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/inspect_idle_exit.py
+      - .github/workflows/inspect-idle-exit.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-idle-exit-inspection
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify read-only transport and output filtering without credentials
+        run: python3 scripts/inspect_idle_exit.py --self-test
+      - name: Read prior staged machine exit fields
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          COMPASS_INSPECT_PRIOR_RUN: '47172040034-1'
+        run: python3 scripts/inspect_idle_exit.py
