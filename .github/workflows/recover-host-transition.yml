@@ -1,0 +1,45 @@
+name: Recover exact original COMPASS admission and routing
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/recover_host_transition.py
+      - .github/workflows/recover-host-transition.yml
+permissions:
+  contents: read
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        timeout-minutes: 2
+        with:
+          python-version: '3.12'
+      - name: Verify exact recovery scope without credentials
+        timeout-minutes: 1
+        run: python3 scripts/recover_host_transition.py --self-test
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+        timeout-minutes: 1
+      - name: Verify original identities and recover exact prior fence
+        timeout-minutes: 5
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/recover_host_transition.py --run
+      - name: Release only this recovery lease
+        if: always()
+        timeout-minutes: 1
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/recover_host_transition.py --cleanup
