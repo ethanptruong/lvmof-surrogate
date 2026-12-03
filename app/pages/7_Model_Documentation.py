@@ -65,6 +65,8 @@ st.subheader("Ensemble spread and similarity")
 st.markdown("""
 For a random forest, ensemble spread describes variation across tree predictions. For XGBoost,
 spread describes variation across bootstrap models. A fitted scaling factor is reported as such.
+Interactive published-LFBO recommendations report raw spread. LFBO selection does not use spread,
+so diagnostic calibration fits run through explicit validation rather than every recommendation.
 Neither quantity independently separates measurement noise from model error or establishes a prediction interval.
 A low spread does not prove familiarity with the target. A large spread does not prove novelty.
 

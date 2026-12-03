@@ -25,7 +25,9 @@ def validate_experiment_ids(df, column='experiment_id'):
 def validate_pxrd_scores(values, *, allow_missing=True):
     series = pd.Series(values, copy=False)
     missing = series.isna() | series.astype(str).str.strip().eq('')
-    numeric = pd.to_numeric(series, errors='coerce').to_numpy(dtype=float)
+    # Validation must neither mutate source outcomes nor require writable
+    # backing storage when the input comes from a read-only feature bundle.
+    numeric = pd.to_numeric(series, errors='coerce').to_numpy(dtype=float, copy=True)
     invalid = (~missing.to_numpy()) & (~np.isfinite(numeric) | (numeric < 0) | (numeric > 9) | (numeric != np.floor(numeric)))
     if invalid.any():
         raise ValueError('PXRD scores must be finite integers from 0 through 9; invalid records were not modified.')

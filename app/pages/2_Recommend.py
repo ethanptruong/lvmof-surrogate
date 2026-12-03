@@ -343,7 +343,8 @@ if meta:
             "Missing components are unavailable. These scores describe molecular representations, not predictive reliability."
         )
     cal = meta.get("calibration") or {}
-    st.caption(f"Spread scaling status: {cal.get('status', 'unavailable')}. Independent coverage validation: {cal.get('coverage_validation', 'unavailable')}.")
+    spread_label = "Raw ensemble spread" if cal.get("quantity") == "ensemble_spread" else "Ensemble spread"
+    st.caption(f"{spread_label}. Scaling status: {cal.get('status', 'unavailable')}. Independent coverage validation: {cal.get('coverage_validation', 'unavailable')}.")
     acquisition_meta = meta.get("acquisition") or {}
     if acquisition_meta:
         st.write(f"Scoring method: {acquisition_meta.get('effective_method', 'unavailable')} | Representation: {acquisition_meta.get('representation', 'unavailable')}")

@@ -15,6 +15,7 @@ COMPASS prioritizes synthesis conditions using molecular descriptors, recorded p
 | Planned reaction duration | 72 hours |
 | Planned solvent volume | 2 mL |
 | Fixed metal-to-linker ratio | 1 when ratio search is disabled |
+| Interactive spread calibration | Disabled for published LFBO; retained for acquisitions using spread |
 
 Definitions are in [config.py](config.py), [main.py](main.py), and [bo_core.py](bo_core.py). Duration, volume, ratio, and target chemistry describe the planned experiment and require explicit values appropriate to the lab workflow. Retained alpha `0.5` is inactive while score weighting is disabled. Regression weighting and LFBO acquisition weighting are separate policies.
 
@@ -42,6 +43,10 @@ The BO screening-hit threshold of 7 differs from the ordinal classifier's upper-
 These groups do not reconstruct missing campaign, operator, or chronology information. Grouped validation measures a specified chemistry holdout, not automatically an independent laboratory campaign. Warm-start finite-pool replay within represented chemistry and prediction on withheld chemistry groups require separate reports. Neither retrospective task establishes prospective optimization success.
 
 Fresh runs record input, code, feature-schema, and environment identities. Recommendation models fit current data per request. Feature caches and tuned settings require compatible provenance; incompatible tuning checkpoints fall back to declared settings. Archived metrics do not automatically validate a new serving fit.
+
+Published LFBO does not use regression spread to select its batch. Interactive LFBO therefore fits the prediction pipeline once and reports raw ensemble spread. The five additional diagnostic calibration fits remain part of explicit validation rather than each recommendation request. Other acquisition modes retain their existing calibration behavior.
+
+Raw features are assembled into disk-backed arrays and loaded through read-only memory maps. Preprocessing uses bounded column blocks while retaining the original row order, feature schema, statistics, and selection rules. `COMPASS_SCRATCH_DIR` selects the scratch directory; large arrays require disk-backed storage with adequate free space. This reduces temporary RAM allocations without reducing the dataset, candidate pool, or selected features. Hardware sizing still requires a completed recommendation on the deployment's data and machine type.
 
 ## Private inputs and installation
 

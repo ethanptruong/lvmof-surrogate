@@ -17,7 +17,8 @@ import pandas as pd
 
 from scientific_contracts import validate_pxrd_scores
 from scientific_provenance import (SCIENCE_VERSION, atomic_joblib, digest_json,
-                                   validated_feature_bundle)
+                                   validated_feature_bundle, archive_legacy_feature_cache,
+                                   file_digest)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,10 +56,10 @@ class RawFeatureCacheTests(unittest.TestCase):
         directory = Path(directory)
         namespace = {"np": np, "os": os, "joblib": joblib,
                      "CHECKPOINT_DIR": str(directory), "FEATURES_CKPT": str(directory / "features.pkl"),
-                     "_load": lambda path: joblib.load(path) if Path(path).exists() else None,
+                     "_load": lambda path, **kwargs: joblib.load(path, **kwargs) if Path(path).exists() else None,
                      "load_data": Mock(side_effect=AssertionError("Unexpected feature regeneration"))}
         definitions("dimensionality.py", {"prepare_labels", "remap_score"}, namespace)
-        return definitions("main.py", {"_featurize_fresh"}, namespace)
+        return definitions("main.py", {"_featurize_fresh", "_prepare_scored_raw_features"}, namespace)
 
     def call(self, namespace, identity):
         with patch("scientific_provenance.input_identity", return_value=copy.deepcopy(identity)), \
@@ -99,14 +100,15 @@ class RawFeatureCacheTests(unittest.TestCase):
             namespace.update(load_data=Mock(return_value=frame), add_solvent_cosmo_features=lambda frame:frame,
                 build_inventory=lambda frame:expected["df_inventory"], merge_data=lambda frame, inventory:frame,
                 fix_missingness=lambda frame:frame,
-                assemble_features=lambda frame, inventory, **kwargs:
-                    ((np.array([[1., 310.], [1., 320.], [0., np.nan]]), frame), expected["feature_schema"]))
+                )
             def interrupted(path, payload):
                 if Path(path).name == "feature_schema.pkl":
                     raise OSError("synthetic companion interruption")
                 return atomic_joblib(path, payload)
             with patch("scientific_provenance.atomic_joblib", side_effect=interrupted), \
-                 patch("smiles_cache.get_smiles_cache", return_value=types.SimpleNamespace(flush=Mock())):
+                 patch("smiles_cache.get_smiles_cache", return_value=types.SimpleNamespace(flush=Mock())), \
+                 patch("feature_assembly.assemble_raw_features_bounded", return_value=(
+                    np.array([[1., 310.], [1., 320.], [0., np.nan]]), frame, expected["feature_schema"])):
                 with self.assertRaisesRegex(OSError, "companion interruption"):
                     self.call(namespace, expected["provenance"])
             saved = joblib.load(namespace["FEATURES_CKPT"])
@@ -150,6 +152,75 @@ class RawFeatureCacheTests(unittest.TestCase):
             atomic_joblib(namespace["FEATURES_CKPT"], ["not", "a", "bundle"])
             with self.assertRaisesRegex(ValueError, "identifiable"):
                 self.call(namespace, self.fixture()["provenance"])
+
+    def legacy_fixture(self):
+        current = self.fixture()
+        return {"schema": "v2_no_kmeans", "fingerprint": (123, 456),
+                "X_cv": current["X_cv"], "y_raw": current["y_raw"],
+                "y_remapped": current["y_remapped"], "df_merged": current["df_merged"],
+                "mask": current["mask"], "process_cols_present": [],
+                "df_inventory": current["df_inventory"], "fitted_vt": {},
+                "n_raw_features": 2, "n_chem_features": 2}
+
+    def test_known_legacy_cache_is_preserved_and_never_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            namespace = self.namespace(directory)
+            legacy = self.legacy_fixture()
+            path = Path(namespace["FEATURES_CKPT"])
+            atomic_joblib(path, legacy)
+            original = path.read_bytes()
+            with self.assertRaisesRegex(AssertionError, "Unexpected feature regeneration"):
+                self.call(namespace, self.fixture()["provenance"])
+            backups = list((Path(directory)/"legacy_feature_caches").glob("*.pkl"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), original)
+            self.assertEqual(path.read_bytes(), original)
+            namespace["load_data"].assert_called_once_with("synthetic.xlsx")
+            # Repeated migration is idempotent; replacing the cache does not
+            # alter the old inode preserved by the archive.
+            self.assertEqual(archive_legacy_feature_cache(path, legacy), backups[0])
+            atomic_joblib(path, self.fixture())
+            self.assertEqual(backups[0].read_bytes(), original)
+            self.assertNotEqual(file_digest(path), file_digest(backups[0]))
+
+    def test_malformed_legacy_and_archive_collision_fail_before_regeneration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            namespace = self.namespace(directory)
+            legacy = self.legacy_fixture(); legacy.pop("fitted_vt")
+            atomic_joblib(namespace["FEATURES_CKPT"], legacy)
+            with self.assertRaisesRegex(ValueError, "recognized legacy"):
+                self.call(namespace, self.fixture()["provenance"])
+            namespace["load_data"].assert_not_called()
+            legacy = self.legacy_fixture()
+            path = Path(namespace["FEATURES_CKPT"])
+            atomic_joblib(path, legacy)
+            archive = Path(directory)/"legacy_feature_caches"
+            archive.mkdir(exist_ok=True)
+            (archive/("features-v2_no_kmeans-"+file_digest(path)+".pkl")).write_bytes(b"wrong bytes")
+            with self.assertRaisesRegex(ValueError, "changed during archival"):
+                self.call(namespace, self.fixture()["provenance"])
+            namespace["load_data"].assert_not_called()
+
+    def test_bounded_scored_row_filter_matches_boolean_selection_and_c_layout(self):
+        frame = pd.DataFrame({"pxrd_score": [0., np.nan, 5., 9., np.nan]})
+        values = np.arange(5*11, dtype=float).reshape(5,11)
+        values[2,4] = np.nan
+        with tempfile.TemporaryDirectory() as directory:
+            namespace = self.namespace(directory)
+            for source in (values, np.asfortranarray(values), values[:, ::2]):
+                expected, scores, mask = namespace["prepare_labels"](frame, source)
+                actual, actual_scores, actual_mask = namespace["_prepare_scored_raw_features"](
+                    frame, source, block_bytes=80)
+                np.testing.assert_array_equal(actual, expected)
+                np.testing.assert_array_equal(actual_scores, scores)
+                np.testing.assert_array_equal(actual_mask, mask)
+                self.assertTrue(actual.flags.c_contiguous)
+            with patch("bo_core._MATRIX_RAM_LIMIT_BYTES", 1), \
+                 patch.dict(os.environ, {"COMPASS_SCRATCH_DIR": directory}):
+                actual, _, _ = namespace["_prepare_scored_raw_features"](frame, np.asfortranarray(values), block_bytes=80)
+                self.assertIsInstance(actual, np.memmap)
+                self.assertTrue(actual.flags.c_contiguous)
+                np.testing.assert_array_equal(actual, values[np.isfinite(frame.pxrd_score)])
 
     def test_atomic_binary_failure_preserves_the_previous_complete_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -210,6 +210,47 @@ def atomic_joblib(path, payload):
             os.unlink(temporary)
 
 
+def archive_legacy_feature_cache(path, bundle):
+    """Preserve a recognized pre-provenance cache before regenerating features.
+
+    Legacy values never enter the corrected fit. Unknown or corrupted current
+    formats still fail closed. The source workbook is not modified.
+    """
+    legacy_fields = {"fingerprint", "schema", "X_cv", "y_raw", "y_remapped",
+                     "df_merged", "mask", "process_cols_present", "df_inventory",
+                     "fitted_vt", "n_raw_features", "n_chem_features"}
+    if (not isinstance(bundle, dict) or bundle.get("schema") != "v2_no_kmeans"
+            or not legacy_fields <= set(bundle)):
+        raise ValueError("Feature cache is not a recognized legacy schema.")
+    source = Path(path)
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("Legacy feature cache is not a regular file.")
+    directory = source.parent / "legacy_feature_caches"
+    if directory.is_symlink():
+        raise ValueError("Legacy feature archive must not be a symlink.")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = file_digest(source)
+    target = directory / ("features-v2_no_kmeans-" + digest + ".pkl")
+    if target.is_symlink():
+        raise ValueError("Legacy feature archive must not be a symlink.")
+    try:
+        # Same-volume hard links preserve exact bytes without a second large
+        # copy. A later atomic cache replacement leaves this inode intact.
+        os.link(source, target)
+    except FileExistsError:
+        pass
+    if file_digest(target) != digest:
+        raise ValueError("Legacy feature cache changed during archival.")
+    atomic_json(target.with_suffix(".json"), {
+        "schema": "compass-legacy-feature-archive-v1",
+        "legacy_schema": bundle["schema"], "sha256": digest,
+        "bytes": target.stat().st_size,
+        "action": "preserved_before_fresh_feature_regeneration",
+        "legacy_features_reused": False,
+    })
+    return target
+
+
 def validated_feature_bundle(bundle, *, provenance):
     """Check the authoritative raw matrix, targets, row mask, schema and inventory.
 
@@ -236,10 +277,12 @@ def validated_feature_bundle(bundle, *, provenance):
     groups = list(schema["feature_groups"])
     discrete = np.asarray(schema["discrete_mask"])
     X = np.asarray(bundle["X_cv"], dtype=float)
+    has_infinity = X.ndim == 2 and any(np.isinf(X[start:start + 16]).any()
+                                     for start in range(0, len(X), 16))
     if (X.ndim != 2 or X.shape[1] != len(names) or len(set(names)) != len(names)
             or any(not isinstance(name, str) or not name for name in names)
             or len(groups) != len(names) or discrete.dtype != bool
-            or discrete.shape != (len(names),) or np.isinf(X).any()):
+            or discrete.shape != (len(names),) or has_infinity):
         raise ValueError("Raw feature cache matrix and ordered schema disagree.")
     merged, inventory = bundle["df_merged"], bundle["df_inventory"]
     if not isinstance(merged, pd.DataFrame) or not isinstance(inventory, pd.DataFrame):

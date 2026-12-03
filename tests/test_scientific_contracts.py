@@ -13,6 +13,14 @@ class ScientificContractsTests(unittest.TestCase):
                 validate_pxrd_scores([value])
         np.testing.assert_equal(validate_pxrd_scores([0, 9, None]), [0, 9, np.nan])
 
+    def test_score_validation_accepts_read_only_values_without_mutation(self):
+        values = np.array([0., np.nan, 9.])
+        values.flags.writeable = False
+        result = validate_pxrd_scores(values)
+        np.testing.assert_array_equal(result, values)
+        self.assertFalse(np.shares_memory(result, values))
+        self.assertFalse(values.flags.writeable)
+
     def test_duplicate_and_blank_identifiers_rejected(self):
         for ids in (['x', 'x'], ['x', ' x '], ['x', None], ['x', '']):
             with self.subTest(ids=ids), self.assertRaises(ValueError):

@@ -263,6 +263,7 @@ class RecommendationContractTests(unittest.TestCase):
                               "metal_over_linker_ratio": 2.5, "solvent_1_fraction": 1.0})
         X = np.column_stack([np.ones(20), np.ones(20), frame["temperature_k"]])
         seeds = []
+        calibration_calls = []
 
         class Search:
             def __init__(self, **kwargs):
@@ -295,7 +296,8 @@ class RecommendationContractTests(unittest.TestCase):
         class Surrogate:
             calibration_ = {"status": "unavailable", "reason": "synthetic"}
 
-            def fit(self, X, y, *, groups):
+            def fit(self, X, y, *, groups, calibrate):
+                calibration_calls.append(calibrate)
                 return self
 
             def predict(self, X):
@@ -328,6 +330,9 @@ class RecommendationContractTests(unittest.TestCase):
                     second = main._run_recommend(args)
                 exported = pd.read_csv(first["csv_path"])
                 self.assertEqual(seeds, [42, 42])
+                self.assertEqual(calibration_calls, [False, False])
+                self.assertIs(first["meta"]["interactive_spread_calibration"], False)
+                self.assertEqual(first["meta"]["calibration"]["quantity"], "ensemble_spread")
                 np.testing.assert_array_equal(exported["pxrd_predicted"], np.where(exported["temperature_k"] > 323.25, 9.0, 0.0))
                 self.assertEqual(exported.loc[exported["temperature_k"] == 323, "pxrd_predicted"].iloc[0], 0.0)
                 self.assertTrue((exported["reaction_hours"] == 7.5).all())

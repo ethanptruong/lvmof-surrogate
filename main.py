@@ -217,11 +217,45 @@ def _feature_layout_hash(X_names, X_groups, n_features):
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def _load(path):
+def _load(path, *, mmap_mode=None):
     if os.path.exists(path):
         print(f"[checkpoint] loading {path}")
-        return joblib.load(path)
+        return joblib.load(path) if mmap_mode is None else joblib.load(path, mmap_mode=mmap_mode)
     return None
+
+
+def _prepare_scored_raw_features(merged, raw_features, *, block_bytes=16 * 1024 * 1024):
+    """Filter scored rows without a raw-width in-memory copy; preserve C order."""
+    import mmap
+    from bo_core import _bounded_empty
+    from scientific_contracts import validate_pxrd_scores
+
+    X = np.asarray(raw_features, dtype=float)
+    scores = validate_pxrd_scores(merged["pxrd_score"], allow_missing=True)
+    if X.ndim != 2 or len(X) != len(scores):
+        raise ValueError("Feature rows and target rows differ.")
+    mask = np.isfinite(scores)
+    if not mask.any():
+        raise ValueError("No scored records are available for training.")
+    result = _bounded_empty((int(mask.sum()), X.shape[1]), dtype=float)
+    columns = max(1, int(block_bytes) // max(len(X) * np.dtype(float).itemsize, 1))
+    written = 0
+    for start in range(0, X.shape[1], columns):
+        stop = min(start + columns, X.shape[1])
+        result[:, start:stop] = X[:, start:stop][mask]
+        written += len(result) * (stop - start) * result.dtype.itemsize
+        if isinstance(result, np.memmap) and written >= 64 * 1024 * 1024:
+            result.flush()
+            if hasattr(result._mmap, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+                result._mmap.madvise(mmap.MADV_DONTNEED)
+            written = 0
+    if isinstance(result, np.memmap):
+        result.flush()
+        if hasattr(result._mmap, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+            result._mmap.madvise(mmap.MADV_DONTNEED)
+    if not result.flags.c_contiguous:
+        raise RuntimeError("Scored raw feature matrix must preserve C row order.")
+    return result, scores[mask].astype(int), mask
 
 
 def _log_recommend_phase(phase, matrix=None):
@@ -348,7 +382,10 @@ def _featurize_fresh(data_path=None):
     """Return verified raw features and regenerate their disposable schema views."""
     from config import DATA_FILE_PATH
     from scientific_provenance import (input_identity, completed_input_identity, SCIENCE_VERSION,
-                                       digest_json, atomic_json, atomic_joblib, validated_feature_bundle)
+                                       digest_json, atomic_json, atomic_joblib, validated_feature_bundle,
+                                       archive_legacy_feature_cache)
+    from feature_assembly import assemble_raw_features_bounded
+    import gc
 
     def publish_companions(bundle):
         atomic_joblib(os.path.join(CHECKPOINT_DIR, "feature_schema.pkl"), {
@@ -363,7 +400,13 @@ def _featurize_fresh(data_path=None):
 
     resolved_path = data_path or DATA_FILE_PATH
     identity = input_identity(resolved_path)
-    cached = _load(FEATURES_CKPT)
+    cached = _load(FEATURES_CKPT, mmap_mode="r")
+    if isinstance(cached, dict) and cached.get("schema") == "v2_no_kmeans":
+        archive_legacy_feature_cache(FEATURES_CKPT, cached)
+        print("[features] Preserved legacy feature cache; regenerating verified raw features.")
+        del cached
+        cached = None
+        gc.collect()
     if cached is not None and (not isinstance(cached, dict)
             or not isinstance(cached.get("schema"), str)
             or not isinstance(cached.get("provenance"), dict)):
@@ -374,13 +417,13 @@ def _featurize_fresh(data_path=None):
         publish_companions(cached)
         return result(cached)
     del cached
+    gc.collect()
     df = load_data(resolved_path)
     df = add_solvent_cosmo_features(df)
     inventory = build_inventory(df)
     merged = fix_missingness(merge_data(df, inventory))
-    assembled, schema = assemble_features(merged, inventory, return_metadata=True)
-    X_final, merged = assembled[:2]
-    X_raw, y_raw, mask = prepare_labels(merged, X_final)
+    X_final, merged, schema = assemble_raw_features_bounded(merged, inventory)
+    X_raw, y_raw, mask = _prepare_scored_raw_features(merged, X_final)
     y_raw = np.asarray(y_raw, dtype=float)
     schema = dict(schema)
     names = list(schema["feature_names"])
@@ -406,7 +449,11 @@ def _featurize_fresh(data_path=None):
     atomic_joblib(FEATURES_CKPT, payload)
     publish_companions(payload)
     print(f"[features] Raw matrix: {X_raw.shape}; train-only transforms are in each pipeline.")
-    return result(payload)
+    del payload, X_final, X_raw
+    gc.collect()
+    cached = _load(FEATURES_CKPT, mmap_mode="r")
+    validated_feature_bundle(cached, provenance=identity)
+    return result(cached)
 
 
 def _resolve_surrogate(surrogate_name, params, ranking_target=False,
@@ -1265,6 +1312,7 @@ def _run_recommend(args):
     settings = {"surrogate": args.bo_surrogate, "acquisition": args.bo_acquisition,
                 "acquisition_representation": "surrogate", "batch_strategy": args.bo_batch_strategy,
                 "batch_size": int(args.bo_batch_size), "diversity_lambda": float(args.bo_diversity_lambda),
+                "interactive_spread_calibration": args.bo_acquisition != "lfbo",
                 "score_weight_policy": {
                     "enabled": bool(BO_TAIL_WEIGHT_ENABLED and BO_TAIL_WEIGHT_ALPHA > 0),
                     "effective_alpha": float(BO_TAIL_WEIGHT_ALPHA) if (BO_TAIL_WEIGHT_ENABLED and BO_TAIL_WEIGHT_ALPHA > 0) else 0.0,
@@ -1297,13 +1345,20 @@ def _run_recommend(args):
                                    discrete_mask=schema["discrete_mask"], seed=RANDOM_STATE)
     from data_processing import canonical_chemistry_groups
     training_groups, _ = canonical_chemistry_groups(training)
-    surrogate.fit(X_cv, y_raw, groups=training_groups)
+    # Published LFBO uses the fitted representation and utility classifier,
+    # not calibrated regression spread. Keep the five diagnostic refits in
+    # explicit validation workflows instead of repeating them on every click.
+    calibrate_spread = settings["interactive_spread_calibration"]
+    surrogate.fit(X_cv, y_raw, groups=training_groups, calibrate=calibrate_spread)
+    meta["interactive_spread_calibration"] = calibrate_spread
     meta["parameter_selection"] = getattr(surrogate, "parameter_selection_", {"source": "unspecified"})
     _log_recommend_phase("surrogate_ready")
     calibration = copy.deepcopy(getattr(surrogate, "calibration_", None))
     if not isinstance(calibration, dict):
         calibration = {"status": "unvalidated", "reason": "No independent coverage evidence is attached to this fitted model."}
-    calibration["quantity"] = "rescaled_ensemble_spread"
+    calibration["quantity"] = "rescaled_ensemble_spread" if calibrate_spread else "ensemble_spread"
+    if not calibrate_spread:
+        calibration["reason"] = "Published LFBO does not use regression spread; calibration is an explicit validation task."
     calibration["coverage_validation"] = "unvalidated_current_serving_model"
     meta["calibration"] = calibration
 

@@ -963,6 +963,321 @@ def build_soap_block(df_merged, linker_col):
     return X_soap_precursor, X_soap_linker, soap_all_names
 
 
+class _FeatureShape:
+    """Catalogue-only dimensions; never retains a descriptor matrix."""
+
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+    def __array__(self, dtype=None, copy=None):
+        raise TypeError('Catalogue shapes do not contain descriptor values.')
+
+
+class _LigandFingerprintColumns:
+    """The existing per-ligand FP/count block, generated a few columns at a time."""
+
+    def __init__(self, fingerprints, counts, n_rows):
+        self.fingerprints = fingerprints
+        self.counts = counts
+        self.shape = (n_rows, len(fingerprints) * 2049)
+
+    def __array__(self, dtype=None, copy=None):
+        raise TypeError('Per-ligand fingerprints require bounded column slices.')
+
+    def __getitem__(self, key):
+        rows, columns = key
+        indices = np.arange(*columns.indices(self.shape[1]))
+        ligand, component = np.divmod(indices, 2049)
+        counts = self.counts[rows][:, ligand]
+        present = ((counts > 0) | np.isnan(counts)).astype(float)
+        values = present * self.fingerprints[ligand, np.minimum(component, 2047)][None, :]
+        count_columns = component == 2048
+        values[:, count_columns] = counts[:, count_columns]
+        return values
+
+
+class _RawFeatureDiskWriter:
+    """Append feature columns to one anonymous file without full-width copies.
+
+    The returned float64 memmap has Fortran storage. Logical rows and feature
+    order match eager assembly. Serving must preserve its existing C-order
+    scored-row matrix when filtering this intermediate representation.
+    """
+
+    def __init__(self, n_rows, *, scratch_dir=None, block_bytes=8 * 1024 * 1024):
+        import os
+        from pathlib import Path
+        import tempfile
+
+        if type(n_rows) is not int or n_rows < 1:
+            raise ValueError('Bounded feature assembly requires at least one row.')
+        if type(block_bytes) is not int or block_bytes < 8:
+            raise ValueError('Feature write budget must be an integer of at least eight bytes.')
+        self.n_rows = n_rows
+        self.width = 0
+        self.block_bytes = block_bytes
+        self.scratch_dir = os.fspath(scratch_dir or os.environ.get('COMPASS_SCRATCH_DIR') or tempfile.gettempdir())
+        os.makedirs(self.scratch_dir, exist_ok=True)
+        # A RAM-backed temporary directory defeats the storage bound. The
+        # deployment preflight checks this too; direct CLI calls need the same
+        # property when opting into disk-backed feature assembly.
+        mountinfo = Path('/proc/self/mountinfo')
+        if mountinfo.is_file():
+            target = str(Path(self.scratch_dir).resolve())
+            longest, filesystem = -1, None
+            for line in mountinfo.read_text().splitlines():
+                before, after = line.split(' - ', 1)
+                mount = before.split()[4].replace('\\040', ' ').replace('\\011', '\t').replace('\\134', '\\')
+                if (target == mount or target.startswith(mount.rstrip('/') + '/')) and len(mount) > longest:
+                    longest, filesystem = len(mount), after.split()[0]
+            if filesystem in {'tmpfs', 'ramfs', 'devtmpfs'}:
+                raise OSError('Bounded feature assembly requires disk-backed COMPASS_SCRATCH_DIR.')
+        self._file = tempfile.TemporaryFile(prefix='compass-raw-features-', dir=self.scratch_dir)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *unused):
+        self._file.close()
+
+    def _release_written_pages(self):
+        import errno
+        import os
+
+        self._file.flush()
+        (getattr(os, 'fdatasync', None) or os.fsync)(self._file.fileno())
+        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+            try:
+                os.posix_fadvise(self._file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    raise
+
+    def append(self, values, *, normalize_nonfinite=True):
+        import errno
+        import os
+        import shutil
+
+        shape = tuple(values.shape)
+        if len(shape) != 2 or shape[0] != self.n_rows or shape[1] < 0:
+            raise ValueError('Descriptor block rows do not match bounded assembly.')
+        width = int(shape[1])
+        if not width:
+            return _FeatureShape(shape)
+        additional = self.n_rows * width * 8
+        reserve = 64 * 1024 * 1024
+        if shutil.disk_usage(self.scratch_dir).free < additional + reserve:
+            raise OSError('Insufficient disk space for bounded raw feature assembly.')
+        offset = self.n_rows * self.width * 8
+        self._file.truncate(offset + additional)
+        if hasattr(os, 'posix_fallocate'):
+            try:
+                os.posix_fallocate(self._file.fileno(), offset, additional)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    raise
+        self._file.seek(offset)
+        columns_per_chunk = max(1, self.block_bytes // (self.n_rows * 8))
+        rows_per_chunk = max(1, self.block_bytes // 8)
+        for first in range(0, width, columns_per_chunk):
+            last = min(first + columns_per_chunk, width)
+            # Multiple-column chunks contain all rows. If even one column
+            # exceeds the budget, stream that column in contiguous row chunks.
+            for start in range(0, self.n_rows, rows_per_chunk):
+                stop = min(start + rows_per_chunk, self.n_rows)
+                block = np.array(values[start:stop, first:last].T, dtype=float, order='C', copy=True)
+                if normalize_nonfinite:
+                    block[~np.isfinite(block)] = np.nan
+                self._file.write(memoryview(block).cast('B'))
+        self.width += width
+        self._release_written_pages()
+        return _FeatureShape(shape)
+
+    def finish(self):
+        if not self.width:
+            return np.empty((self.n_rows, 0), dtype=float, order='F')
+        self._release_written_pages()
+        return np.memmap(self._file, mode='r+', dtype=float,
+                         shape=(self.n_rows, self.width), order='F')
+
+
+def assemble_raw_features_bounded(df_merged, df_inventory, *, schema=None,
+                                  scratch_dir=None, block_bytes=8 * 1024 * 1024):
+    """Return only ``(raw_memmap, merged_records, schema)`` for fresh serving.
+
+    Descriptor builders, values, row order, feature order and schema follow
+    :func:`assemble_features`. Blocks spill to one disk file and are released
+    after use. The historical eager API and its retained legacy tuple remain
+    unchanged. No descriptor, row or feature is dropped to save memory.
+    """
+    validate_experiment_ids(df_merged)
+    validate_experiment_ids(df_inventory)
+    df_merged = effective_modulator_view(df_merged)
+    df_inventory = df_inventory.copy()
+    if schema is not None and schema.get('schema_version') != SCIENTIFIC_SCHEMA_VERSION:
+        raise ValueError('Unsupported raw feature schema version.')
+    all_inventory_columns = sorted(c for c in df_merged if c.startswith('Total_'))
+    aggregate_inventory_metadata = {}
+    validated_absent_fragments = _fragment_registry_tokens(() if schema is None else
+        schema.get('inventory_aggregate_metadata', {}).get('validated_unsupported_fragments', ()))
+    if schema is not None:
+        frozen_fragments = {normalize_inventory_token(column[len('Total_'):])
+                            for column in schema['inventory_columns']}
+        if not validated_absent_fragments.issubset(frozen_fragments):
+            raise ValueError('Absent-fragment registry contains a token outside the frozen inventory.')
+    aggregate_inventory = build_inventory_aggregate(
+        df_merged, all_inventory_columns, metadata=aggregate_inventory_metadata,
+        validated_absent_fragments=validated_absent_fragments)
+    inventory_columns = sorted(all_inventory_columns) if schema is None else list(schema['inventory_columns'])
+    for column in inventory_columns:
+        if column not in df_merged:
+            df_merged[column] = 0.0
+    n = len(df_merged)
+    with _RawFeatureDiskWriter(n, scratch_dir=scratch_dir, block_bytes=block_bytes) as writer:
+        X_linker, X_modulator, mod_eq, linker_col, mod_col = build_fingerprint_features(df_merged)
+        X_linker = writer.append(X_linker)
+        X_modulator = writer.append(X_modulator)
+        mod_eq = writer.append(mod_eq)
+
+        fp_cols, num_cols, fp_cache = [], [], {}
+        for col in inventory_columns:
+            smi_token = normalize_inventory_token(col.replace('Total_', ''))
+            if smi_token is None:
+                num_cols.append(col)
+                continue
+            fp_vec, ok = morgan_fp_numpy(smi_token, n_bits=2048)
+            if not ok:
+                num_cols.append(col)
+                continue
+            fp_cache[col] = fp_vec
+            fp_cols.append(col)
+        if fp_cols:
+            fp_matrix = np.vstack([fp_cache[col] for col in fp_cols])
+            count_matrix = np.column_stack([
+                pd.to_numeric(df_merged[col], errors='coerce').to_numpy() for col in fp_cols])
+            X_precursor_perlig = writer.append(_LigandFingerprintColumns(fp_matrix, count_matrix, n))
+            del fp_matrix, count_matrix
+        else:
+            X_precursor_perlig = writer.append(np.empty((n, 0), dtype=float))
+        del fp_cache
+        Xinventorynumeric = (np.column_stack([
+            pd.to_numeric(df_merged[col], errors='coerce').to_numpy() for col in num_cols])
+            if num_cols else np.empty((n, 0), dtype=float))
+        Xinventorynumeric = writer.append(Xinventorynumeric)
+
+        from config import PROCESS_COLS
+        process_cols_present = list(PROCESS_COLS) if schema is None else list(schema['process_columns'])
+        for column in process_cols_present:
+            if column not in df_merged:
+                df_merged[column] = np.nan
+        X_process = writer.append(df_merged[process_cols_present].apply(pd.to_numeric, errors='coerce').to_numpy())
+
+        X_modulator_rac_aug, X_precursor_lig_rac_aug, X_precursor_perlig_rac = \
+            build_mordred_rac_features(df_merged, fp_cols, num_descriptors, calc)
+        X_modulator_rac_aug = writer.append(X_modulator_rac_aug)
+        del X_precursor_lig_rac_aug
+
+        # The augmented return is unused in eager assembly, but this call also
+        # populates oxidation, electron and CBC columns for later builders.
+        build_metal_features(df_merged)
+        from featurization import get_metal_descriptors, lookup_metal_descriptors
+        metal_descriptor_cache = {sym: get_metal_descriptors(sym) for sym in TARGET_METALS}
+        zero_descriptor = get_metal_descriptors('XYZ')
+        metal_descriptor_names = list(next(iter(metal_descriptor_cache.values())).keys())
+        metal_ohe_df = pd.get_dummies(df_merged['metal_atom'].fillna('Unknown'), prefix='metal_is')
+        for sym in TARGET_METALS:
+            if f'metal_is_{sym}' not in metal_ohe_df:
+                metal_ohe_df[f'metal_is_{sym}'] = 0
+        ohe_cols = sorted([f'metal_is_{sym}' for sym in TARGET_METALS] + ['metal_is_Unknown'])
+        X_metal_ohe = metal_ohe_df.reindex(columns=ohe_cols, fill_value=0)[ohe_cols].values.astype(float)
+        metal_descriptor_rows = df_merged['metal_atom'].apply(
+            lambda value: lookup_metal_descriptors(value, metal_descriptor_cache, zero_descriptor))
+        X_metal = np.array([[row[name] for name in metal_descriptor_names]
+                           for row in metal_descriptor_rows], dtype=float)
+        X_metal[~np.isfinite(X_metal)] = np.nan
+        X_metal_block = writer.append(np.hstack([X_metal, X_metal_ohe]))
+        del X_metal, X_metal_ohe
+
+        Xprecursor_full = writer.append(build_precursor_full_block(df_merged))
+        X_precursor_perlig_rac = writer.append(X_precursor_perlig_rac)
+        X_linker_phys10, X_modulator_phys10 = build_physicochem_features(df_merged, linker_col, mod_col)
+        X_linker_phys10 = writer.append(X_linker_phys10)
+        X_modulator_phys10 = writer.append(X_modulator_phys10)
+        X_modulator_tep, X_linker_tep, X_precursor_perlig_tep = build_tep_features(df_merged, linker_col, mod_col, fp_cols)
+        X_modulator_tep = writer.append(X_modulator_tep)
+        X_linker_tep = writer.append(X_linker_tep)
+        X_precursor_perlig_tep = writer.append(X_precursor_perlig_tep)
+        df_merged, X_precursor_perlig_steric = build_steric_features(df_merged, fp_cols)
+        X_precursor_perlig_steric = writer.append(X_precursor_perlig_steric)
+        X_chemberta_block, chemberta_names = build_chemberta_block(df_merged, linker_col, mod_col)
+        X_chemberta_block = writer.append(X_chemberta_block)
+        X_g14_block, g14_names = build_g14_features(df_merged, linker_col, mod_col)
+        X_g14_block = writer.append(X_g14_block)
+        Xlinker_ttp, _ = build_ttp_features(df_merged, linker_col)
+        Xlinker_ttp = writer.append(Xlinker_ttp)
+        X_linker_extra = writer.append(build_linker_extra_features(df_merged, linker_col))
+        Xhalide_full = writer.append(build_halide_block(df_merged, df_inventory))
+        X_drfp, _ = build_drfp_block(df_merged)
+        X_drfp = writer.append(X_drfp)
+        X_soap_precursor, X_soap_linker, soap_names = build_soap_block(df_merged, linker_col)
+        X_soap_precursor = writer.append(X_soap_precursor)
+        X_soap_linker = writer.append(X_soap_linker)
+
+        catalog_args = dict(
+            X_linker=X_linker, X_modulator=X_modulator, mod_eq=mod_eq,
+            X_precursor_perlig=X_precursor_perlig, Xinventorynumeric=Xinventorynumeric,
+            X_process=X_process, fp_cols=fp_cols, num_descriptors=num_descriptors,
+            ohe_cols=ohe_cols, process_cols_present=process_cols_present, n_clusters=0,
+            X_modulator_rac_aug=X_modulator_rac_aug, X_metal_block=X_metal_block,
+            Xprecursor_full=Xprecursor_full, X_precursor_perlig_rac=X_precursor_perlig_rac,
+            X_linker_phys10=X_linker_phys10, X_modulator_phys10=X_modulator_phys10,
+            X_modulator_tep=X_modulator_tep, X_linker_tep=X_linker_tep,
+            X_precursor_perlig_tep=X_precursor_perlig_tep,
+            X_precursor_perlig_steric=X_precursor_perlig_steric,
+            X_chemberta_block=X_chemberta_block, chemberta_names=chemberta_names,
+            X_g14_block=X_g14_block, g14_names=g14_names, Xlinker_ttp=Xlinker_ttp,
+            X_linker_extra=X_linker_extra, Xhalide_full=Xhalide_full, X_drfp=X_drfp,
+            X_soap_precursor=X_soap_precursor, X_soap_linker=X_soap_linker,
+            soap_names=soap_names, vt_mask=np.ones(writer.width, dtype=bool),
+            kmeans_prepended_to_vt=False, append_process=False)
+        names, groups = build_feature_catalog(X_final=_FeatureShape((n, writer.width)), **catalog_args)
+        discrete, _ = build_discrete_mask(**catalog_args)
+        metal_center_binary = {f'prec_metal_center_{i}' for i in (18, 19, 20, 25, 26, 27, 28, 29, 30, 31)}
+        for index, name in enumerate(names):
+            if name in metal_center_binary or name.endswith(('_missing', '_miss', '_any_bad', '_anybad', '_available', '_conformer_failed')) or '_is_' in name or name.startswith('metal_is_'):
+                discrete[index] = True
+        aggregate_names = [f'inventory_aggregate_fp_{i}' for i in range(2048)] + [f'inventory_aggregate_{name}' for name in _PHYSCHEM_NAMES] + ['inventory_aggregate_count']
+        # Eager assembly appends the aggregate after its nonfinite cleanup.
+        writer.append(aggregate_inventory, normalize_nonfinite=False)
+        del aggregate_inventory
+        names += aggregate_names
+        groups += ['Inventory Aggregate'] * len(aggregate_names)
+        discrete = np.r_[discrete, np.zeros(len(aggregate_names), dtype=bool)]
+        metadata = {'schema_version': SCIENTIFIC_SCHEMA_VERSION,
+            'feature_names': names, 'feature_groups': groups, 'discrete_mask': discrete,
+            'process_columns': process_cols_present, 'inventory_columns': inventory_columns,
+            'fp_columns': fp_cols, 'ratio_basis': 'precursor_molecule_per_linker',
+            'inventory_basis': 'per_precursor_molecule',
+            'historical_ratio_basis': 'unverified_for_multinuclear_precursors',
+            'historical_modulator_equivalent_basis': 'unverified_outside_documented_Au_campaign',
+            'basis_dependent_features': ['modulator_inventory_counts', 'per_ligand_count_columns', 'weighted_inventory_aggregate', 'weighted_ligand_rac', 'halide_counts'],
+            'historical_unknown_inventory_count_rows': int(df_merged[all_inventory_columns].isna().any(axis=1).sum()),
+            'multinuclear_precursor_rows': sum(precursor_graph(value)['metal_count'] > 1 for value in df_merged['smiles_precursor']),
+            'inventory_policy': 'frozen_vocabulary_plus_all_ligand_aggregate',
+            'inventory_descriptor_absence_policy': 'confirmed_zero_count_or_presence_contributes_zero',
+            'free_modulator_presence_policy': MODULATOR_PRESENCE_POLICY,
+            'free_modulator_presence_counts': df_merged['free_modulator_presence'].value_counts().to_dict(),
+            'recorded_modulator_identity_preserved': True,
+            'inventory_aggregate_metadata': aggregate_inventory_metadata,
+            'molecular_quality': molecular_quality_records(df_merged)}
+        if len(names) != writer.width or len(discrete) != len(names) or len(set(names)) != len(names):
+            raise ValueError('Raw descriptor metadata are not an exact unique schema.')
+        if schema is not None:
+            if names != list(schema['feature_names']) or not np.array_equal(discrete, schema['discrete_mask']):
+                raise ValueError('Target descriptor schema differs from fitted training schema.')
+        return writer.finish(), df_merged, metadata
+
+
 def assemble_features(df_merged, df_inventory, *, return_metadata=False, schema=None):
     """
     Master assembly function: calls all build_* functions in order,

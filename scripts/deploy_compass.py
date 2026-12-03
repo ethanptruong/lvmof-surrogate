@@ -265,6 +265,7 @@ def remote_smoke(request):
             "surrogate": config.BO_DEFAULT_SURROGATE, "acquisition": config.BO_DEFAULT_ACQUISITION,
             "batch_strategy": "diverse_greedy", "batch_size": config.BO_BATCH_SIZE,
             "diversity_lambda": config.BO_DIVERSITY_LAMBDA, "acquisition_representation": "surrogate",
+            "interactive_spread_calibration": False,
             "score_weight_policy": {"enabled": False, "effective_alpha": 0.0,
                 "configured_alpha": float(config.BO_TAIL_WEIGHT_ALPHA),
                 "threshold": float(config.BO_TAIL_WEIGHT_THRESHOLD),
