@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "enabled": true,
+  "enabled": false,
   "baseline_commit": "99bf4ae9ab33e904782f952fa0282741bc443c64",
   "paths": [
     ".streamlit/config.toml",
