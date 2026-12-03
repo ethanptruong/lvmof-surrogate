@@ -70,6 +70,7 @@ from cosmo_features import (
 # This changes storage only, never the candidate count, dtype, or row order.
 _MATRIX_RAM_LIMIT_BYTES = 64 * 1024 * 1024
 _PREDICTION_BATCH_ROWS = 256
+_RAW_FEATURE_BATCH_BYTES = 64 * 1024 * 1024
 
 
 def _bounded_empty(shape, dtype=float):
@@ -103,6 +104,28 @@ def _bounded_empty(shape, dtype=float):
 
 def _row_slice(X, start, stop):
     return X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
+
+
+def _raw_feature_batch_rows(X):
+    """Size raw inference blocks without materializing a lazy input matrix.
+
+    Budget at least float64 bytes per element because scientific transforms
+    convert raw numeric inputs to that dtype. Compact classifier prediction
+    retains its separate 256-row batching policy.
+    """
+    shape = getattr(X, "shape", ())
+    if len(shape) != 2 or shape[1] <= 0 or len(X) == 0:
+        # Leave empty and malformed feature validation to the fitted pipeline,
+        # preserving its established errors and empty-prediction behavior.
+        return _PREDICTION_BATCH_ROWS
+    itemsize = max(np.dtype(float).itemsize,
+                   np.dtype(getattr(X, "dtype", float)).itemsize)
+    row_bytes = int(shape[1]) * itemsize
+    if row_bytes > _RAW_FEATURE_BATCH_BYTES:
+        raise MemoryError("One complete raw feature row exceeds the 64 MiB inference workset.")
+    if min(len(X), _PREDICTION_BATCH_ROWS) * row_bytes <= _RAW_FEATURE_BATCH_BYTES:
+        return _PREDICTION_BATCH_ROWS
+    return min(_PREDICTION_BATCH_ROWS, _RAW_FEATURE_BATCH_BYTES // row_bytes)
 
 
 def _log_acquisition_phase(phase, shape):
@@ -144,8 +167,9 @@ def _transform_candidate_matrix(surrogate, X):
     if len(X) == 0:
         return surrogate._transform_features(_row_slice(X, 0, 0))
     transformed = None
-    for start in range(0, len(X), _PREDICTION_BATCH_ROWS):
-        stop = min(start + _PREDICTION_BATCH_ROWS, len(X))
+    batch_rows = _raw_feature_batch_rows(X)
+    for start in range(0, len(X), batch_rows):
+        stop = min(start + batch_rows, len(X))
         batch = surrogate._transform_features(_row_slice(X, start, stop))
         if transformed is None:
             transformed = _bounded_empty((len(X), batch.shape[1]), batch.dtype)
@@ -701,17 +725,18 @@ class RegressionSurrogate:
 
         Every fitted preprocessing step acts independently on rows. Keep
         the same trees, bootstrap models, row order, and calibrated scale;
-        only bound the temporary matrices used during inference. The row
-        count matches TripletTrainer's existing encoder inference batches.
+        only bound the temporary matrices used during inference. Raw blocks
+        are capped by bytes as well as rows; compact inputs retain 256 rows.
         """
         n_rows = len(X)
         mu = None
         sigma = None
         reg = self._get_regressor()
         scale = self.sigma_scale_ if self.sigma_scale_ is not None else 1.0
+        batch_rows = _raw_feature_batch_rows(X)
 
-        for start in range(0, n_rows, 256):
-            stop = min(start + 256, n_rows)
+        for start in range(0, n_rows, batch_rows):
+            stop = min(start + batch_rows, n_rows)
             X_batch = X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
             Xt = self._transform_features(X_batch)
 
@@ -1944,6 +1969,7 @@ class NeighborhoodTemplateSelector:
                       "modulator": tgt_modulator_fp}
         component_sims = self._fp_component_similarities(target_fps)
         self.metadata_ = {"similarity_reference": "requested_target", "fp_blend": self.fp_blend,
+                          "max_feature_similarity": float(np.max(feat_sims)),
                           "min_similarity": self.min_similarity, "validated_error_threshold": False,
                           "fingerprint": self._fingerprint_metadata(target_fps, component_sims, fp_sims, ref_idx)}
 

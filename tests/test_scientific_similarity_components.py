@@ -62,6 +62,17 @@ class SimilarityComponentTests(unittest.TestCase):
         self.assertEqual(list(neighbors.index), list(np.argsort(-original_combined)))
         json.dumps(metadata, allow_nan=False)
 
+    def test_feature_maximum_uses_all_raw_cosines_before_neighbor_filtering(self):
+        from unittest.mock import patch
+        selector = self.selector()
+        selector.top_k = 1
+        raw_cosines = np.array([-.8, -.2, -.6])
+        with patch.object(selector, "_feat_similarity", return_value=raw_cosines) as similarity:
+            self.select(selector, "O")
+        similarity.assert_called_once()
+        self.assertEqual(selector.metadata_["max_feature_similarity"], -.2)
+        self.assertEqual(selector.metadata_["similarity_reference"], "requested_target")
+
     def test_absent_target_is_unavailable_and_preserves_original_joint_weights(self):
         selector = self.selector()
         original = selector._fp_similarity(selector._to_fp("CC"), selector._to_fp("[Pd]"))

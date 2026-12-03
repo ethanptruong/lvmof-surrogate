@@ -14,6 +14,10 @@ _STATIC_GROUPS = {
     "Reaction FP (DRFP)", "3D SOAP (Precursor)", "3D SOAP (Linker)",
 }
 
+# Storage limits only; these do not select descriptors or training rows.
+_MEDIAN_BLOCK_COLUMNS = 128
+_COSINE_BATCH_ROWS = 8
+
 
 def chemistry_feature_mask(schema):
     """Select fixed molecular descriptors, excluding dose/inventory/process fields."""
@@ -36,26 +40,60 @@ def chemistry_cosine_similarities(target, training, chemistry_mask):
 
     Raw descriptor units are retained. This is a descriptive representation
     comparison, with no error calibration or prediction-reliability threshold.
+
+    Keep the raw matrix borrowed, including read-only float32 memory maps.
+    Owned float64 matrices contain at most 128 selected columns for medians
+    or 8 training rows for cosine evaluation. The row norm also allocates a
+    same-sized square buffer. No full training-width dtype conversion occurs.
+    Fortran-order batches retain the dense implementation's norm reduction
+    layout; BLAS dot products can differ at floating-point rounding precision
+    when the matrix row count changes.
     """
     target = np.asarray(target, dtype=float).reshape(-1)
-    training = np.asarray(training, dtype=float)
+    training = np.asarray(training)
     mask = np.asarray(chemistry_mask, dtype=bool)
     if training.ndim != 2 or target.shape != (training.shape[1],) or mask.shape != target.shape:
         raise ValueError("Target, training matrix, and chemical mask must share an exact schema.")
     if not mask.any() or len(training) == 0:
         raise ValueError("Chemical similarity requires nonempty training rows and selected features.")
-    train = np.array(training[:, mask], copy=True)
+    selected = np.flatnonzero(mask)
     vector = np.array(target[mask], copy=True)
-    if np.isinf(train).any() or np.isinf(vector).any():
+    if np.isinf(vector).any():
         raise ValueError("Infinite chemical descriptors are invalid.")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        fill = np.nanmedian(train, axis=0)
-    fill = np.where(np.isfinite(fill), fill, 0.0)
-    train = np.where(np.isnan(train), fill, train)
-    vector = np.where(np.isnan(vector), fill, vector)
+
+    fill = np.empty(len(selected), dtype=float)
+    for start in range(0, len(selected), _MEDIAN_BLOCK_COLUMNS):
+        stop = min(start + _MEDIAN_BLOCK_COLUMNS, len(selected))
+        # Advanced column indexing owns its result. Conversion and median
+        # partitioning therefore touch only this block, never the input map.
+        block = np.asarray(training[:, selected[start:stop]], dtype=float, order="F")
+        if np.isinf(block).any():
+            raise ValueError("Infinite chemical descriptors are invalid.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            fill[start:stop] = np.nanmedian(block, axis=0, overwrite_input=True)
+        del block
+    fill[~np.isfinite(fill)] = 0.0
+    np.copyto(vector, fill, where=np.isnan(vector))
     target_norm = np.linalg.norm(vector)
-    train_norm = np.linalg.norm(train, axis=1)
-    denominator = target_norm * train_norm
-    return np.clip(np.divide(train @ vector, denominator,
-                             out=np.zeros(len(train), dtype=float), where=denominator > 0.0), -1.0, 1.0)
+    result = np.empty(len(training), dtype=float)
+    for start in range(0, len(training), _COSINE_BATCH_ROWS):
+        stop = min(start + _COSINE_BATCH_ROWS, len(training))
+        block = np.asarray(training[start:stop, selected], dtype=float, order="F")
+        np.copyto(block, fill, where=np.isnan(block))
+        if len(training) > 1 and len(block) == 1:
+            # A single-row array is C-contiguous as well as F-contiguous.
+            # The extra zero row keeps its norm on the original strided-axis
+            # reduction path instead of switching to contiguous pairwise sum.
+            padded = np.zeros((2, len(selected)), dtype=float, order="F")
+            padded[0] = block[0]
+            block = padded
+            del padded
+        train_norm = np.linalg.norm(block, axis=1)
+        denominator = target_norm * train_norm
+        similarities = np.clip(np.divide(block @ vector, denominator,
+            out=np.zeros(len(block), dtype=float), where=denominator > 0.0), -1.0, 1.0)
+        result[start:stop] = similarities[:stop - start]
+        # Release each owned row matrix before the next gather/conversion.
+        del block
+    return result

@@ -237,6 +237,10 @@ def _prepare_scored_raw_features(merged, raw_features, *, block_bytes=16 * 1024 
     mask = np.isfinite(scores)
     if not mask.any():
         raise ValueError("No scored records are available for training.")
+    if mask.all() and X.flags.c_contiguous:
+        # Every row is already eligible and in the required reduction order.
+        # Keep the existing float64 storage, including a read-only memmap.
+        return X, scores.astype(int), mask
     result = _bounded_empty((int(mask.sum()), X.shape[1]), dtype=float)
     columns = max(1, int(block_bytes) // max(len(X) * np.dtype(float).itemsize, 1))
     written = 0
@@ -256,6 +260,17 @@ def _prepare_scored_raw_features(merged, raw_features, *, block_bytes=16 * 1024 
     if not result.flags.c_contiguous:
         raise RuntimeError("Scored raw feature matrix must preserve C row order.")
     return result, scores[mask].astype(int), mask
+
+
+def _neighborhood_similarity_max(selector, template_row, training, chemistry_mask):
+    """Reuse the selector's exact full-population cosine maximum when present."""
+    value = getattr(selector, "metadata_", {}).get("max_feature_similarity")
+    if isinstance(value, (int, float, np.integer, np.floating)) and np.isfinite(value):
+        return float(value)
+    # Older selector implementations and independent test doubles lack this
+    # diagnostic. Preserve the established full-population calculation.
+    from bo_featurize import chemistry_similarity_to_training
+    return chemistry_similarity_to_training(template_row, training, chemistry_mask=chemistry_mask)
 
 
 def _log_recommend_phase(phase, matrix=None):
@@ -432,6 +447,9 @@ def _featurize_fresh(data_path=None):
     merged = fix_missingness(merge_data(df, inventory))
     X_final, merged, schema = assemble_raw_features_bounded(merged, inventory)
     X_raw, y_raw, mask = _prepare_scored_raw_features(merged, X_final)
+    # The assembly mapping is no longer needed once the scored C-order view
+    # exists. If both views share storage, X_raw retains the required owner.
+    del X_final
     y_raw = np.asarray(y_raw, dtype=float)
     schema = dict(schema)
     names = list(schema["feature_names"])
@@ -466,7 +484,7 @@ def _featurize_fresh(data_path=None):
     atomic_joblib(FEATURES_CKPT, payload)
     publish_companions(payload)
     print(f"[features] Raw matrix: {X_raw.shape}; train-only transforms are in each pipeline.")
-    del payload, X_final, X_raw
+    del payload, X_raw
     gc.collect()
     cached = _load(FEATURES_CKPT, mmap_mode="r")
     validated_feature_bundle(cached, provenance=identity)
@@ -1277,8 +1295,7 @@ def _run_recommend(args):
     from bo_core import (BOCheckpointer, SearchSpace, CandidateFeaturizer,
                          _compute_acquisition, NeighborhoodTemplateSelector,
                          TrustRegion, FeasibilityScorer, BatchSelector)
-    from bo_featurize import (TargetRecipeFeaturizer, chemistry_similarity_to_training,
-                              chemistry_feature_mask)
+    from bo_featurize import TargetRecipeFeaturizer, chemistry_feature_mask
     from recipe_contract import canonicalize_recipes
     from campaign_state import (canonical_target, campaign_identity, new_campaign,
                                 assimilate_completed_results, search_domain_descriptor,
@@ -1391,7 +1408,8 @@ def _run_recommend(args):
         metal_over_linker_ratio=fixed_ratio, total_volume_ml=volume)
     recipe_featurizer = TargetRecipeFeaturizer(
         target["smiles_precursor"], target["smiles_linker_1"], target["smiles_modulator"],
-        training, inventory, schema=schema, process_values=process_values, cosmo_mixer=mixer)
+        training, inventory, schema=schema, process_values=process_values, cosmo_mixer=mixer,
+        cache_rows=256, cache_bytes=64 * 1024 * 1024)
     _log_recommend_phase("target_featurization")
     template_row = np.asarray(recipe_featurizer(reference))[0]
     if template_row.shape != (X_cv.shape[1],):
@@ -1400,16 +1418,16 @@ def _run_recommend(args):
     meta["refeaturize"]["warnings"] = list(getattr(recipe_featurizer, "warnings_", []))
     _log_recommend_phase("target_features_ready")
 
+    chem_mask = chemistry_feature_mask(schema)
     selector = NeighborhoodTemplateSelector(training, X_cv, X_groups=X_groups,
-        X_names=X_names, chemistry_mask=chemistry_feature_mask(schema), linker_col=COLMAP["linker1"], precursor_col=COLMAP["precursor"],
+        X_names=X_names, chemistry_mask=chem_mask, linker_col=COLMAP["linker1"], precursor_col=COLMAP["precursor"],
         modulator_col=COLMAP["modulator"])
     center, spread, neighbors, _ = selector.select(
         target["smiles_linker_1"], target["smiles_precursor"], search.bounds,
         target_modulator_smiles=target["smiles_modulator"] or None,
         target_features=template_row)
     _log_recommend_phase("neighborhood_ready")
-    chem_mask = chemistry_feature_mask(schema)
-    max_similarity = chemistry_similarity_to_training(template_row, X_cv, chemistry_mask=chem_mask)
+    max_similarity = _neighborhood_similarity_max(selector, template_row, X_cv, chem_mask)
     meta["similarity"] = {"metric": "fixed_feature_cosine", "max_sim": max_similarity,
                           "status": "descriptive_unvalidated", "neighbors": 0 if neighbors is None else len(neighbors),
                           "interpretation": "Representation similarity, not predictive reliability or synthesis probability."}

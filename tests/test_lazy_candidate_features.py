@@ -229,8 +229,10 @@ class LazyCandidateTests(unittest.TestCase):
             compact_candidates, surrogate=surrogate)
         np.testing.assert_array_equal(values, reference)
         self.assertTrue(allocations)
-        self.assertEqual(max(seen), 256)
-        self.assertEqual(len(seen), 2*math.ceil(count/256))
+        raw_batch_rows = ns["_raw_feature_batch_rows"](lazy)
+        self.assertEqual(raw_batch_rows, 54)
+        self.assertEqual(max(seen), raw_batch_rows)
+        self.assertEqual(len(seen), 2*math.ceil(count/raw_batch_rows))
         self.assertEqual(sum(seen), 2*count)
         self.assertEqual(acquisition.metadata_["classifier_columns"], 3)
         with self.assertRaisesRegex(TypeError, "full materialization"):

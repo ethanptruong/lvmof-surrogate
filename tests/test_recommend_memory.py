@@ -46,10 +46,12 @@ def load_definitions(filename, names, namespace):
 class PredictionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        namespace = load_definitions("bo_core.py", {"RegressionSurrogate"}, {
+        namespace = load_definitions("bo_core.py", {"RegressionSurrogate", "_raw_feature_batch_rows"}, {
             "np": np,
             "RandomForestRegressor": RandomForestRegressor,
             "XGBRegressor": type("UnusedXGBRegressor", (), {}),
+            "_PREDICTION_BATCH_ROWS": 256,
+            "_RAW_FEATURE_BATCH_BYTES": 64 * 1024 * 1024,
         })
         cls.surrogate_class = namespace["RegressionSurrogate"]
 
