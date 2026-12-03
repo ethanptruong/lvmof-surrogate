@@ -9,9 +9,10 @@ import pandas as pd
 import streamlit as st
 
 from app.services.smiles_validator import SmilesCheck, render_png, validate
+from app.ui.idle_browser import render_idle_browser
 from app.ui.theme import friendly_columns
 
-# -- Lab branding ---
+# ── Lab branding ─────────────────────────────────────────────────────────────
 # Resolve the lab logo once at import time. The components module lives at
 # ``app/ui/components.py``, so the project root is two parents up.
 _PROJECT_ROOT = os.path.dirname(
@@ -27,6 +28,7 @@ def page_header(title: str, *, caption: Optional[str] = None) -> None:
     logo lives at ``docs/Picture2.png`` under the project root; if it's
     missing the header still renders without it.
     """
+    render_idle_browser()
     cols = st.columns([1, 6], vertical_alignment="center")
     with cols[0]:
         if os.path.exists(LAB_LOGO_PATH):
@@ -58,6 +60,8 @@ def smiles_input(label: str, key: str, *, required: bool, help_text: str = "") -
             st.error(check.error)
         else:
             st.success(f"Parsed: `{check.canonical}`")
+            if check.quality == "coordination_valence":
+                st.caption("Coordination-valence graph retained with its encoded bonds and charges; molecular identity metadata records this parser status.")
 
     with cols[1]:
         png = render_png(check, size_px=200)
@@ -70,7 +74,7 @@ def smiles_input(label: str, key: str, *, required: bool, help_text: str = "") -
 
 
 def status_pill(label: str, *, ok: bool) -> None:
-    """Small colored badge - green for OK, amber for warning."""
+    """Small colored badge — green for OK, amber for warning."""
     color = "#16a34a" if ok else "#f59e0b"
     st.markdown(
         f'<span style="background:{color}22;color:{color};'
@@ -100,6 +104,7 @@ def render_recommendations_table(
     top_n: int = 10,
     *,
     editor_key: Optional[str] = None,
+    editable: bool = True,
 ) -> Optional[pd.DataFrame]:
     """Editable BO recommendations table.
 
@@ -148,6 +153,10 @@ def render_recommendations_table(
         else:
             column_config[col] = st.column_config.Column(label=label)
 
+    if not editable:
+        st.dataframe(df, width="stretch", hide_index=True, column_config=column_config)
+        return df
+
     key = editor_key or f"rec_editor_{os.path.basename(csv_path)}"
     edited = st.data_editor(
         df,
@@ -172,82 +181,25 @@ def render_recommendations_table(
 
 
 def about_panel() -> None:
-    """Chemist-facing walkthrough of what this app does and how.
+    """Brief description of the current scientific workflow."""
+    with st.expander("How COMPASS works"):
+        st.markdown("""
+COMPASS prioritizes synthesis recipes using historical PXRD screening records.
+The regression model predicts the operational 0–9 score. Published LFBO uses
+improvement-weighted positive examples and all-observation negative references
+to rank canonical candidate recipes in the selected model representation.
 
-    Rendered on the landing page and the Home page so a new user can
-    open the app and understand the project without leaving Streamlit.
-    Kept in sync with `README.md` but written for a lab audience rather
-    than a software audience.
-    """
-    with st.expander("About this app", expanded=False):
-        st.markdown(
-            "### The problem\n"
-            "Low-Valent Metal-Organic Frameworks (LVMOFs) are built from "
-            "electron-rich, low-oxidation-state metals like Pd(0), Rh(I), "
-            "and Ir(I). They're notoriously hard to reproduce - small "
-            "changes in solvent ratio, temperature, stoichiometry, or "
-            "modulator can flip the product from fully crystalline to "
-            "completely amorphous. The Cohen Lab has accumulated hundreds "
-            "of LVMOF synthesis experiments over the years, but the "
-            "chemical space of metal precursors, linkers, modulators, and "
-            "process conditions is combinatorially huge, so pure "
-            "trial-and-error is slow and expensive.\n\n"
-            "### What this app does\n"
-            "It wraps a machine-learning **surrogate model** of "
-            "crystallinity around a **Bayesian Optimization (BO)** loop. "
-            "Given the ~750 historical experiments in "
-            "`data/Experiments_with_Calculated_Properties_no_linker.xlsx`, "
-            "the surrogate learns to predict the PXRD crystallinity "
-            "score (0-9, remapped to Amorphous / Partial / Crystalline) "
-            "from molecular + process descriptors. BO then uses those "
-            "predictions - together with the surrogate's uncertainty - "
-            "to suggest which experiment to run next.\n\n"
-            "### How the surrogate is built\n"
-            "- **Features (~10,000 raw, then MI-filtered):** metal-centre "
-            "descriptors, RDKit + Mordred ligand descriptors, DRFP "
-            "reaction fingerprints, ChemBERTa-2 embeddings, COSMO-RS "
-            "solvent-mixture moments, and process variables "
-            "(temperature, concentrations, equivalents, solvent "
-            "fractions, reaction time).\n"
-            "- **Selection:** variance threshold → mutual-information "
-            "selection with separate discrete/continuous budgets → "
-            "SMOTE inside each training fold only.\n"
-            "- **Cross-validation:** RepeatedStratifiedGroupKFold with "
-            "groups from KMeans on a 2D UMAP embedding, so chemically "
-            "similar experiments don't leak across folds.\n"
-            "- **Models:** six Frank-Hall ordinal pipelines "
-            "(RF / XGB × MI-only / CL+MI / CL-only). Hyperparameters "
-            "are tuned with Optuna (TPE, maximizing quadratic weighted "
-            "kappa).\n\n"
-            "### How Bayesian Optimization closes the loop\n"
-            "1. **Recommend** - you pick a linker/metal precursor/modulator "
-            "on the Recommend page; the surrogate scores a generated "
-            "candidate pool of process conditions and ranks the top "
-            "batch by the chosen acquisition (LFBO / EI / Thompson).\n"
-            "2. **Run the experiment** in the lab.\n"
-            "3. **Record Result** - enter the PXRD outcome; the "
-            "Excel dataset is updated in place.\n"
-            "4. **Retrain Model** - refresh the surrogate on the new "
-            "data (re-evaluate is minutes, full Optuna retune is "
-            "hours).\n"
-            "5. Repeat.\n\n"
-            "### Where to look for what\n"
-            "- **Recommend** - get next-experiment picks for a given "
-            "linker/metal precursor/modulator.\n"
-            "- **Record Result** - log the PXRD outcome of a completed "
-            "experiment.\n"
-            "- **Model Confidence** - surrogate calibration, "
-            "convergence, and BO performance plots.\n"
-            "- **BO Tools** - simulate (1 seed, fast) or evaluate "
-            "(multi-seed, per-cluster mean ± std) a BO configuration, "
-            "reset recommend state, inspect checkpoints.\n"
-            "- **Retrain Model** - re-featurize or retrain after new "
-            "data has been recorded.\n\n"
-            "For the full technical writeup - feature blocks, "
-            "dimensionality reduction, ordinal Frank-Hall decomposition, "
-            "evaluation metrics, and SHAP analysis - see `README.md` in "
-            "the repo."
-        )
+A precursor, linker, optional modulator and explicit planned duration define a
+request. Only completed linked laboratory results update campaign search state.
+Preview requests do not count as experiments. Record execution changes separately
+from the immutable recipes scored by the model.
+
+Ensemble spread is model disagreement. Chemistry similarity is a representation
+comparison. Neither is a validated probability of successful synthesis.
+Model Confidence lists archived evaluations with their population and provenance.
+Model Documentation distinguishes replay, withheld chemistry and prospective work.
+        """)
+
 
 
 def show_log_panel(log_lines: list[str], *, max_lines: int = 200, height: int = 280) -> None:

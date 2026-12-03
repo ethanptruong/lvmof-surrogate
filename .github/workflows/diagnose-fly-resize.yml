@@ -1,0 +1,58 @@
+name: Diagnose authorized COMPASS resource resize
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - scripts/diagnose_fly_resize.py
+      - .github/workflows/diagnose-fly-resize.yml
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: Attempt the authorized resource-only resize once
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130' && (github.event_name == 'push' || inputs.execute)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        timeout-minutes: 1
+        with:
+          python-version: "3.12"
+      - name: Verify resource-only guards without credentials
+        timeout-minutes: 1
+        run: python3 scripts/diagnose_fly_resize.py --self-test
+      - name: Install flyctl
+        timeout-minutes: 2
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Attempt one guarded resource-only resize
+        timeout-minutes: 6
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/diagnose_fly_resize.py --run
+      - name: Release owned fence and lease after verified recovery
+        if: always()
+        timeout-minutes: 2
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/diagnose_fly_resize.py --cleanup

@@ -1,0 +1,52 @@
+name: Transfer COMPASS source (encrypted)
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - .github/workflows/diagnose-compass.yml
+      - scripts/diagnose_fly.py
+      - scripts/snapshot_fly_source.py
+      - scripts/compass-transfer-public.pem
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-read-only-diagnostics
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify diagnostic parsers without credentials
+        run: python3 scripts/diagnose_fly.py --self-test
+      - name: Verify encrypted source transfer without credentials
+        run: python3 scripts/snapshot_fly_source.py --self-test
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Read deployment diagnostics
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NO_COLOR: "1"
+        run: python3 scripts/diagnose_fly.py
+      - name: Transfer deployed source with user-approved encryption
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          NO_COLOR: "1"
+        run: python3 scripts/snapshot_fly_source.py
+      - name: Retain encrypted source for one day
+        uses: actions/upload-artifact@v4
+        with:
+          name: compass-live-source-encrypted
+          path: ${{ runner.temp }}/compass-live-source.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

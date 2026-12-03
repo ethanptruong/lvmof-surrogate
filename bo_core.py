@@ -18,6 +18,9 @@ Classes:
 """
 
 import os
+import errno
+import shutil
+import tempfile
 import warnings
 from itertools import combinations
 
@@ -60,6 +63,120 @@ from cosmo_features import (
     compute_sigma_moments,
     CosmoMixer,
 )
+
+
+# Keep small runs in RAM. Wide candidate pools use an anonymous disk-backed
+# array so the kernel can reclaim their pages while the model is running.
+# This changes storage only, never the candidate count, dtype, or row order.
+_MATRIX_RAM_LIMIT_BYTES = 64 * 1024 * 1024
+_PREDICTION_BATCH_ROWS = 256
+_RAW_FEATURE_BATCH_BYTES = 64 * 1024 * 1024
+
+
+def _bounded_empty(shape, dtype=float):
+    dtype = np.dtype(dtype)
+    n_bytes = int(np.prod(shape)) * dtype.itemsize
+    if n_bytes <= _MATRIX_RAM_LIMIT_BYTES:
+        return np.empty(shape, dtype=dtype)
+
+    scratch_dir = os.environ.get("COMPASS_SCRATCH_DIR") or tempfile.gettempdir()
+    os.makedirs(scratch_dir, exist_ok=True)
+    available = shutil.disk_usage(scratch_dir).free
+    reserve = 64 * 1024 * 1024
+    if available < n_bytes + reserve:
+        raise OSError(
+            "Insufficient temporary disk space for the full candidate pool: "
+            f"need {n_bytes + reserve:,} bytes including reserve, "
+            f"available {available:,}."
+        )
+    # TemporaryFile is unlinked on Unix. Its mapping stays valid after the
+    # descriptor closes and is removed automatically even if a worker dies.
+    with tempfile.TemporaryFile(prefix="compass-matrix-", dir=scratch_dir) as fh:
+        fh.truncate(n_bytes)
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(fh.fileno(), 0, n_bytes)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    raise
+        return np.memmap(fh, mode="r+", dtype=dtype, shape=shape)
+
+
+def _row_slice(X, start, stop):
+    return X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
+
+
+def _raw_feature_batch_rows(X):
+    """Size raw inference blocks without materializing a lazy input matrix.
+
+    Budget at least float64 bytes per element because scientific transforms
+    convert raw numeric inputs to that dtype. Compact classifier prediction
+    retains its separate 256-row batching policy.
+    """
+    shape = getattr(X, "shape", ())
+    if len(shape) != 2 or shape[1] <= 0 or len(X) == 0:
+        # Leave empty and malformed feature validation to the fitted pipeline,
+        # preserving its established errors and empty-prediction behavior.
+        return _PREDICTION_BATCH_ROWS
+    itemsize = max(np.dtype(float).itemsize,
+                   np.dtype(getattr(X, "dtype", float)).itemsize)
+    row_bytes = int(shape[1]) * itemsize
+    if row_bytes > _RAW_FEATURE_BATCH_BYTES:
+        raise MemoryError("One complete raw feature row exceeds the 64 MiB inference workset.")
+    if min(len(X), _PREDICTION_BATCH_ROWS) * row_bytes <= _RAW_FEATURE_BATCH_BYTES:
+        return _PREDICTION_BATCH_ROWS
+    return min(_PREDICTION_BATCH_ROWS, _RAW_FEATURE_BATCH_BYTES // row_bytes)
+
+
+def _log_acquisition_phase(phase, shape):
+    """Emit coarse resource markers without input structures or source text."""
+    import time
+    try:
+        import resource
+        peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            resident_pages = int(fh.read().split()[1])
+        rss_mib = resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024.0 ** 2)
+        usage = f" rss_mib={rss_mib:.1f} peak_mib={peak_mib:.1f}"
+    except (ImportError, OSError, ValueError, IndexError):
+        usage = ""
+    print(f"[recommend_resource] time={time.time():.3f} phase={phase}"
+          f"{usage} rows={shape[0]} columns={shape[1]}", flush=True)
+
+
+def _log_acquisition_labels(mode, labels, tau, gamma, *, fallback_ei):
+    """Record label counts and the effective EI branch in the private job log."""
+    print(f"[acquisition_labels] mode={mode} observed_rows={len(labels)}"
+          f" positive_rows={int(labels.sum())} tau={float(tau):.12g}"
+          f" gamma={float(gamma):.12g} fallback_ei={int(fallback_ei)}",
+          flush=True)
+
+
+def _predict_positive_probability(classifier, X, positive_index):
+    values = np.empty(len(X), dtype=float)
+    for start in range(0, len(X), _PREDICTION_BATCH_ROWS):
+        stop = min(start + _PREDICTION_BATCH_ROWS, len(X))
+        values[start:stop] = classifier.predict_proba(
+            _row_slice(X, start, stop)
+        )[:, positive_index]
+    return values
+
+
+def _transform_candidate_matrix(surrogate, X):
+    """Transform a pool once without retaining full-width intermediates."""
+    if len(X) == 0:
+        return surrogate._transform_features(_row_slice(X, 0, 0))
+    transformed = None
+    batch_rows = _raw_feature_batch_rows(X)
+    for start in range(0, len(X), batch_rows):
+        stop = min(start + batch_rows, len(X))
+        batch = surrogate._transform_features(_row_slice(X, start, stop))
+        if transformed is None:
+            transformed = _bounded_empty((len(X), batch.shape[1]), batch.dtype)
+        transformed[start:stop] = batch
+    if isinstance(transformed, np.memmap):
+        transformed.flush()
+    return transformed
 
 
 # ---
@@ -209,64 +326,14 @@ class SolventMixer:
 # Leakage-free chemistry groups for BO evaluation
 # ---
 
-def compute_chemistry_groups(df, linker_col="smiles_linker_1", min_group_size=20):
-    """Assign each experiment a group label based on linker identity.
-
-    Unlike the KMeans groups (which are fit on UMAP of the entire dataset
-    and leak manifold structure), these groups are intrinsic to the
-    chemistry - they are deterministic properties of the molecule and
-    require zero fitting.  This makes them leakage-free for BO init/pool
-    splitting and evaluation.
-
-    Linkers with fewer than ``min_group_size`` experiments are merged into
-    a single 'rare' group so that every group is large enough for a
-    meaningful 30/70 split.
-
-    Parameters
-    ---
-    df : DataFrame - the masked experiment dataframe (rows match X_cv)
-    linker_col : str - column containing linker SMILES
-    min_group_size : int - groups smaller than this are merged
-
-    Returns
-    ---
-    groups : np.ndarray int (n,) - group labels starting from 0
-    group_names : list[str] - human-readable label for each group id
-    """
-    linker_ids, uniques = pd.factorize(df[linker_col].fillna("unknown"))
-
-    # Count per linker
-    counts = np.bincount(linker_ids)
-    # Merge small groups
-    rare_mask = counts < min_group_size
-    merged = linker_ids.copy()
-    rare_group = len(uniques)  # new id for merged group
-    for lid in np.where(rare_mask)[0]:
-        merged[linker_ids == lid] = rare_group
-
-    # Re-number to 0..n_groups-1
-    final_ids, final_uniques = pd.factorize(merged)
-
-    # Build readable names
-    group_names = []
-    for uid in final_uniques:
-        if uid == rare_group:
-            n_rare = int(rare_mask.sum())
-            group_names.append(f"rare ({n_rare} linkers)")
-        else:
-            smiles = str(uniques[uid])
-            short = smiles[:30] + "..." if len(smiles) > 30 else smiles
-            group_names.append(short)
-
-    groups = np.asarray(final_ids, dtype=int)
-    n_groups = int(groups.max()) + 1
-    print(f"[BO groups] Chemistry-based grouping: {n_groups} groups "
-          f"(from {len(uniques)} linkers, {int(rare_mask.sum())} merged as rare)")
-    for gid in range(n_groups):
-        print(f"    group {gid}: n={int((groups == gid).sum()):>4d}  "
-              f"{group_names[gid]}")
-
-    return groups, group_names
+def compute_chemistry_groups(df, linker_col="smiles_linker_1", min_group_size=None):
+    """Canonical precursor/two-linker groups, with no outcome-dependent merging."""
+    from scientific_contracts import canonical_chemistry_groups
+    if linker_col != "smiles_linker_1":
+        raise ValueError("Chemical grouping requires the declared precursor/two-linker schema.")
+    groups, identities = canonical_chemistry_groups(df)
+    names = [f"chemistry_group_{index}" for index in range(len(identities))]
+    return groups, names
 
 
 # ---
@@ -497,14 +564,20 @@ class RegressionSurrogate:
     z = (y - mu) / (sigma * scale) ~ N(0, 1), which EI assumes.
     """
 
-    def __init__(self, pipeline, model_type="rf"):
+    def __init__(self, pipeline, model_type="rf", *, calibration_mode="group", calibration_folds=5):
+        if calibration_mode not in ("group", "row", "disabled"):
+            raise ValueError("Calibration mode must be group, row, or disabled.")
         self.pipeline = pipeline
         self.model_type = model_type
-        self.bootstrap_ensemble = None  # set externally for XGB
-        self.sigma_scale_ = None        # computed on first fit
-        # Subclasses that transform y (e.g. RankingRegressionSurrogate) set
-        # this to False so tail-weights aren't applied in a space where the
-        # threshold doesn't correspond to the raw pxrd_score meaning.
+        self.bootstrap_ensemble = None
+        self.sigma_scale_ = None
+        self.calibration_mode = calibration_mode
+        self.calibration_folds = int(calibration_folds)
+        if self.calibration_folds < 2:
+            raise ValueError("At least two calibration folds are required.")
+        self.calibration_ = {"status": "unavailable", "reason": "not_fitted", "scale": None,
+                             "quantity": "ensemble_spread", "coverage_guarantee": False}
+        self.calibration_status_ = "unavailable"
         self.use_tail_weights = True
 
     def _tail_weights_for(self, y):
@@ -518,121 +591,116 @@ class RegressionSurrogate:
         """Name of the final pipeline step - used to route sample_weight."""
         return self.pipeline.steps[-1][0]
 
-    def fit(self, X, y):
-        sw = self._tail_weights_for(y)
-        fit_kwargs = {}
-        if sw is not None:
-            fit_kwargs[f"{self._regressor_step_name()}__sample_weight"] = sw
-
+    def fit(self, X, y, *, groups=None, calibrate=True):
+        y = np.asarray(y, dtype=float)
+        if y.ndim != 1 or len(y) != len(X) or not len(y) or not np.isfinite(y).all():
+            raise ValueError("Regression observations must be finite and aligned with feature rows.")
+        if groups is not None and len(groups) != len(y):
+            raise ValueError("Calibration groups must align with training observations.")
+        self.sigma_scale_ = None
+        self.calibration_ = {"status": "unavailable", "reason": "calibration_disabled", "scale": None,
+                             "quantity": "ensemble_spread", "coverage_guarantee": False}
+        self.calibration_status_ = "unavailable"
+        weights = self._tail_weights_for(y)
+        fit_kwargs = {} if weights is None else {self._regressor_step_name() + "__sample_weight": weights}
         self.pipeline.fit(X, y, **fit_kwargs)
-
         if self.bootstrap_ensemble is not None:
-            Xt = self._transform_features(X)
-            self.bootstrap_ensemble.fit(Xt, y, sample_weight=sw)
-
-        # One-time sigma calibration via K-fold CV
-        if self.sigma_scale_ is None:
-            self._calibrate_sigma(X, y)
-
+            self.bootstrap_ensemble.fit(self._transform_features(X), y, sample_weight=weights)
+        if calibrate and self.calibration_mode != "disabled":
+            self._calibrate_sigma(X, y, self.calibration_folds, groups=groups)
         return self
 
     # -- sigma calibration ---
 
-    def _calibrate_sigma(self, X, y, n_splits=5):
-        """Compute sigma scaling factor via K-fold cross-validation.
 
-        RF inter-tree std and XGB bootstrap std underestimate the true
-        predictive uncertainty.  This estimates a multiplicative factor so
-        that calibrated z-scores z = (y - mu) / (sigma * scale) have unit
-        variance, which is what EI's Gaussian assumption requires.
+    def _calibration_targets(self, y, train_indices, validation_indices):
+        return y[train_indices], y[validation_indices]
 
-        Called once on the first fit(); the factor is reused for subsequent
-        fits because it reflects the model architecture's inherent bias, not
-        the specific training-set size.
+    def _calibrate_sigma(self, X, y, n_splits=5, *, groups=None):
+        """Estimate a spread correction with explicit failure and split metadata.
+
+        RMS standardized residuals retain bias. The resulting calibration-fit
+        coverage is descriptive and does not constitute independent validation.
         """
-        from sklearn.model_selection import KFold
-
-        X = np.asarray(X)
+        from sklearn.model_selection import KFold, GroupKFold
+        from uncertainty_calibration import summarize_spread_calibration
+        X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float)
-        n = len(y)
-
-        if n < 2 * n_splits:
-            self.sigma_scale_ = 1.0
-            return
-
-        kf = KFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
-        z_all = []
-
-        for train_idx, val_idx in kf.split(X):
+        self.sigma_scale_ = None
+        split_kind = "held_out_chemistry_groups" if self.calibration_mode == "group" else "shuffled_rows_within_observed_population"
+        unavailable = {"status": "unavailable", "scale": None, "quantity": "ensemble_spread",
+                       "coverage_guarantee": False, "split_kind": split_kind, "n_calibration": 0}
+        if groups is not None:
+            groups = np.asarray(groups)
+            if groups.ndim != 1 or len(groups) != len(y) or pd.isna(groups).any():
+                raise ValueError("Calibration needs one nonmissing chemical group per row.")
+        if self.calibration_mode == "group":
+            if groups is None:
+                self.calibration_ = {**unavailable, "reason": "group_labels_required"}
+                self.calibration_status_ = "unavailable"
+                return
+            count = len(np.unique(groups))
+            if count < 2:
+                self.calibration_ = {**unavailable, "reason": "fewer_than_two_chemistry_groups"}
+                self.calibration_status_ = "unavailable"
+                return
+            splitter = GroupKFold(n_splits=min(int(n_splits), count))
+            splits = splitter.split(X, y, groups)
+        else:
+            if len(y) < 2:
+                self.calibration_ = {**unavailable, "reason": "insufficient_training_rows"}
+                self.calibration_status_ = "unavailable"
+                return
+            splitter = KFold(n_splits=min(int(n_splits), len(y)), shuffle=True, random_state=RANDOM_STATE)
+            splits = splitter.split(X, y)
+        observed, means, spreads = [], [], []
+        failures = []
+        fold_records = []
+        for train_indices, validation_indices in splits:
             try:
-                fold_pipe = clone(self.pipeline)
-                sw_fold = self._tail_weights_for(y[train_idx])
-                fold_fit_kwargs = {}
-                if sw_fold is not None:
-                    fold_fit_kwargs[
-                        f"{self._regressor_step_name()}__sample_weight"
-                    ] = sw_fold
-                fold_pipe.fit(X[train_idx], y[train_idx], **fold_fit_kwargs)
-
-                # Transform validation data through preprocessing steps
-                Xv = np.asarray(X[val_idx])
-                reg = None
-                for name, step in fold_pipe.steps:
-                    if isinstance(step, (RandomForestRegressor, XGBRegressor)):
-                        reg = step
-                        break
-                    Xv = step.transform(Xv)
-
-                if reg is None:
-                    continue
-
-                # Compute raw mu and sigma on validation fold
-                if self.model_type == "rf" and hasattr(reg, "estimators_"):
-                    preds = np.array(
-                        [t.predict(Xv) for t in reg.estimators_]
-                    )
-                    mu = preds.mean(axis=0)
-                    sigma = preds.std(axis=0)
-                elif (self.model_type == "xgb"
-                      and self.bootstrap_ensemble is not None):
-                    # Fit a small bootstrap ensemble on the fold
-                    Xt_train = np.asarray(X[train_idx])
-                    for name2, step2 in fold_pipe.steps:
-                        if isinstance(
-                            step2, (RandomForestRegressor, XGBRegressor)
-                        ):
-                            break
-                        Xt_train = step2.transform(Xt_train)
-                    fold_boot = XGBoostBootstrapEnsemble(
-                        self.bootstrap_ensemble.base_params,
-                        M=min(self.bootstrap_ensemble.M, 10),
-                        random_state=self.bootstrap_ensemble.random_state,
-                    )
-                    fold_boot.fit(Xt_train, y[train_idx], sample_weight=sw_fold)
-                    mu, sigma = fold_boot.predict(Xv)
+                training_y, validation_y = self._calibration_targets(y, train_indices, validation_indices)
+                pipeline = clone(self.pipeline)
+                weights = self._tail_weights_for(training_y)
+                options = {} if weights is None else {self._regressor_step_name() + "__sample_weight": weights}
+                pipeline.fit(X[train_indices], training_y, **options)
+                validation_X = X[validation_indices]
+                train_X = X[train_indices]
+                regressor = pipeline.steps[-1][1]
+                for _, step in pipeline.steps[:-1]:
+                    validation_X = step.transform(validation_X)
+                    train_X = step.transform(train_X)
+                if self.model_type == "rf" and hasattr(regressor, "estimators_"):
+                    predictions = np.asarray([t.predict(validation_X) for t in regressor.estimators_])
+                    mean, spread = predictions.mean(axis=0), predictions.std(axis=0)
+                elif self.model_type == "xgb" and self.bootstrap_ensemble is not None:
+                    bootstrap = XGBoostBootstrapEnsemble(self.bootstrap_ensemble.base_params,
+                        M=self.bootstrap_ensemble.M, random_state=self.bootstrap_ensemble.random_state)
+                    bootstrap.fit(train_X, training_y, sample_weight=weights)
+                    mean, spread = bootstrap.predict(validation_X)
                 else:
-                    continue
-
-                valid = sigma > 1e-10
-                if valid.sum() < 2:
-                    continue
-                z = (y[val_idx][valid] - mu[valid]) / sigma[valid]
-                z_all.extend(z.tolist())
-            except Exception:
-                continue
-
-        if len(z_all) < 10:
-            self.sigma_scale_ = 1.0
-            return
-
-        z_arr = np.array(z_all)
-        scale = float(np.std(z_arr))
-        self.sigma_scale_ = max(scale, 0.1)
-        print(
-            f"[Surrogate] sigma calibrated: scale={self.sigma_scale_:.3f} "
-            f"(raw z-std={scale:.3f}, mean_z={float(np.mean(z_arr)):+.3f}, "
-            f"n={len(z_all)})"
-        )
+                    raise ValueError("Configured model has no ensemble-spread estimator.")
+                observed.extend(np.asarray(validation_y, dtype=float).tolist())
+                means.extend(np.asarray(mean, dtype=float).tolist())
+                spreads.extend(np.asarray(spread, dtype=float).tolist())
+                record = {"train_rows": int(len(train_indices)), "validation_rows": int(len(validation_indices))}
+                if groups is not None:
+                    overlap = np.intersect1d(groups[train_indices], groups[validation_indices])
+                    record["overlapping_groups"] = int(len(overlap))
+                    if self.calibration_mode == "group" and len(overlap):
+                        raise RuntimeError("Calibration group leakage detected.")
+                fold_records.append(record)
+            except Exception as exc:
+                failures.append(type(exc).__name__)
+        self.calibration_ = summarize_spread_calibration(
+            observed, means, spreads, split_kind=split_kind,
+            failed_folds=len(failures), expected_rows=len(y))
+        self.calibration_["folds"] = fold_records
+        self.calibration_["fold_error_types"] = sorted(set(failures))
+        self.calibration_status_ = self.calibration_["status"]
+        if self.calibration_status_ == "estimated":
+            self.sigma_scale_ = float(self.calibration_["scale"])
+        print(f"[Surrogate] spread calibration status={self.calibration_status_} "
+              f"n={len(observed)} failed_folds={len(failures)}")
 
     # -- core methods ---
 
@@ -653,28 +721,51 @@ class RegressionSurrogate:
         return Xt
 
     def predict(self, X):
-        """Return (mu, sigma) with calibrated sigma."""
-        Xt = self._transform_features(X)
+        """Return (mu, sigma) without transforming the full pool at once.
+
+        Every fitted preprocessing step acts independently on rows. Keep
+        the same trees, bootstrap models, row order, and calibrated scale;
+        only bound the temporary matrices used during inference. Raw blocks
+        are capped by bytes as well as rows; compact inputs retain 256 rows.
+        """
+        n_rows = len(X)
+        mu = None
+        sigma = None
         reg = self._get_regressor()
-
-        if self.model_type == "rf":
-            # Inter-tree variance (SMAC, Hutter et al.)
-            predictions = np.array(
-                [tree.predict(Xt) for tree in reg.estimators_]
-            )
-            mu = predictions.mean(axis=0)
-            sigma = predictions.std(axis=0)
-        elif self.model_type == "xgb" and self.bootstrap_ensemble is not None:
-            mu, sigma = self.bootstrap_ensemble.predict(Xt)
-        else:
-            mu = reg.predict(Xt)
-            sigma = np.zeros_like(mu)
-
-        # Apply calibration scaling
         scale = self.sigma_scale_ if self.sigma_scale_ is not None else 1.0
-        sigma = sigma * scale
+        batch_rows = _raw_feature_batch_rows(X)
 
-        return mu, sigma
+        for start in range(0, n_rows, batch_rows):
+            stop = min(start + batch_rows, n_rows)
+            X_batch = X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]
+            Xt = self._transform_features(X_batch)
+
+            if self.model_type == "rf":
+                # Inter-tree variance (SMAC, Hutter et al.). Keep the same
+                # reduction as before to preserve mean/std numerics.
+                predictions = np.array(
+                    [tree.predict(Xt) for tree in reg.estimators_]
+                )
+                batch_mu = predictions.mean(axis=0)
+                batch_sigma = predictions.std(axis=0)
+            elif self.model_type == "xgb" and self.bootstrap_ensemble is not None:
+                batch_mu, batch_sigma = self.bootstrap_ensemble.predict(Xt)
+            else:
+                batch_mu = reg.predict(Xt)
+                batch_sigma = np.zeros_like(batch_mu)
+
+            calibrated_sigma = batch_sigma * scale
+            if mu is None:
+                # XGBoost returns float32 while sklearn RF returns float64.
+                # Preserve those dtypes as well as values: later acquisition
+                # arithmetic must use the same precision as the full call.
+                mu = np.empty(n_rows, dtype=np.asarray(batch_mu).dtype)
+                sigma = np.empty(n_rows, dtype=np.asarray(calibrated_sigma).dtype)
+            mu[start:stop] = batch_mu
+            sigma[start:stop] = calibrated_sigma
+
+        return ((np.empty(0, dtype=float), np.empty(0, dtype=float))
+                if mu is None else (mu, sigma))
 
     def predict_mean(self, X):
         mu, _ = self.predict(X)
@@ -701,140 +792,46 @@ class RankingRegressionSurrogate(RegressionSurrogate):
                APL Machine Learning 3(3), 2024.
     """
 
-    def __init__(self, pipeline, model_type="rf"):
-        super().__init__(pipeline, model_type)
+    def __init__(self, pipeline, model_type="rf", **kwargs):
+        super().__init__(pipeline, model_type, **kwargs)
         self._y_train_raw = None
-        # Rank normalization already flattens the 0-9 imbalance by mapping
-        # targets to uniform [0, 1].  Applying a raw-y tail threshold on top
-        # would double-penalize and use a meaningless cutoff in rank space.
         self.use_tail_weights = False
 
-    def fit(self, X, y):
+
+    @staticmethod
+    def _rank_targets(y):
         from scipy.stats import rankdata
-        self._y_train_raw = np.array(y, dtype=float)
-        n = len(y)
-        # Rank-normalize to [0, 1]: lowest rank → 0, highest rank → 1.
-        y_ranked = (rankdata(y, method="average") - 1.0) / max(n - 1, 1)
-        return super().fit(X, y_ranked)
+        y = np.asarray(y, dtype=float)
+        return (rankdata(y, method="average") - 1.0) / max(len(y)-1, 1)
 
-    def _calibrate_sigma(self, X, y_ranked, n_splits=5):
-        """Override: calibrate with per-fold rank normalization.
 
-        The parent receives globally-ranked y, but each CV fold must
-        independently rank-normalize its training portion so the fold's
-        model sees the same [0, 1] target distribution it would in
-        production.  Validation targets are mapped to rank space via the
-        fold's training CDF.
-        """
-        from sklearn.model_selection import KFold
-        from scipy.stats import rankdata
+    @staticmethod
+    def _training_cdf(values, training):
+        ordered = np.sort(np.asarray(training, dtype=float))
+        values = np.asarray(values, dtype=float)
+        left = np.searchsorted(ordered, values, side="left")
+        right = np.searchsorted(ordered, values, side="right")
+        return np.clip((left + right - 1.0) / (2.0 * max(len(ordered)-1, 1)), 0.0, 1.0)
 
-        y_raw = (self._y_train_raw
-                 if self._y_train_raw is not None
-                 else np.asarray(y_ranked, dtype=float))
+    def fit(self, X, y, *, groups=None, calibrate=True):
+        self._y_train_raw = np.asarray(y, dtype=float).copy()
+        if not np.isfinite(self._y_train_raw).all():
+            raise ValueError("Rank targets must be finite.")
+        return super().fit(X, self._rank_targets(y), groups=groups, calibrate=calibrate)
 
-        X = np.asarray(X)
-        n = len(y_raw)
-        if n < 2 * n_splits:
-            self.sigma_scale_ = 1.0
-            return
 
-        kf = KFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
-        z_all = []
 
-        for train_idx, val_idx in kf.split(X):
-            try:
-                # Per-fold rank normalization
-                y_fold_raw = y_raw[train_idx]
-                n_fold = len(y_fold_raw)
-                y_fold_ranked = (
-                    (rankdata(y_fold_raw, method="average") - 1.0)
-                    / max(n_fold - 1, 1)
-                )
-
-                # Map validation targets into the fold's rank space
-                y_val_ranked = np.array([
-                    float(np.clip(
-                        ((y_fold_raw <= v).sum() - 1) / max(n_fold - 1, 1),
-                        0.0, 1.0,
-                    ))
-                    for v in y_raw[val_idx]
-                ])
-
-                fold_pipe = clone(self.pipeline)
-                fold_pipe.fit(X[train_idx], y_fold_ranked)
-
-                Xv = np.asarray(X[val_idx])
-                reg = None
-                for name, step in fold_pipe.steps:
-                    if isinstance(
-                        step, (RandomForestRegressor, XGBRegressor)
-                    ):
-                        reg = step
-                        break
-                    Xv = step.transform(Xv)
-
-                if reg is None:
-                    continue
-
-                if self.model_type == "rf" and hasattr(reg, "estimators_"):
-                    preds = np.array(
-                        [t.predict(Xv) for t in reg.estimators_]
-                    )
-                    mu = preds.mean(axis=0)
-                    sigma = preds.std(axis=0)
-                elif (self.model_type == "xgb"
-                      and self.bootstrap_ensemble is not None):
-                    Xt_train = np.asarray(X[train_idx])
-                    for name2, step2 in fold_pipe.steps:
-                        if isinstance(
-                            step2, (RandomForestRegressor, XGBRegressor)
-                        ):
-                            break
-                        Xt_train = step2.transform(Xt_train)
-                    fold_boot = XGBoostBootstrapEnsemble(
-                        self.bootstrap_ensemble.base_params,
-                        M=min(self.bootstrap_ensemble.M, 10),
-                        random_state=self.bootstrap_ensemble.random_state,
-                    )
-                    fold_boot.fit(Xt_train, y_fold_ranked)
-                    mu, sigma = fold_boot.predict(Xv)
-                else:
-                    continue
-
-                valid = sigma > 1e-10
-                if valid.sum() < 2:
-                    continue
-                z = (y_val_ranked[valid] - mu[valid]) / sigma[valid]
-                z_all.extend(z.tolist())
-            except Exception:
-                continue
-
-        if len(z_all) < 10:
-            self.sigma_scale_ = 1.0
-            return
-
-        z_arr = np.array(z_all)
-        scale = float(np.std(z_arr))
-        self.sigma_scale_ = max(scale, 0.1)
-        print(
-            f"[Surrogate] sigma calibrated (ranking): "
-            f"scale={self.sigma_scale_:.3f} "
-            f"(raw z-std={scale:.3f}, mean_z={float(np.mean(z_arr)):+.3f}, "
-            f"n={len(z_all)})"
-        )
+    def _calibration_targets(self, y, train_indices, validation_indices):
+        raw = self._y_train_raw
+        if raw is None:
+            raise ValueError("Ranking calibration requires the original training outcomes.")
+        train = raw[train_indices]
+        return self._rank_targets(train), self._training_cdf(raw[validation_indices], train)
 
     def raw_to_rank(self, raw_score):
-        """Convert a raw pxrd_score to its rank-normalised equivalent.
-
-        Used to transform f_best into rank space before computing EI.
-        """
         if self._y_train_raw is None:
-            return float(raw_score)
-        frac = float((self._y_train_raw <= raw_score).sum() - 1) / max(
-            len(self._y_train_raw) - 1, 1
-        )
-        return float(np.clip(frac, 0.0, 1.0))
+            raise ValueError("Ranking model must be fitted before mapping raw utility.")
+        return float(self._training_cdf([raw_score], self._y_train_raw)[0])
 
 
 # ---
@@ -891,36 +888,19 @@ class OrdinalBOObjective:
     def __init__(self, gamma=BO_LFBO_GAMMA):
         self.gamma = gamma
 
+
+    def get_lfbo_training_design(self, y_observed):
+        from lfbo_reference import published_lfbo_design
+        return published_lfbo_design(y_observed, self.gamma)
+
     def get_lfbo_labels(self, y_observed):
-        """Generate binary labels and LFBO improvement weights.
-
-        Labels: z_i = I[y >= tau], where tau is the (1-gamma) quantile.
-        Weights: max(y_i - tau, eps) for positive class, 1.0 for negative.
-        Recovers Expected Improvement (EI) via the density-ratio framework
-        (Song et al., ICML 2022).
-
-        Returns (labels, tau, sample_weight).
-        """
-        tau = np.quantile(y_observed, 1.0 - self.gamma)
-        labels = (y_observed >= tau).astype(int)
-
-        # LFBO-EI: weight each positive by actual improvement above tau.
-        # Negative examples get uniform weight = 1.0.
-        pos_weights = np.maximum(y_observed - tau, 1e-6)
-        sample_weight = np.where(labels == 1, pos_weights, 1.0)
-        # Normalise positive weights so scale doesn't dominate negatives.
-        if labels.sum() > 0:
-            pos_mean = sample_weight[labels == 1].mean()
-            sample_weight = np.where(
-                labels == 1, sample_weight / pos_mean, 1.0
-            )
-
-        return labels, tau, sample_weight
+        """Expanded labels/weights: positive copies followed by all negatives."""
+        _, labels, weights, metadata = self.get_lfbo_training_design(y_observed)
+        return labels, metadata["threshold"], weights
 
     @staticmethod
     def is_degenerate(labels):
-        """Check if all labels are the same class."""
-        return labels.sum() == 0 or labels.sum() == len(labels)
+        return len(np.unique(labels)) < 2
 
 
 # ---
@@ -930,19 +910,20 @@ class EIAcquisition:
     """Expected Improvement using regression surrogate mean/variance."""
 
     def __init__(self, xi=BO_EI_XI):
-        self.xi = xi
+        self.xi = float(xi)
 
     def score(self, mu, sigma, f_best):
-        """Compute EI(x) for arrays of mu, sigma."""
-        with np.errstate(divide="ignore", invalid="ignore"):
-            improvement = mu - f_best - self.xi
-            Z = np.where(sigma > 1e-10, improvement / sigma, 0.0)
-            ei = np.where(
-                sigma > 1e-10,
-                improvement * norm.cdf(Z) + sigma * norm.pdf(Z),
-                np.maximum(improvement, 0.0),
-            )
-        return ei
+        mu, sigma = np.broadcast_arrays(np.asarray(mu, dtype=float), np.asarray(sigma, dtype=float))
+        if not (np.isfinite(mu).all() and np.isfinite(sigma).all() and np.isfinite(f_best)):
+            raise ValueError("EI requires finite means, spreads, and reference utility.")
+        if (sigma < 0).any():
+            raise ValueError("EI spread must be nonnegative.")
+        improvement = mu - float(f_best) - self.xi
+        result = np.maximum(improvement, 0.0)
+        positive = sigma > 0.0
+        z = np.divide(improvement, sigma, out=np.zeros_like(improvement), where=positive)
+        result = np.where(positive, improvement * norm.cdf(z) + sigma * norm.pdf(z), result)
+        return np.maximum(result, 0.0)
 
 
 class LFBOAcquisition:
@@ -958,198 +939,149 @@ class LFBOAcquisition:
         candidates rather than holding it fixed at the initial 25% quantile.
     """
 
-    def __init__(
-        self,
-        gamma=BO_LFBO_GAMMA,
-        random_state=RANDOM_STATE,
-        adaptive_gamma=BO_LFBO_ADAPTIVE_GAMMA,
-    ):
-        self.gamma_init     = gamma
-        self.random_state   = random_state
-        self.adaptive_gamma = adaptive_gamma
-        self.objective      = OrdinalBOObjective(gamma=gamma)
-        self.clf = RandomForestClassifier(
-            n_estimators=100,
-            max_depth=5,
-            random_state=random_state,
-            n_jobs=-1,
-        )
+    def __init__(self, gamma=BO_LFBO_GAMMA, random_state=RANDOM_STATE,
+                 adaptive_gamma=BO_LFBO_ADAPTIVE_GAMMA, *,
+                 representation="surrogate", zero_utility_policy="equal_priority"):
+        if representation not in ("surrogate", "raw"):
+            raise ValueError("LFBO representation must be 'surrogate' or explicit 'raw'.")
+        if zero_utility_policy not in ("equal_priority", "ei"):
+            raise ValueError("Unknown LFBO zero-utility policy.")
+        self.gamma_init = float(gamma)
+        self.random_state = int(random_state)
+        self.adaptive_gamma = bool(adaptive_gamma)
+        self.representation = representation
+        self.zero_utility_policy = zero_utility_policy
+        self.clf = RandomForestClassifier(n_estimators=100, max_depth=5,
+                                          random_state=random_state, n_jobs=1)
         self.fallback_ei = EIAcquisition()
+        self.metadata_ = {}
+        self.effective_method_ = None
+        self.fallback_reason_ = None
 
     # -- helpers ---
 
     def _gamma_t(self, n_observed):
-        """Anneal gamma from gamma_init toward 0.10 as observations grow."""
         if not self.adaptive_gamma:
             return self.gamma_init
-        # Smooth decay: starts at gamma_init, approaches 0.10 after ~100 obs.
         return max(0.10, self.gamma_init / (1.0 + n_observed / 50.0))
 
     # -- main ---
 
-    def score(self, X_observed, y_observed, X_candidates, surrogate=None):
-        """Return acquisition values for candidates.
 
-        Falls back to EI (if surrogate provided) or random when labels are
-        degenerate (all-zero or all-one).
-        """
-        gamma_t   = self._gamma_t(len(y_observed))
-        objective = OrdinalBOObjective(gamma=gamma_t)
-        labels, tau, sample_weight = objective.get_lfbo_labels(y_observed)
-
-        if objective.is_degenerate(labels):
-            if surrogate is not None:
-                mu, sigma = surrogate.predict(X_candidates)
-                return self.fallback_ei.score(mu, sigma, y_observed.max())
-            return np.random.RandomState(self.random_state).uniform(
-                size=len(X_candidates)
-            )
-
-        self.clf.fit(X_observed, labels, sample_weight=sample_weight)
-
-        pos_idx = list(self.clf.classes_).index(1)
-
-        proba = self.clf.predict_proba(X_candidates)
-        return proba[:, pos_idx]
+    def _training_design(self, y_observed, gamma):
+        from lfbo_reference import published_lfbo_design
+        return published_lfbo_design(y_observed, gamma)
 
 
-class LFBOSSLAcquisition(LFBOAcquisition):
-    """LFBO-SSL: surrogate-pseudo-labelled extension of LFBO-EI.
+    def _method_name(self):
+        return "lfbo"
 
-    Standard LFBO trains a classifier on the n_observed labelled rows only.
-    With small init sets (~10-30 syntheses) this leaves the classifier
-    chronically data-starved.  LFBO-SSL augments the classifier's training
-    set by pseudo-labelling every unevaluated pool candidate with the
-    regression surrogate's prediction, weighted by surrogate uncertainty so
-    confident predictions pull harder.
+    def score(self, X_observed, y_observed, X_candidates, surrogate=None, *, predictions=None):
+        if len(X_observed) != len(y_observed):
+            raise ValueError("LFBO features and observations must be aligned.")
+        gamma = self._gamma_t(len(y_observed))
+        indices, labels, sample_weight, design = self._training_design(y_observed, gamma)
+        method = self._method_name()
+        degenerate = len(np.unique(labels)) < 2
+        use_ei = degenerate and self.zero_utility_policy == "ei"
+        self.metadata_ = {
+            **design, "requested_method": method, "effective_method": method,
+            "status": "degenerate" if degenerate else "fitted",
+            "degeneracy_reason": "no_positive_utility" if degenerate else None,
+            "fallback_reason": None, "representation": self.representation,
+            "random_seed": self.random_state, "zero_utility_policy": self.zero_utility_policy,
+            "classifier": {"kind": "random_forest", "n_estimators": 100, "max_depth": 5, "n_jobs": 1},
+            "score_semantics": "weighted_classifier_priority_not_success_probability",
+        }
+        self.effective_method_ = method
+        self.fallback_reason_ = None
+        observed_labels = (np.asarray(y_observed, dtype=float) >= design["threshold"] if method == "lfbo_legacy" else np.asarray(y_observed, dtype=float) > design["threshold"])
+        _log_acquisition_labels(method, observed_labels, design["threshold"], gamma, fallback_ei=use_ei)
+        if degenerate:
+            if use_ei:
+                if surrogate is None:
+                    raise ValueError("Explicit EI fallback requires a fitted regression surrogate.")
+                mu, sigma = surrogate.predict(X_candidates) if predictions is None else predictions
+                best = float(np.max(y_observed))
+                if isinstance(surrogate, RankingRegressionSurrogate):
+                    best = surrogate.raw_to_rank(best)
+                self.effective_method_ = "ei"
+                self.fallback_reason_ = "explicit_zero_utility_policy"
+                self.metadata_.update(effective_method="ei", fallback_reason=self.fallback_reason_)
+                return self.fallback_ei.score(mu, sigma, best)
+            self.metadata_["tie_policy"] = "seeded_selection_among_equal_priorities"
+            return np.zeros(len(X_candidates), dtype=float)
 
-    Pseudo-label scheme
-    ---
-    For each candidate j in the pool:
-      mu_j, sigma_j = surrogate.predict(x_j)
-      pseudo_label_j = 1 if mu_j >= tau else 0
-      base_w_j       = pseudo_weight                       (default 0.3)
-      if use_sigma:  base_w_j *= 1 / (1 + sigma_j / sigma_median)
-      pseudo-positives also weighted by predicted improvement
-      max(mu_j - tau, eps), normalised so the mean positive weight matches
-      the observed-positive mean weight.
+        if self.representation == "surrogate":
+            if surrogate is None or not callable(getattr(surrogate, "_transform_features", None)):
+                raise ValueError("LFBO surrogate representation requires a fitted preprocessing pipeline.")
+            observed = _transform_candidate_matrix(surrogate, X_observed)
+            candidates = _transform_candidate_matrix(surrogate, X_candidates)
+            self.metadata_["representation"] = "fitted_surrogate_feature_pipeline"
+        else:
+            observed, candidates = X_observed, X_candidates
+            self.metadata_["representation"] = "explicit_raw_features"
+        if observed.shape[1] != candidates.shape[1]:
+            raise ValueError("LFBO observation and candidate representations disagree.")
+        self.metadata_["input_columns"] = int(X_observed.shape[1])
+        self.metadata_["classifier_columns"] = int(observed.shape[1])
+        design_X = _bounded_empty((len(indices), observed.shape[1]), dtype=np.float32)
+        for start in range(0, len(indices), _PREDICTION_BATCH_ROWS):
+            stop = min(start + _PREDICTION_BATCH_ROWS, len(indices))
+            block = observed.iloc[indices[start:stop]] if hasattr(observed, "iloc") else observed[indices[start:stop]]
+            design_X[start:stop] = block
+        if not np.isfinite(design_X).all():
+            raise ValueError("LFBO requires finite transformed features.")
+        _log_acquisition_phase("acquisition_classifier_fit", design_X.shape)
+        self.clf.fit(design_X, labels, sample_weight=sample_weight)
+        _log_acquisition_phase("acquisition_classifier_predict", candidates.shape)
+        return _predict_positive_probability(self.clf, candidates, list(self.clf.classes_).index(1))
 
-    Defensibility notes
-    ---
-    * Pseudo weights default to 0.3 - observed labels dominate.  A sweep over
-      {0.1, 0.3, 0.5, 1.0} should be reported alongside any headline result.
-    * Sigma calibration on the surrogate (RegressionSurrogate._calibrate_sigma)
-      is load-bearing: poorly-calibrated sigma makes the SSL weighting noise.
-    * Falls back to the parent LFBO path (no SSL) when:
-        - observed labels are degenerate (all-zero or all-one)
-        - surrogate is None
-        - no candidates in the pool
-    * Records `last_diagnostics` per call: n_pseudo_pos, frac_pseudo_pos,
-      sigma_median, sigma_p90, n_observed_pos.  Use this to audit whether
-      pseudo-labels are biasing toward an unrealistic hit rate.
-    """
 
-    def __init__(
-        self,
-        gamma=BO_LFBO_GAMMA,
-        random_state=RANDOM_STATE,
-        adaptive_gamma=BO_LFBO_ADAPTIVE_GAMMA,
-        pseudo_weight=None,
-        use_sigma=None,
-    ):
-        super().__init__(
-            gamma=gamma,
-            random_state=random_state,
-            adaptive_gamma=adaptive_gamma,
-        )
-        # Resolve config defaults at construction so callers can override per-run
-        from config import BO_LFBO_SSL_PSEUDO_WEIGHT, BO_LFBO_SSL_USE_SIGMA
-        self.pseudo_weight = (
-            BO_LFBO_SSL_PSEUDO_WEIGHT if pseudo_weight is None else pseudo_weight
-        )
-        self.use_sigma = (
-            BO_LFBO_SSL_USE_SIGMA if use_sigma is None else use_sigma
-        )
-        self.last_diagnostics = {}
 
-    def score(self, X_observed, y_observed, X_candidates, surrogate=None):
-        if surrogate is None or len(X_candidates) == 0:
-            return super().score(
-                X_observed, y_observed, X_candidates, surrogate=surrogate
-            )
+class LegacyLFBOAcquisition(LFBOAcquisition):
+    """Named historical comparator. Not published LFBO-EI and never a default."""
 
-        gamma_t   = self._gamma_t(len(y_observed))
-        objective = OrdinalBOObjective(gamma=gamma_t)
-        labels, tau, sample_weight = objective.get_lfbo_labels(y_observed)
+    def __init__(self, gamma=BO_LFBO_GAMMA, random_state=RANDOM_STATE,
+                 adaptive_gamma=BO_LFBO_ADAPTIVE_GAMMA, *, representation="raw"):
+        super().__init__(gamma, random_state, adaptive_gamma,
+                         representation=representation, zero_utility_policy="ei")
 
-        if objective.is_degenerate(labels):
-            return super().score(
-                X_observed, y_observed, X_candidates, surrogate=surrogate
-            )
+    def _method_name(self):
+        return "lfbo_legacy"
 
-        mu_pool, sigma_pool = surrogate.predict(X_candidates)
-        mu_pool    = np.asarray(mu_pool,    dtype=float)
-        sigma_pool = np.asarray(sigma_pool, dtype=float)
+    def _training_design(self, y_observed, gamma):
+        y = np.asarray(y_observed, dtype=float)
+        if y.ndim != 1 or not len(y) or not np.isfinite(y).all():
+            raise ValueError("Legacy LFBO requires finite observations.")
+        tau = float(np.quantile(y, 1.0 - gamma))
+        labels = (y >= tau).astype(int)
+        weights = np.where(labels == 1, np.maximum(y - tau, 1e-6), 1.0)
+        if labels.sum():
+            weights = np.where(labels == 1, weights / weights[labels == 1].mean(), 1.0)
+        metadata = {
+            "formula_version": "compass-legacy-exclusive-negatives-epsilon-ties-v1",
+            "utility": "historical_positive_improvement_with_epsilon",
+            "threshold": tau, "gamma": float(gamma), "observed_rows": int(len(y)),
+            "positive_rows": int(labels.sum()), "negative_reference_rows": int((labels == 0).sum()),
+            "tie_policy": "positive_epsilon", "weight_normalization": "positive_class_mean_only",
+        }
+        return np.arange(len(y)), labels, weights, metadata
 
-        pseudo_labels = (mu_pool >= tau).astype(int)
+class LFBOSSLAcquisition:
+    """Reserved experimental method, disabled until a versioned evaluation exists."""
 
-        # Base pseudo weight
-        pseudo_w = np.full(len(X_candidates), float(self.pseudo_weight))
-
-        # Sigma-based confidence reweighting: confident (low sigma) predictions
-        # carry more influence.  Use median sigma as the scale so the weighting
-        # is invariant to absolute sigma units.
-        sigma_median = float(np.median(sigma_pool)) if len(sigma_pool) else 1.0
-        if self.use_sigma and sigma_median > 1e-10:
-            pseudo_w = pseudo_w / (1.0 + sigma_pool / sigma_median)
-
-        # LFBO-EI improvement weighting on pseudo-positives, mirroring the
-        # observed-side scheme so positives use the same weighting language.
-        pos_mask = pseudo_labels == 1
-        if pos_mask.any():
-            pos_improve = np.maximum(mu_pool[pos_mask] - tau, 1e-6)
-            # Normalise pseudo-positive weights so their mean matches the
-            # observed-positive mean weight; preserves the relative scale
-            # between observed and pseudo training rows.
-            obs_pos_mean = (
-                float(sample_weight[labels == 1].mean())
-                if (labels == 1).any() else 1.0
-            )
-            pseudo_pos_w = pos_improve / max(pos_improve.mean(), 1e-6) * obs_pos_mean
-            pseudo_w[pos_mask] = pseudo_w[pos_mask] * pseudo_pos_w
-
-        # Stack observed + pseudo training data
-        X_combined = np.vstack([X_observed, X_candidates])
-        y_combined = np.concatenate([labels, pseudo_labels])
-        w_combined = np.concatenate([sample_weight, pseudo_w])
-
-        # Diagnostics for audit / reporting
-        self.last_diagnostics = {
-            "n_observed":        int(len(labels)),
-            "n_observed_pos":    int(labels.sum()),
-            "n_pseudo":          int(len(pseudo_labels)),
-            "n_pseudo_pos":      int(pseudo_labels.sum()),
-            "frac_pseudo_pos":   float(pseudo_labels.mean()),
-            "sigma_median":      sigma_median,
-            "sigma_p90":         float(np.percentile(sigma_pool, 90))
-                                  if len(sigma_pool) else 0.0,
-            "tau":               float(tau),
-            "gamma_t":           float(gamma_t),
+    def __init__(self, *args, **kwargs):
+        self.metadata_ = {
+            "requested_method": "lfbo_ssl", "effective_method": None,
+            "status": "disabled", "reason": "experimental_pseudo_label_policy_not_validated",
         }
 
-        # Guard: pseudo-labels can be all-zero or all-one when surrogate is very
-        # over- or under-predictive.  Combined with observed labels this is fine
-        # because labels still has both classes (we returned early otherwise),
-        # but assert just in case.
-        if len(np.unique(y_combined)) < 2:
-            return super().score(
-                X_observed, y_observed, X_candidates, surrogate=surrogate
-            )
-
-        self.clf.fit(X_combined, y_combined, sample_weight=w_combined)
-        pos_idx = list(self.clf.classes_).index(1)
-        proba = self.clf.predict_proba(X_candidates)
-        return proba[:, pos_idx]
+    def score(self, *args, **kwargs):
+        raise ValueError(
+            "LFBO-SSL is disabled pending a separately versioned evaluation and "
+            "a bounded total pseudo-label-weight policy. Select published LFBO."
+        )
 
 
 class ThompsonSamplingAcquisition:
@@ -1157,34 +1089,20 @@ class ThompsonSamplingAcquisition:
 
     def __init__(self, random_state=RANDOM_STATE):
         self.rng = np.random.RandomState(random_state)
+        self.tree_index_ = None
 
-    def score(self, surrogate, X_candidates):
-        """Sample a single tree prediction as the acquisition value.
-
-        When the sampled tree produces a constant prediction for all candidates
-        (e.g. fixed-chemistry search where all candidates share the same
-        molecular features and fall into one RF leaf), the acquisition is
-        uninformative.  In that case, retry up to min(n_trees, 20) times to
-        find an informative tree.  If no informative tree is found, fall back
-        to the ensemble mean plus independent Gaussian noise scaled by the
-        ensemble standard deviation, which is a well-known approximate-TS
-        strategy.
-        """
-        Xt = surrogate._transform_features(X_candidates)
-        reg = surrogate._get_regressor()
-        if hasattr(reg, "estimators_"):
-            n_trees = len(reg.estimators_)
-            max_tries = min(n_trees, 20)
-            for _ in range(max_tries):
-                tree_idx = self.rng.randint(n_trees)
-                preds = reg.estimators_[tree_idx].predict(Xt)
-                if np.std(preds) > 1e-8:
-                    return preds
-            # All sampled trees degenerate → approximate TS fallback
-            mu, sigma = surrogate.predict(X_candidates)
-            return mu + self.rng.randn(len(mu)) * np.maximum(sigma, 1e-6)
-        else:
-            return reg.predict(Xt)
+    def score(self, surrogate, X_candidates, *, predictions=None):
+        regressor = surrogate._get_regressor()
+        if not isinstance(regressor, RandomForestRegressor) or not hasattr(regressor, "estimators_"):
+            raise ValueError("Random-tree acquisition requires a fitted regression forest.")
+        self.tree_index_ = int(self.rng.randint(len(regressor.estimators_)))
+        tree = regressor.estimators_[self.tree_index_]
+        result = np.empty(len(X_candidates), dtype=float)
+        for start in range(0, len(X_candidates), _PREDICTION_BATCH_ROWS):
+            stop = min(start + _PREDICTION_BATCH_ROWS, len(X_candidates))
+            features = surrogate._transform_features(_row_slice(X_candidates, start, stop))
+            result[start:stop] = tree.predict(features)
+        return result
 
 
 # ---
@@ -1194,323 +1112,293 @@ class BatchSelector:
     """Batch selection via Constant Liar, Kriging Believer, or Diverse Greedy."""
 
     # Process-parameter columns used for diversity distance.
-    _PROC_COLS = ["temperature_k", "linker_conc", "phi_1", "equivalents",
-                  "metal_over_linker_ratio"]
+    _PROC_COLS = ["temperature_k", "linker_conc", "equivalents", "metal_over_linker_ratio",
+                  "reaction_hours", "total_solvent_volume_ml"]
+
 
     @staticmethod
-    def diverse_greedy(
-        surrogate, X_train, y_train, X_candidates,
-        candidates_df, acquisition_name, batch_size,
-        diversity_lambda=0.3,
-        acq_vals=None,
-        **acq_kwargs,
-    ):
-        """Greedy quality-diversity batch selection.
+    def _choose(scores, rng):
+        finite = np.isfinite(scores)
+        if not finite.any():
+            raise ValueError("No remaining eligible unique candidate.")
+        best = np.max(scores[finite])
+        return int(rng.choice(np.flatnonzero(finite & (scores == best))))
 
-        Addresses the core failure of kriging_believer + LFBO: with n~750+,
-        adding one hallucinated point barely moves the LFBO classifier, so all
-        batch members receive identical acquisition values.
-
-        Instead, score ALL candidates once with the acquisition function, then
-        select the batch greedily by maximising:
-
-            combined(x) = (1 - lambda) * af_norm(x)
-                        + lambda       * min_dist(x, already_selected)
-
-        where min_dist is computed over normalised process-parameter space plus
-        a solvent-identity bonus, so the strategy naturally diversifies across
-        both conditions and solvents.
-
-        Distance metric (bounded to [0, 1]):
-            proc_d  = ||x_proc_i - x_proc_j||_2 / sqrt(n_proc_dims)   (normalised)
-            sol_d   = 1 if solvent_1 differs, else 0
-            dist    = 0.5 * proc_d + 0.5 * sol_d
-
-        Parameters
-        ---
-        diversity_lambda : float in [0, 1]
-            Weight on diversity vs. acquisition quality.
-            0 = pure acquisition (same as argmax), 1 = pure diversity.
-            Default 0.3 gives quality-first with meaningful spread.
-
-        Returns
-        ---
-        selected_indices : list[int]  length batch_size
-        combined_scores  : np.ndarray  length len(candidates_df), combined score
-                           for selected members; nan for non-selected candidates.
-        """
-        n_cand = X_candidates.shape[0]
-
-        # --- Step 1: score all candidates once (or use pre-computed values) ---
-        # When acq_vals is provided by the caller (e.g. main.py after applying
-        # a degenerate-acquisition fallback), skip recomputation so the batch
-        # selector and the headline acquisition see the same numbers.
+    @staticmethod
+    def diverse_greedy(surrogate, X_train, y_train, X_candidates, candidates_df,
+                       acquisition_name, batch_size, diversity_lambda=.3, acq_vals=None, **acq_kwargs):
+        from recipe_contract import canonical_mixture, physical_recipe_keys
+        n = len(X_candidates)
+        if not 0.0 <= float(diversity_lambda) <= 1.0 or int(batch_size) < 1:
+            raise ValueError("Invalid diversity weight or batch size.")
         if acq_vals is None:
-            acq_vals = _compute_acquisition(
-                acquisition_name, surrogate, X_train, y_train,
-                X_candidates, **acq_kwargs
-            )
-
-        af_min, af_max = acq_vals.min(), acq_vals.max()
-        af_norm = (acq_vals - af_min) / (af_max - af_min + 1e-9)
-
-        # --- Step 2: build normalised process-param matrix ---
-        # When candidates_df is None (simulation mode), use the full feature
-        # matrix for distance computation.
-        proc_cols = ([c for c in BatchSelector._PROC_COLS
-                      if c in candidates_df.columns]
-                     if candidates_df is not None else [])
-        if proc_cols:
-            proc = candidates_df[proc_cols].values.astype(float)
-            p_min = proc.min(axis=0)
-            p_rng = proc.max(axis=0) - p_min
-            p_rng[p_rng < 1e-9] = 1.0
-            proc_norm = (proc - p_min) / p_rng          # each col in [0,1]
-            n_proc = len(proc_cols)
+            acq_vals = _compute_acquisition(acquisition_name, surrogate, X_train, y_train, X_candidates, **acq_kwargs)
+        acquisition = np.asarray(acq_vals, dtype=float)
+        if acquisition.shape != (n,) or not np.isfinite(acquisition).all():
+            raise ValueError("Batch acquisition values must be finite and aligned.")
+        eligible = np.asarray(acq_kwargs.get("feasible_mask", np.ones(n, dtype=bool)), dtype=bool)
+        if eligible.shape != (n,):
+            raise ValueError("Candidate feasibility mask is misaligned.")
+        if candidates_df is not None:
+            if len(candidates_df) != n:
+                raise ValueError("Recipe and feature rows are misaligned.")
+            keys = physical_recipe_keys(candidates_df)
+            columns = [c for c in BatchSelector._PROC_COLS if c in candidates_df]
+            process = candidates_df[columns].to_numpy(dtype=float) if columns else np.zeros((n, 1))
+            mixtures = []
+            for _, row in candidates_df.iterrows():
+                first, second, fraction = canonical_mixture(row["solvent_1"], row.get("solvent_2"), row.get("phi_1", 1.0))
+                mixtures.append({first: fraction, **({second: 1.0-fraction} if second else {})})
         else:
-            # Simulation mode or no process columns: use full feature space
-            proc_norm = X_candidates.copy()
-            p_min = proc_norm.min(axis=0)
-            p_rng = proc_norm.max(axis=0) - p_min
-            p_rng[p_rng < 1e-9] = 1.0
-            proc_norm = (proc_norm - p_min) / p_rng
-            n_proc = proc_norm.shape[1]
-
-        solvents = (candidates_df["solvent_1"].values
-                    if candidates_df is not None
-                    and "solvent_1" in candidates_df.columns else None)
-
-        def _dist(i, j):
-            proc_d = np.linalg.norm(proc_norm[i] - proc_norm[j]) / np.sqrt(n_proc)
-            sol_d  = 1.0 if (solvents is not None and solvents[i] != solvents[j]) else 0.0
-            return 0.5 * proc_d + 0.5 * sol_d
-
-        def _min_dist_to_selected(i, selected):
-            return min(_dist(i, s) for s in selected)
-
-        # --- Step 3: greedy selection ---
-        selected = []
-        masked   = np.zeros(n_cand, dtype=bool)
-
-        for step in range(batch_size):
-            if step == 0:
-                scores = af_norm.copy()
+            keys = np.asarray(acq_kwargs.get("recipe_keys", np.arange(n)), dtype=object)
+            if surrogate is not None and callable(getattr(surrogate, "_transform_features", None)):
+                process = _transform_candidate_matrix(surrogate, X_candidates)
             else:
-                div_scores = np.array([
-                    _min_dist_to_selected(i, selected) if not masked[i] else -np.inf
-                    for i in range(n_cand)
-                ])
-                scores = (1.0 - diversity_lambda) * af_norm + diversity_lambda * div_scores
+                process = np.asarray(X_candidates, dtype=float)
+            mixtures = None
+        if len(np.unique(keys[eligible])) < int(batch_size):
+            raise ValueError("Requested batch exceeds the number of eligible distinct recipes.")
+        if not np.isfinite(process).all():
+            raise ValueError("Diversity distances require finite transformed features.")
+        lower = process.min(axis=0)
+        scale = process.max(axis=0) - lower
+        process = (process - lower) / np.where(scale > 0.0, scale, 1.0)
+        width = max(1, process.shape[1])
+        denominator = float(np.ptp(acquisition))
+        normalized = (acquisition - acquisition.min()) / (denominator if denominator > 0 else 1.0)
 
-            scores[masked] = -np.inf
-            best = int(np.argmax(scores))
-            selected.append(best)
-            masked[best] = True
+        def distance(a, b):
+            numeric = float(np.linalg.norm(process[a] - process[b]) / np.sqrt(width))
+            if mixtures is None:
+                return numeric
+            components = set(mixtures[a]) | set(mixtures[b])
+            composition = .5 * sum(abs(mixtures[a].get(s, 0)-mixtures[b].get(s, 0)) for s in components)
+            return .5 * numeric + .5 * composition
 
-        # Build per-candidate combined scores (nan for non-batch rows)
-        combined = np.full(n_cand, np.nan)
-        for step, idx in enumerate(selected):
-            if step == 0:
-                combined[idx] = af_norm[idx]
+        rng = np.random.RandomState(acq_kwargs.get("random_state", RANDOM_STATE))
+        chosen, combined = [], np.full(n, np.nan)
+        blocked = ~eligible.copy()
+        for _ in range(int(batch_size)):
+            if not chosen:
+                scores = normalized.copy()
             else:
-                combined[idx] = (
-                    (1.0 - diversity_lambda) * af_norm[idx]
-                    + diversity_lambda * _min_dist_to_selected(idx, selected[:step])
-                )
+                diversity = np.asarray([min(distance(i, j) for j in chosen) for i in range(n)])
+                scores = (1.0-diversity_lambda)*normalized + diversity_lambda*diversity
+            scores[blocked] = -np.inf
+            index = BatchSelector._choose(scores, rng)
+            chosen.append(index)
+            combined[index] = scores[index]
+            blocked |= keys == keys[index]
+        return chosen, combined
 
-        return selected, combined
 
     @staticmethod
-    def constant_liar(
-        surrogate, X_train, y_train, X_candidates,
-        acquisition_fn, acquisition_name, batch_size,
-        f_best, **acq_kwargs
-    ):
-        """Select batch_size candidates using constant liar (hallucinate f_best)."""
-        selected_indices = []
-        X_aug = np.array(X_train, copy=True) if isinstance(X_train, np.ndarray) else X_train.copy()
-        y_aug = np.array(y_train, copy=True)
-
-        for i in range(batch_size):
-            _kwargs = dict(acq_kwargs)
-            _kwargs["random_state"] = acq_kwargs.get("random_state", RANDOM_STATE) + i
-            acq_vals = _compute_acquisition(
-                acquisition_name, surrogate, X_aug, y_aug,
-                X_candidates, **_kwargs
-            )
-            # Mask already selected
-            for idx in selected_indices:
-                acq_vals[idx] = -np.inf
-            best_idx = np.argmax(acq_vals)
-            selected_indices.append(best_idx)
-
-            # Hallucinate with f_best
-            if isinstance(X_candidates, np.ndarray):
-                new_x = X_candidates[best_idx:best_idx+1]
+    def _fantasy(surrogate, X_train, y_train, X_candidates, acquisition_name,
+                 batch_size, *, lie=None, **kwargs):
+        import copy
+        # Fantasy fitting must not mutate the scientific model used for displayed
+        # predictions, explanations, or calibration diagnostics.
+        working = copy.deepcopy(surrogate)
+        X_aug = np.asarray(X_train, dtype=float).copy()
+        y_aug = np.asarray(y_train, dtype=float).copy()
+        keys = np.asarray(kwargs.get("recipe_keys", np.arange(len(X_candidates))), dtype=object)
+        eligible = np.asarray(kwargs.get("feasible_mask", np.ones(len(X_candidates), dtype=bool)), dtype=bool)
+        if keys.shape != (len(X_candidates),) or eligible.shape != keys.shape:
+            raise ValueError("Fantasy batch recipe identifiers or constraints are misaligned.")
+        if int(batch_size) > len(np.unique(keys[eligible])):
+            raise ValueError("Requested fantasy batch exceeds distinct eligible recipes.")
+        penalties = np.asarray(kwargs.get("feasibility_weights", np.ones(len(X_candidates))), dtype=float)
+        if penalties.shape != keys.shape or not np.isfinite(penalties).all() or (penalties < 0).any():
+            raise ValueError("Invalid recipe feasibility weights.")
+        selected, blocked = [], ~eligible.copy()
+        rng = np.random.RandomState(kwargs.get("random_state", RANDOM_STATE))
+        trace = kwargs.get("batch_metadata")
+        for step in range(int(batch_size)):
+            local = dict(kwargs)
+            report = {}
+            local.update(metadata=report, random_state=int(kwargs.get("random_state", RANDOM_STATE))+step)
+            # Precomputed predictions and a fitted classifier describe the
+            # original observations, not the current fantasy training data.
+            for stale in ("predictions", "lfbo_instance", "lfbo_ssl_instance"):
+                local.pop(stale, None)
+            scores = _compute_acquisition(acquisition_name, working, X_aug, y_aug, X_candidates, **local)
+            scores = scores * penalties
+            scores[blocked] = -np.inf
+            index = BatchSelector._choose(scores, rng)
+            selected.append(index)
+            blocked |= keys == keys[index]
+            new_X = np.asarray(_row_slice(X_candidates, index, index+1), dtype=float)
+            if lie is None:
+                value = float(working.predict_mean(new_X)[0])
+                if isinstance(working, RankingRegressionSurrogate):
+                    value = float(np.quantile(working._y_train_raw, np.clip(value, 0.0, 1.0)))
+                value = float(np.clip(np.round(value), 0.0, 9.0))
+                report["fantasy_policy"] = "mean_projected_to_ordinal_score"
             else:
-                new_x = X_candidates.iloc[best_idx:best_idx+1].values
-            X_aug = np.vstack([X_aug, new_x]) if isinstance(X_aug, np.ndarray) else \
-                    pd.concat([X_aug, pd.DataFrame(new_x, columns=X_aug.columns)], ignore_index=True)
-            y_aug = np.append(y_aug, f_best)
-
-            surrogate.fit(X_aug, y_aug)
-
-        return selected_indices
+                value = float(lie)
+                report["fantasy_policy"] = "fixed_raw_utility"
+            report.update(batch_step=step, selected_index=index, fantasy_utility=value,
+                          fantasy_calibration_disabled=True)
+            if trace is not None:
+                trace.append(report)
+            if step + 1 < int(batch_size):
+                X_aug = np.vstack([X_aug, new_X])
+                y_aug = np.append(y_aug, value)
+                working.fit(X_aug, y_aug, calibrate=False)
+        return selected
 
     @staticmethod
-    def kriging_believer(
-        surrogate, X_train, y_train, X_candidates,
-        acquisition_fn, acquisition_name, batch_size,
-        **acq_kwargs
-    ):
-        """Select batch_size candidates using kriging believer (hallucinate mu(x))."""
-        selected_indices = []
-        X_aug = np.array(X_train, copy=True) if isinstance(X_train, np.ndarray) else X_train.copy()
-        y_aug = np.array(y_train, copy=True)
+    def constant_liar(surrogate, X_train, y_train, X_candidates, acquisition_fn,
+                      acquisition_name, batch_size, f_best=None, **kwargs):
+        value = float(np.max(y_train) if f_best is None else f_best)
+        return BatchSelector._fantasy(surrogate, X_train, y_train, X_candidates,
+                                      acquisition_name, batch_size, lie=value, **kwargs)
 
-        for i in range(batch_size):
-            _kwargs = dict(acq_kwargs)
-            _kwargs["random_state"] = acq_kwargs.get("random_state", RANDOM_STATE) + i
-            acq_vals = _compute_acquisition(
-                acquisition_name, surrogate, X_aug, y_aug,
-                X_candidates, **_kwargs
-            )
-            for idx in selected_indices:
-                acq_vals[idx] = -np.inf
-            best_idx = np.argmax(acq_vals)
-            selected_indices.append(best_idx)
-
-            # Hallucinate with surrogate prediction
-            if isinstance(X_candidates, np.ndarray):
-                new_x = X_candidates[best_idx:best_idx+1]
-            else:
-                new_x = X_candidates.iloc[best_idx:best_idx+1].values
-            mu_hallucinated = surrogate.predict_mean(
-                new_x if isinstance(X_candidates, np.ndarray) else
-                pd.DataFrame(new_x, columns=X_candidates.columns)
-            )[0]
-            # Round to nearest integer so y_aug stays integer-valued:
-            # mutual_info_classif (used in AdaptiveSelectKBest) rejects
-            # continuous-typed arrays.
-            mu_hallucinated = np.round(mu_hallucinated)
-            X_aug = np.vstack([X_aug, new_x]) if isinstance(X_aug, np.ndarray) else \
-                    pd.concat([X_aug, pd.DataFrame(new_x, columns=X_aug.columns)], ignore_index=True)
-            y_aug = np.append(y_aug, mu_hallucinated)
-
-            surrogate.fit(X_aug, y_aug)
-
-        return selected_indices
+    @staticmethod
+    def kriging_believer(surrogate, X_train, y_train, X_candidates, acquisition_fn,
+                        acquisition_name, batch_size, **kwargs):
+        return BatchSelector._fantasy(surrogate, X_train, y_train, X_candidates,
+                                      acquisition_name, batch_size, **kwargs)
 
 
-def _compute_acquisition(
-    name, surrogate, X_train, y_train, X_candidates, **kwargs
-):
-    """Dispatch acquisition function by name.
-
-    Supported names: "lfbo", "lfbo_ssl", "ei", "thompson", "random", "consensus".
-    """
+def _compute_acquisition(name, surrogate, X_train, y_train, X_candidates, **kwargs):
+    """Score candidates and fill the optional JSON-native ``metadata`` mapping."""
+    predictions = kwargs.get("predictions")
+    report = {"requested_method": name, "effective_method": name,
+              "fallback_reason": None, "random_seed": int(kwargs.get("random_state", RANDOM_STATE))}
     if name == "ei":
-        mu, sigma = surrogate.predict(X_candidates)
-        f_best = kwargs.get("f_best", y_train.max())
-        # If surrogate is ranking-based, convert f_best to rank space.
+        mu, sigma = surrogate.predict(X_candidates) if predictions is None else predictions
+        best = float(kwargs.get("f_best", np.max(y_train)))
         if isinstance(surrogate, RankingRegressionSurrogate):
-            f_best = surrogate.raw_to_rank(f_best)
-        return EIAcquisition(xi=kwargs.get("xi", BO_EI_XI)).score(mu, sigma, f_best)
-
-    elif name == "lfbo":
-        lfbo = kwargs.get("lfbo_instance") or LFBOAcquisition(
-            gamma=kwargs.get("gamma", BO_LFBO_GAMMA),
-            random_state=kwargs.get("random_state", RANDOM_STATE),
-            adaptive_gamma=kwargs.get(
-                "lfbo_adaptive_gamma", BO_LFBO_ADAPTIVE_GAMMA
-            ),
-        )
-        return lfbo.score(X_train, y_train, X_candidates, surrogate=surrogate)
-
+            best = surrogate.raw_to_rank(best)
+        scores = EIAcquisition(xi=kwargs.get("xi", BO_EI_XI)).score(mu, sigma, best)
+        report.update(formula_version="gaussian-ei-v1", representation="regression_mean_and_ensemble_spread",
+                      uncertainty_semantics="ensemble_spread_not_validated_predictive_distribution")
+    elif name in ("lfbo", "lfbo_legacy"):
+        cls = LegacyLFBOAcquisition if name == "lfbo_legacy" else LFBOAcquisition
+        instance = kwargs.get("lfbo_instance")
+        if instance is None or (name == "lfbo_legacy") != isinstance(instance, LegacyLFBOAcquisition):
+            options = {"gamma": kwargs.get("gamma", BO_LFBO_GAMMA),
+                       "random_state": kwargs.get("random_state", RANDOM_STATE),
+                       "adaptive_gamma": kwargs.get("lfbo_adaptive_gamma", BO_LFBO_ADAPTIVE_GAMMA),
+                       "representation": kwargs.get("representation", "raw" if name == "lfbo_legacy" else "surrogate")}
+            if name == "lfbo":
+                options["zero_utility_policy"] = kwargs.get("zero_utility_policy", "equal_priority")
+            instance = cls(**options)
+        scores = instance.score(X_train, y_train, X_candidates, surrogate=surrogate, predictions=predictions)
+        report.update(instance.metadata_)
     elif name == "lfbo_ssl":
-        lfbo_ssl = kwargs.get("lfbo_ssl_instance") or LFBOSSLAcquisition(
-            gamma=kwargs.get("gamma", BO_LFBO_GAMMA),
-            random_state=kwargs.get("random_state", RANDOM_STATE),
-            adaptive_gamma=kwargs.get(
-                "lfbo_adaptive_gamma", BO_LFBO_ADAPTIVE_GAMMA
-            ),
-            pseudo_weight=kwargs.get("lfbo_ssl_pseudo_weight"),
-            use_sigma=kwargs.get("lfbo_ssl_use_sigma"),
-        )
-        return lfbo_ssl.score(
-            X_train, y_train, X_candidates, surrogate=surrogate
-        )
-
+        return LFBOSSLAcquisition().score()
     elif name == "consensus":
-        return _consensus_acquisition(
-            surrogate, X_train, y_train, X_candidates, **kwargs
-        )
-
+        components = {}
+        local = dict(kwargs)
+        local["component_metadata"] = components
+        local.pop("metadata", None)
+        scores = _consensus_acquisition(surrogate, X_train, y_train, X_candidates, **local)
+        report.update(formula_version="experimental-rank-consensus-v1", status="experimental", components=components)
     elif name == "thompson":
-        ts = ThompsonSamplingAcquisition(
-            random_state=kwargs.get("random_state", RANDOM_STATE)
-        )
-        return ts.score(surrogate, X_candidates)
-
+        if not getattr(surrogate, "model_type", None) == "rf":
+            raise ValueError("Tree-sampling acquisition requires a random-forest surrogate.")
+        sampler = ThompsonSamplingAcquisition(random_state=kwargs.get("random_state", RANDOM_STATE))
+        scores = sampler.score(surrogate, X_candidates, predictions=predictions)
+        report["sampled_tree_index"] = sampler.tree_index_
+        report.update(formula_version="random-forest-tree-sampling-v1",
+                      score_semantics="random_tree_prediction_not_posterior_sample")
     elif name == "random":
-        return np.random.RandomState(
-            kwargs.get("random_state", RANDOM_STATE)
-        ).uniform(size=len(X_candidates))
-
+        scores = np.random.RandomState(kwargs.get("random_state", RANDOM_STATE)).uniform(size=len(X_candidates))
+        report.update(formula_version="seeded-uniform-priority-v1")
     else:
         raise ValueError(f"Unknown acquisition: {name}")
+    scores = np.asarray(scores, dtype=float)
+    if scores.shape != (len(X_candidates),) or not np.isfinite(scores).all():
+        raise ValueError("Acquisition returned invalid or nonfinite candidate scores.")
+    report["constant_scores"] = bool(len(scores) == 0 or np.ptp(scores) == 0)
+    if kwargs.get("metadata") is not None:
+        kwargs["metadata"].clear()
+        kwargs["metadata"].update(report)
+    return scores
 
 
-def _consensus_acquisition(
-    surrogate, X_train, y_train, X_candidates, *,
-    top_k_frac=0.10, **kwargs
-):
-    """Consensus acquisition: intersect top-K picks from EI and LFBO.
-
-    1. Score all candidates with both EI and LFBO.
-    2. Percentile-rank each into [0, 1].
-    3. Candidates in the top ``top_k_frac`` of *both* methods get a boosted
-       combined score (mean of the two ranks + 1.0 bonus).
-    4. All other candidates are scored by their LFBO rank alone, so when the
-       intersection is empty the result is equivalent to pure LFBO.
-
-    Returns an acquisition-value array (higher is better) of length
-    ``len(X_candidates)``.
-    """
-    n = len(X_candidates)
-    top_k = max(1, int(n * top_k_frac))
-
-    # --- score with both methods ---
-    ei_vals = _compute_acquisition(
-        "ei", surrogate, X_train, y_train, X_candidates, **kwargs
-    )
-    lfbo_vals = _compute_acquisition(
-        "lfbo", surrogate, X_train, y_train, X_candidates, **kwargs
-    )
-
-    # --- percentile-rank into [0, 1] ---
+def _consensus_acquisition(surrogate, X_train, y_train, X_candidates, *, top_k_frac=.10, **kwargs):
+    """Explicit experimental rank consensus, with component provenance."""
     from scipy.stats import rankdata
-    ei_rank = rankdata(ei_vals, method="average") / n
-    lfbo_rank = rankdata(lfbo_vals, method="average") / n
-
-    # --- identify top-K sets ---
-    ei_topk = set(np.argsort(ei_vals)[-top_k:])
-    lfbo_topk = set(np.argsort(lfbo_vals)[-top_k:])
-    overlap = ei_topk & lfbo_topk
-
-    # --- build combined score ---
-    # Base: LFBO rank (so fallback = pure LFBO ordering)
-    combined = lfbo_rank.copy()
-    # Consensus candidates: mean of both ranks + bonus so they always rank above
-    for idx in overlap:
-        combined[idx] = (ei_rank[idx] + lfbo_rank[idx]) / 2.0 + 1.0
-
-    return combined
+    n = len(X_candidates)
+    if not 0.0 < float(top_k_frac) <= 1.0:
+        raise ValueError("Consensus top fraction must be in (0,1].")
+    if n == 0:
+        return np.empty(0, dtype=float)
+    reports, values = {}, {}
+    options = dict(kwargs)
+    options.pop("metadata", None)
+    options.pop("component_metadata", None)
+    for name in ("ei", "lfbo"):
+        report = {}
+        values[name] = _compute_acquisition(name, surrogate, X_train, y_train, X_candidates,
+                                             metadata=report, **options)
+        reports[name] = report
+    ranks = {name: rankdata(score, method="average")/n for name, score in values.items()}
+    rng = np.random.RandomState(kwargs.get("random_state", RANDOM_STATE))
+    count = max(1, int(n*top_k_frac))
+    sets = {}
+    for name, score in values.items():
+        permutation = rng.permutation(n)
+        order = permutation[np.argsort(score[permutation], kind="stable")]
+        sets[name] = set(order[-count:])
+    result = ranks["lfbo"].copy()
+    for index in sets["ei"] & sets["lfbo"]:
+        result[index] = .5*(ranks["ei"][index]+ranks["lfbo"][index])+1.0
+    if kwargs.get("component_metadata") is not None:
+        kwargs["component_metadata"].update(reports)
+    return result
 
 
 # ---
 # CandidateFeaturizer
 # ---
+
+class CandidateFeatureRows:
+    """Build exact raw features only for bounded requested candidate rows.
+
+    The small recipe frame is frozen when this view is constructed. It uses
+    the same row builder as ``CandidateFeaturizer.featurize`` and retains no
+    full raw feature matrix. Implicit NumPy conversion is rejected so a new
+    caller cannot silently restore the full-pool memory/disk requirement.
+    """
+
+    ndim = 2
+    dtype = np.dtype(float)
+
+    def __init__(self, featurizer, candidates_df):
+        self._featurizer = featurizer
+        self._recipes = candidates_df.copy(deep=True)
+        self.shape = (len(self._recipes), len(featurizer.X_names))
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __array__(self, dtype=None, copy=None):
+        raise TypeError("Raw candidate features require bounded row slices; full materialization is disabled.")
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            if len(key) != 2:
+                raise IndexError("Candidate feature indexing requires rows and columns.")
+            rows, columns = key
+        else:
+            rows, columns = key, slice(None)
+        scalar_row = isinstance(rows, (int, np.integer)) and not isinstance(rows, (bool, np.bool_))
+        if scalar_row:
+            block = self._recipes.iloc[[int(rows)]]
+        else:
+            block = self._recipes.iloc[rows]
+        if not isinstance(block, pd.DataFrame):
+            raise TypeError("Candidate rows require integer, slice, or positional-array indices.")
+        if len(block) > _PREDICTION_BATCH_ROWS:
+            raise ValueError(f"Candidate feature slices are limited to {_PREDICTION_BATCH_ROWS} rows.")
+        values = (self._featurizer._featurize_rows(block) if len(block)
+                  else np.empty((0, self.shape[1]), dtype=float))
+        return values[0, columns] if scalar_row else values[:, columns]
+
 class CandidateFeaturizer:
     """Convert BO knobs → full X_cv-compatible feature matrix.
 
@@ -1526,194 +1414,115 @@ class CandidateFeaturizer:
       5. Interaction terms - recomputed from updated normalised process values
     """
 
-    def __init__(
-        self,
-        template_row,
-        X_names,
-        X_cv,
-        process_cols_present,
-        cosmo_mixer=None,
-        total_volume_ml=TOTAL_VOLUME_ML,
-    ):
-        self.template_row = np.array(template_row).flatten()
+    def __init__(self, template_row, X_names, X_cv, process_cols_present,
+                 cosmo_mixer=None, total_volume_ml=TOTAL_VOLUME_ML, *,
+                 schema=None, recipe_featurizer=None, process_bounds=None,
+                 fixed_process=None, modulator_present=True):
+        self.template_row = np.asarray(template_row, dtype=float).reshape(-1)
         self.X_names = list(X_names)
         self.process_cols_present = list(process_cols_present)
         self.cosmo_mixer = cosmo_mixer
         self.total_volume_ml = float(total_volume_ml)
-
-        # name → column index lookup
-        self._idx = {name: i for i, name in enumerate(X_names)}
-
-        # Infer MinMax scale for each process column from training X_cv.
-        # proc_raw:X columns hold the raw values → use their min/max to normalise
-        # the corresponding proc:X (normalised) columns.
-        self._proc_scale: dict = {}   # bare_col → (vmin, vmax)
-        for col in process_cols_present:
-            raw_key = f"proc_raw:{col}"
-            i = self._idx.get(raw_key)
-            if i is not None:
-                col_vals = X_cv[:, i]
-                self._proc_scale[col] = (
-                    float(np.nanmin(col_vals)),
-                    float(np.nanmax(col_vals)),
-                )
+        self.schema = schema
+        self.recipe_featurizer = recipe_featurizer
+        self.fixed_process = dict(fixed_process or {})
+        self.modulator_present = bool(modulator_present)
+        if len(self.X_names) != len(self.template_row) or len(set(self.X_names)) != len(self.X_names):
+            raise ValueError("Candidate features require unique ordered names matching the target width.")
+        if np.ndim(X_cv) != 2 or X_cv.shape[1] != len(self.X_names):
+            raise ValueError("Training and target feature schemas disagree.")
+        if any(str(name).startswith("chem_") for name in self.X_names):
+            raise ValueError("Positional chemistry catalogs are not valid scientific feature schemas.")
+        if schema is not None and list(schema.get("feature_names", ())) != self.X_names:
+            raise ValueError("Candidate feature order differs from the authoritative raw schema.")
+        if recipe_featurizer is not None and list(getattr(recipe_featurizer, "feature_names", ())) != self.X_names:
+            raise ValueError("Recipe feature builder has a different ordered schema.")
+        self._idx = {name: i for i, name in enumerate(self.X_names)}
+        self._proc_scale = dict(process_bounds or {})
+        normalized = [name[5:] for name in self.X_names if name.startswith("proc:")]
+        for name in normalized:
+            if name not in self._proc_scale:
+                raise ValueError("Normalized process features require explicit fitted training bounds.")
+        for name, bounds in self._proc_scale.items():
+            if len(bounds) != 2 or not np.isfinite(bounds).all() or bounds[1] < bounds[0]:
+                raise ValueError("Invalid fitted process normalization bounds.")
+        dependent = any(name.startswith(("perlig_", "inv_num_", "inventory_")) for name in self.X_names)
+        if dependent and recipe_featurizer is None:
+            raise ValueError("Dose-dependent inventory descriptors require full recipe feature rebuilding.")
 
     # -- helpers ---
 
-    def _norm(self, col: str, raw_val) -> float:
-        """MinMax-normalise raw_val using training scale for this column."""
-        scale = self._proc_scale.get(col)
-        if scale is None:
-            return float(raw_val)
-        vmin, vmax = scale
-        if vmax == vmin:
-            return 0.0
-        return float(np.clip((raw_val - vmin) / (vmax - vmin), 0.0, 1.0))
+    def _norm(self, col, raw_val):
+        return float(self._norm_arr(col, np.asarray([raw_val], dtype=float))[0])
 
-    def _norm_arr(self, col: str, raw_vals: np.ndarray) -> np.ndarray:
-        scale = self._proc_scale.get(col)
-        if scale is None:
-            return raw_vals.astype(float)
-        vmin, vmax = scale
-        if vmax == vmin:
-            return np.zeros_like(raw_vals, dtype=float)
-        return np.clip((raw_vals - vmin) / (vmax - vmin), 0.0, 1.0).astype(float)
+    def _norm_arr(self, col, raw_vals):
+        if col not in self._proc_scale:
+            raise ValueError("Missing explicit fitted normalization range for process field " + col)
+        lower, upper = self._proc_scale[col]
+        raw = np.asarray(raw_vals, dtype=float)
+        # Match un-clipped MinMaxScaler semantics. Extrapolation is visible.
+        return (raw - lower) / (upper - lower if upper > lower else 1.0)
 
-    def _set(self, X: np.ndarray, key: str, vals: np.ndarray) -> None:
-        """Write vals into column *key* if it exists."""
-        idx = self._idx.get(key)
-        if idx is not None:
-            X[:, idx] = vals
+    def _set(self, X, key, vals):
+        if key in self._idx:
+            X[:, self._idx[key]] = vals
 
-    def _set_proc(self, X: np.ndarray, col: str, raw_vals: np.ndarray) -> None:
-        """Set both proc_raw:col and proc:col for a process variable."""
-        self._set(X, f"proc_raw:{col}", raw_vals)
-        self._set(X, f"proc:{col}", self._norm_arr(col, raw_vals))
+    def _set_proc(self, X, column, raw):
+        self._set(X, "proc_raw:" + column, raw)
+        if "proc:" + column in self._idx:
+            self._set(X, "proc:" + column, self._norm_arr(column, raw))
 
     # -- main ---
 
-    def featurize(self, candidates_df: pd.DataFrame) -> np.ndarray:
-        """Return full feature matrix (n_candidates × n_features)."""
-        n = len(candidates_df)
-        X = np.tile(self.template_row, (n, 1))
 
-        # -- 1. Scalar process knobs ---
-        for col in BO_CONTROLLABLE_PARAMS:
-            if col in ("phi_1",):
-                continue   # handled separately below
-            if col in candidates_df.columns:
-                self._set_proc(X, col, candidates_df[col].values.astype(float))
+    def lazy(self, candidates_df):
+        """Return bounded row access for serving without a full raw pool."""
+        return CandidateFeatureRows(self, candidates_df)
 
-        # -- 1a. metal_over_linker_ratio (BO_OPTIONAL_PARAMS, not in the loop) --
-        # Always write the ratio into proc:/proc_raw: slots when present in
-        # candidates_df.  This covers both --bo-include-mlr (LHS-sampled ratio)
-        # and fixed-chemistry mode (ratio broadcast to a stoichiometric scalar
-        # upstream).  Without this, the direct ratio feature cell stays at the
-        # template value, creating a mismatch with derived metal_conc and the
-        # proc_int:*metal_ratio* interaction terms.
-        if "metal_over_linker_ratio" in candidates_df.columns:
-            self._set_proc(
-                X, "metal_over_linker_ratio",
-                candidates_df["metal_over_linker_ratio"].values.astype(float),
-            )
+    def featurize(self, candidates_df):
+        shape = (len(candidates_df), len(self.X_names))
+        X = _bounded_empty(shape, dtype=float)
+        for start in range(0, len(candidates_df), _PREDICTION_BATCH_ROWS):
+            stop = min(start + _PREDICTION_BATCH_ROWS, len(candidates_df))
+            X[start:stop] = self._featurize_rows(candidates_df.iloc[start:stop])
+        if isinstance(X, np.memmap):
+            X.flush()
+        return X
 
-        # -- 1b. Fix total_solvent_volume_ml to the configured synthesis volume --
-        self._set_proc(X, "total_solvent_volume_ml",
-                       np.full(n, self.total_volume_ml))
-
-        # -- 2. phi_1 → solvent fractions ---
-        # Force pure-solvent_1 fractions when solvent_2 is missing so the
-        # process features stay consistent with the COSMO mixer (which treats
-        # an empty solvent_2 as pure sol1 regardless of phi_1).  Without this
-        # guard, a single-solvent candidate with LHS-sampled phi_1=0.3 gets
-        # featurized as "30% sol1 + 70% nothing", which mismatches both the
-        # COSMO row and the training-data convention (pure rows have phi_1=1).
-        phi_1 = np.clip(
-            candidates_df.get("phi_1", pd.Series(np.ones(n))).values.astype(float),
-            0.0, 1.0,
-        )
-        sol2_arr = candidates_df.get(
-            "solvent_2", pd.Series([""] * n)
-        ).values
-        sol2_missing = np.array([
-            (s is None)
-            or (isinstance(s, float) and np.isnan(s))
-            or (str(s).strip().upper() in ("", "NAN", "NONE"))
-            for s in sol2_arr
-        ])
-        phi_1_eff = np.where(sol2_missing, 1.0, phi_1)
-        self._set_proc(X, "solvent_1_fraction", phi_1_eff)
-        self._set_proc(X, "solvent_2_fraction", 1.0 - phi_1_eff)
-        # Use the effective phi_1 downstream (e.g. COSMO) so every per-row
-        # value the surrogate sees agrees with the fraction columns.
-        phi_1 = phi_1_eff
-
-        # -- 3. Derive concentration cols from linker_conc + ratio + equiv --���--
-        if "linker_conc" in candidates_df.columns:
-            linker_conc = candidates_df["linker_conc"].values.astype(float)
-            ratio = candidates_df.get(
-                "metal_over_linker_ratio", pd.Series(np.ones(n))
-            ).values.astype(float)
-            ratio = np.where(ratio > 0, ratio, 1.0)
-            equiv = candidates_df.get(
-                "equivalents", pd.Series(np.ones(n))
-            ).values.astype(float)
-
-            # linker_conc is the direct BO knob (µmol/mL)
-            # metal_conc  = ratio * linker_conc
-            # mod_conc    = equiv * linker_conc
-            # total_conc  = linker_conc * (1 + ratio + equiv)
-            metal_conc  = ratio * linker_conc
-            mod_conc    = equiv * linker_conc
-            total_conc  = linker_conc * (1.0 + ratio + equiv)
-            umol_linker = linker_conc * self.total_volume_ml
-            umol_metal  = metal_conc  * self.total_volume_ml
-            umol_mod    = mod_conc    * self.total_volume_ml
-
-            for col, vals in [
-                ("linker_conc",          linker_conc),
-                ("metal_conc",           metal_conc),
-                ("mod_conc",             mod_conc),
-                ("total_conc",           total_conc),
-                ("umol_metal_precursor", umol_metal),
-                ("umol_linker",          umol_linker),
-                ("umol_modulator",       umol_mod),
-            ]:
-                self._set_proc(X, col, vals)
-
-        # -- 4. COSMO features from (sol1, sol2, phi_1) ---
-        if self.cosmo_mixer is not None and "solvent_1" in candidates_df.columns:
-            sol1_arr = candidates_df["solvent_1"].values
-            sol2_arr = candidates_df.get(
-                "solvent_2", pd.Series([""] * n)
-            ).values
-
-            for i in range(n):
-                cosmo = self.cosmo_mixer.compute(sol1_arr[i], sol2_arr[i], phi_1[i])
-                for col, val in cosmo.items():
-                    if np.isfinite(val):
-                        self._set_proc(X[i:i+1], col, np.array([val]))
-
-        # -- 5. Recompute interaction features ---
-        # Gather normalised values for the three terms involved
-        def _get_norm(col):
-            if col in candidates_df.columns:
-                return self._norm_arr(col, candidates_df[col].values.astype(float))
-            # Fall back to current (possibly updated) proc: column in X
-            proc_idx = self._idx.get(f"proc:{col}")
-            return X[:, proc_idx] if proc_idx is not None else np.zeros(n)
-
-        t  = _get_norm("temperature_k")
-        mr = _get_norm("metal_over_linker_ratio")
-        rh = _get_norm("reaction_hours")
-
-        self._set(X, "proc_int:temp_x_metal_ratio",      t  * mr)
-        self._set(X, "proc_int:temp_x_rxn_hours",         t  * rh)
-        self._set(X, "proc_int:metal_ratio_x_rxn_hours",  mr * rh)
-        self._set(X, "proc_int:temp_sq",                  t  ** 2)
-        self._set(X, "proc_int:metal_ratio_sq",           mr ** 2)
-        self._set(X, "proc_int:hightemp_flag",            (t > 0.85).astype(float))
-
+    def _featurize_rows(self, candidates_df):
+        if self.recipe_featurizer is not None:
+            X = np.asarray(self.recipe_featurizer(candidates_df), dtype=float)
+            if X.shape != (len(candidates_df), len(self.X_names)) or np.isinf(X).any():
+                raise ValueError("Recipe feature builder returned an invalid raw matrix.")
+            return X
+        from recipe_contract import canonicalize_recipes
+        values = candidates_df.copy()
+        for column, value in self.fixed_process.items():
+            if column not in values:
+                values[column] = value
+        canonical = canonicalize_recipes(values, modulator_present=self.modulator_present,
+                                         total_volume_ml=self.total_volume_ml, deduplicate=False)
+        # A caller must score the same already-rounded recipe that it exports.
+        for column in ("temperature_k", "equivalents", "linker_conc", "phi_1"):
+            if column in values and not np.array_equal(np.asarray(values[column], dtype=float), np.asarray(canonical[column], dtype=float)):
+                raise ValueError("Canonicalize and round candidate recipes before featurization.")
+        X = np.tile(self.template_row, (len(canonical), 1))
+        for column in self.process_cols_present:
+            raw = canonical[column].to_numpy(dtype=float) if column in canonical else np.full(len(canonical), np.nan)
+            self._set_proc(X, column, raw)
+        self._set(X, "mod_equivalents", canonical["equivalents"].to_numpy(dtype=float))
+        if self.cosmo_mixer is not None:
+            for offset, row in canonical.iterrows():
+                for column, value in self.cosmo_mixer.compute(row["solvent_1"], row["solvent_2"], row["phi_1"]).items():
+                    self._set_proc(X[offset:offset+1], column, np.asarray([value], dtype=float))
+        if any(name.startswith("proc_int:") for name in self.X_names):
+            t = self._norm_arr("temperature_k", canonical["temperature_k"].to_numpy())
+            r = self._norm_arr("metal_over_linker_ratio", canonical["metal_over_linker_ratio"].to_numpy())
+            h = self._norm_arr("reaction_hours", canonical["reaction_hours"].to_numpy())
+            for name, value in {"temp_x_metal_ratio": t*r, "temp_x_rxn_hours": t*h,
+                                "metal_ratio_x_rxn_hours": r*h, "temp_sq": t*t,
+                                "metal_ratio_sq": r*r, "hightemp_flag": (t > .85).astype(float)}.items():
+                self._set(X, "proc_int:" + name, value)
         return X
 
 
@@ -1745,43 +1554,50 @@ class FeasibilityScorer:
         "N,N-DIMETHYLFORMAMIDE": 426.0,
     }
 
-    def __init__(self, temperature_margin_k=15.0):
-        """
-        temperature_margin_k : safety margin (K) below solvent boiling point.
-            Candidates at T > BP - margin receive an exponential soft penalty.
-        """
+    def __init__(self, temperature_margin_k=15.0, *, approved_temperature_bounds=None,
+                 allowed_solvents=None, legacy_boiling_prior=False, approved_process_bounds=None):
         self.temperature_margin_k = float(temperature_margin_k)
+        self.approved_temperature_bounds = approved_temperature_bounds
+        self.approved_process_bounds = dict(approved_process_bounds or {})
+        self.allowed_solvents = None if allowed_solvents is None else {str(s).strip().upper() for s in allowed_solvents}
+        self.legacy_boiling_prior = bool(legacy_boiling_prior)
+        self.metadata_ = {"status": "explicit_constraints_only", "chemical_feasibility_validated": False,
+                          "vessel_pressure_validated": False, "legacy_boiling_prior": self.legacy_boiling_prior}
 
     def score(self, candidates_df):
-        """Return per-candidate feasibility score in [0, 1].
-
-        Parameters
-        ---
-        candidates_df : DataFrame - must have "temperature_k" and "solvent_1" columns.
-
-        Returns
-        ---
-        feasibility : ndarray shape (n,) - 1.0 = feasible, 0.0 = infeasible.
-        """
-        n = len(candidates_df)
-        feasibility = np.ones(n)
-
-        if ("temperature_k" not in candidates_df.columns or
-                "solvent_1" not in candidates_df.columns):
-            return feasibility
-
-        temps = candidates_df["temperature_k"].values.astype(float)
-        sol1  = candidates_df["solvent_1"].values
-
-        for i in range(n):
-            bp         = self.SOLVENT_BP_K.get(str(sol1[i]).upper().strip(), 500.0)
-            safe_limit = bp - self.temperature_margin_k
-            if temps[i] > safe_limit:
-                # Exponential decay: drops to ~0.05 at T = bp + 45 K
-                excess = temps[i] - safe_limit
-                feasibility[i] *= float(np.exp(-excess / 15.0))
-
-        return np.clip(feasibility, 0.0, 1.0)
+        from recipe_contract import canonical_mixture
+        values = np.ones(len(candidates_df), dtype=float)
+        for i, (_, row) in enumerate(candidates_df.iterrows()):
+            temperature = float(row["temperature_k"])
+            if not np.isfinite(temperature) or temperature <= 0:
+                raise ValueError("Recipe temperature must be finite and positive.")
+            first, second, fraction = canonical_mixture(row["solvent_1"], row.get("solvent_2"), row.get("phi_1", 1.0))
+            components = [first] + ([second] if second else [])
+            if self.allowed_solvents is not None and any(s not in self.allowed_solvents for s in components):
+                values[i] = 0.0
+            if self.approved_temperature_bounds is not None:
+                lower, upper = self.approved_temperature_bounds
+                if not (np.isfinite(lower) and np.isfinite(upper) and lower <= upper):
+                    raise ValueError("Approved temperature bounds are invalid.")
+                if not lower <= temperature <= upper:
+                    values[i] = 0.0
+            for column, bounds in self.approved_process_bounds.items():
+                if bounds is None:
+                    continue
+                lower, upper = map(float, bounds)
+                if not (np.isfinite(lower) and np.isfinite(upper) and lower <= upper):
+                    raise ValueError("Approved process bounds are invalid.")
+                if column not in row or not np.isfinite(float(row[column])):
+                    raise ValueError("An approved process constraint lacks a finite recipe value.")
+                if not lower <= float(row[column]) <= upper:
+                    values[i] = 0.0
+            if self.legacy_boiling_prior:
+                if any(s not in self.SOLVENT_BP_K for s in components):
+                    raise ValueError("Legacy boiling prior has no value for a selected solvent.")
+                # A conservative component-wise prior, not a mixture boiling point.
+                limit = min(self.SOLVENT_BP_K[s] for s in components) - self.temperature_margin_k
+                values[i] *= float(np.exp(-max(0.0, temperature-limit) / 15.0))
+        return values
 
 
 # ---
@@ -1845,16 +1661,6 @@ class NeighborhoodTemplateSelector:
     # the Mordred RAC block for the modulator scales with equivalents and can
     # reach magnitudes ~1e4, dominating the cosine. Stage-1 Morgan FP already
     # represents modulator chemistry separately with weight=0.10.
-    _PROCESS_GROUPS = {
-        "Process Variables",
-        "Process Variables (raw)",
-        "Process Interactions",
-        "Modulator Morgan FP",
-        "Modulator Equiv.",
-        "Modulator RAC",
-        "Mod Physchem/FP",
-        "Mod ChemBERT",
-    }
 
     def __init__(
         self,
@@ -1875,38 +1681,39 @@ class NeighborhoodTemplateSelector:
         fp_nbits=2048,
         success_threshold=5,
         hub_strat_threshold=0.85,
+        *, X_names=None, chemistry_mask=None,
     ):
         """
         Parameters
-        ---
-        df_train             : DataFrame - training experiments (rows match X_cv)
-        X_cv                 : ndarray (n, d) - full feature matrix from checkpoint
-        X_groups             : list[str] len d - feature group labels per column
-        linker_col           : str - SMILES column for the linker in df_train
-        precursor_col        : str - SMILES column for the precursor in df_train
-        modulator_col        : str - SMILES column for the modulator in df_train
-        score_col            : str - outcome column
-        fp_blend             : float in [0,1] - weight given to Morgan FP similarity
+        ----------
+        df_train             : DataFrame — training experiments (rows match X_cv)
+        X_cv                 : ndarray (n, d) — full feature matrix from checkpoint
+        X_groups             : list[str] len d — feature group labels per column
+        linker_col           : str — SMILES column for the linker in df_train
+        precursor_col        : str — SMILES column for the precursor in df_train
+        modulator_col        : str — SMILES column for the modulator in df_train
+        score_col            : str — outcome column
+        fp_blend             : float in [0,1] — weight given to Morgan FP similarity
                                vs chemistry feature cosine similarity (default 0.3).
                                Lower = trust the surrogate features more.
-        linker_weight        : float - weight for linker in FP similarity (default 0.35)
-        precursor_weight     : float - weight for precursor in FP similarity (default 0.55).
+        linker_weight        : float — weight for linker in FP similarity (default 0.35)
+        precursor_weight     : float — weight for precursor in FP similarity (default 0.55).
                                Higher than linker weight because metal identity
                                is the dominant determinant of MOF assembly
                                conditions (T, conc, equiv transfer poorly across
                                metals but well across linkers for a fixed metal).
-        modulator_weight     : float - weight for modulator in FP similarity (default 0.10).
+        modulator_weight     : float — weight for modulator in FP similarity (default 0.10).
                                Only applied when a target modulator SMILES is provided.
                                Weights are renormalized when modulator is absent.
-        top_k                : int - number of neighbors to return
-        min_similarity       : float - minimum combined similarity to include
-        fp_radius            : int - Morgan FP radius (2 = ECFP4)
-        fp_nbits             : int - Morgan FP bit vector length
-        success_threshold    : int - minimum pxrd_score to count as a "success"
+        top_k                : int — number of neighbors to return
+        min_similarity       : float — minimum combined similarity to include
+        fp_radius            : int — Morgan FP radius (2 = ECFP4)
+        fp_nbits             : int — Morgan FP bit vector length
+        success_threshold    : int — minimum pxrd_score to count as a "success"
                                for center computation (default 5). Only successes
                                anchor the trust region center; all hub-matched
                                experiments inform the spread.
-        hub_strat_threshold  : float - mean pairwise FP similarity threshold above
+        hub_strat_threshold  : float — mean pairwise FP similarity threshold above
                                which hub-element stratification is triggered
                                (default 0.85). When neighbors are nearly identical
                                by fingerprint, hub atom becomes the discriminator.
@@ -1929,7 +1736,7 @@ class NeighborhoodTemplateSelector:
         self.success_threshold   = success_threshold
         self.hub_strat_threshold = hub_strat_threshold
 
-        # -- Stage 1: pre-compute Morgan fingerprints ---
+        # ── Stage 1: pre-compute Morgan fingerprints ──────────────────────────
         self._linker_fps    = [self._to_fp(s) for s in
                                df_train[linker_col].fillna("")]
         self._precursor_fps = [self._to_fp(s) for s in
@@ -1939,7 +1746,7 @@ class NeighborhoodTemplateSelector:
                         else pd.Series([""] * len(df_train)))
         self._modulator_fps = [self._to_fp(s) for s in mod_col_data]
 
-        # -- Hub element pre-computation ---
+        # ── Hub element pre-computation ────────────────────────────────────────
         self._hub_elements = [
             self._detect_hub(s) for s in df_train[linker_col].fillna("")
         ]
@@ -1949,37 +1756,30 @@ class NeighborhoodTemplateSelector:
         print(f"[NeighborhoodTemplate] Hub distribution in training data: "
               + ", ".join(f"{k}={v}" for k, v in sorted(hub_counts.items())))
 
-        # -- Stage 2: build L2-normalised chemistry feature matrix ---
-        # Exclude process / interaction / unknown columns so similarity is
-        # purely about molecular chemistry, not about what conditions were used.
-        chem_mask = np.array([g not in self._PROCESS_GROUPS
-                              for g in X_groups], dtype=bool)
-        n_chem = int(chem_mask.sum())
-        n_proc = len(X_groups) - n_chem
-        print(f"[NeighborhoodTemplate] Chemistry feature matrix: "
-              f"{n_chem} chemistry cols, {n_proc} process cols excluded")
-
-        X_chem = np.array(X_cv[:, chem_mask], dtype=float)
-        X_chem = np.nan_to_num(X_chem, nan=0.0)
-        norms  = np.linalg.norm(X_chem, axis=1, keepdims=True)
-        norms  = np.where(norms < 1e-10, 1.0, norms)
-        self._X_chem_normed = X_chem / norms   # shape (n, n_chem)
-        self._chem_mask = chem_mask
+        from chemistry_contract import chemistry_feature_mask
+        if np.ndim(X_cv) != 2 or len(X_cv) != len(self.df):
+            raise ValueError("Neighborhood rows and feature matrix are not aligned.")
+        if chemistry_mask is None:
+            if X_names is None:
+                raise ValueError("Neighborhood similarity requires an exact named chemistry schema.")
+            chemistry_mask = chemistry_feature_mask({"feature_names": X_names, "feature_groups": X_groups})
+        self._chem_mask = np.asarray(chemistry_mask, dtype=bool)
+        if self._chem_mask.shape != (X_cv.shape[1],) or not self._chem_mask.any():
+            raise ValueError("Invalid fixed chemical feature mask.")
+        if not 0.0 <= self.fp_blend <= 1.0:
+            raise ValueError("Fingerprint blending weight must be in [0,1].")
+        self._X_raw = X_cv
+        self.metadata_ = {}
 
     # -- helpers ---
 
     def _to_fp(self, smiles):
-        try:
-            from rdkit import Chem
-            from rdkit.Chem import AllChem
-            mol = Chem.MolFromSmiles(str(smiles))
-            if mol is None:
-                return None
-            return AllChem.GetMorganFingerprintAsBitVect(
-                mol, radius=self.fp_radius, nBits=self.fp_nbits
-            )
-        except Exception:
+        if smiles is None or pd.isna(smiles) or not str(smiles).strip():
             return None
+        from scientific_contracts import molecular_graph
+        from rdkit.Chem import AllChem
+        mol = molecular_graph(smiles)
+        return AllChem.GetMorganFingerprintAsBitVect(mol, radius=self.fp_radius, nBits=self.fp_nbits)
 
     def _tanimoto(self, fp1, fp2):
         if fp1 is None or fp2 is None:
@@ -2013,10 +1813,61 @@ class NeighborhoodTemplateSelector:
             sims[i] = lw * l + pw * p + mw * m
         return sims
 
-    def _feat_similarity(self, ref_idx):
-        """Cosine similarity between experiment ref_idx and all others."""
-        ref = self._X_chem_normed[ref_idx]          # shape (n_chem,)
-        return self._X_chem_normed @ ref             # shape (n,)
+
+    def _fp_component_similarities(self, target_fps):
+        """Describe each molecular role; missing components are unavailable."""
+        training = {"linker": self._linker_fps, "precursor": self._precursor_fps,
+                    "modulator": self._modulator_fps}
+        components = {}
+        for role, target_fp in target_fps.items():
+            values = np.full(len(self.df), np.nan, dtype=float)
+            if target_fp is not None:
+                for index, training_fp in enumerate(training[role]):
+                    if training_fp is not None:
+                        values[index] = self._tanimoto(target_fp, training_fp)
+            components[role] = values
+        return components
+
+
+    def _fingerprint_metadata(self, target_fps, components, fp_sims, ref_idx):
+        """Separate independent role maxima from one joint-match comparison."""
+        weights = {"linker": float(self.linker_weight),
+                   "precursor": float(self.precursor_weight),
+                   "modulator": float(self.modulator_weight)}
+        if target_fps["modulator"] is None:
+            total = weights["linker"] + weights["precursor"]
+            weights = {"linker": weights["linker"] / total,
+                       "precursor": weights["precursor"] / total, "modulator": 0.0}
+        summaries, same_neighbor = {}, {}
+        for role, values in components.items():
+            available = np.isfinite(values)
+            count = int(available.sum())
+            summaries[role] = {
+                "status": ("target_absent" if target_fps[role] is None else
+                           "available" if count else "training_unavailable"),
+                "maximum_similarity": float(values[available].max()) if count else None,
+                "available_training_rows": count,
+            }
+            same_neighbor[role] = float(values[ref_idx]) if available[ref_idx] else None
+        return {
+            "metric": "morgan_tanimoto", "radius": int(self.fp_radius),
+            "n_bits": int(self.fp_nbits), "weights": weights,
+            "maxima_scope": "independent_rows_per_component",
+            "missing_training_component_policy": "zero_contribution_to_joint_score",
+            "components": summaries,
+            "nearest_joint_match": {
+                "selection_basis": "weighted_fingerprint_similarity",
+                "weighted_similarity": float(fp_sims[ref_idx]),
+                "components": same_neighbor,
+            },
+            "predictive_reliability_validated": False,
+        }
+
+    def _feat_similarity(self, target_features):
+        from chemistry_contract import chemistry_cosine_similarities
+        if target_features is None:
+            raise ValueError("Neighborhood feature similarity requires the actual target descriptor row.")
+        return chemistry_cosine_similarities(target_features, self._X_raw, self._chem_mask)
 
     @staticmethod
     def _detect_hub(smiles):
@@ -2029,7 +1880,8 @@ class NeighborhoodTemplateSelector:
         """
         try:
             from rdkit import Chem
-            mol = Chem.MolFromSmiles(str(smiles))
+            from scientific_contracts import molecular_graph
+            mol = molecular_graph(smiles)
             if mol is None:
                 return "unknown"
             atomic_nums = {atom.GetAtomicNum() for atom in mol.GetAtoms()}
@@ -2064,31 +1916,33 @@ class NeighborhoodTemplateSelector:
     # -- main ---
 
     def select(self, target_linker_smiles, target_precursor_smiles,
-               search_bounds, target_modulator_smiles=None):
+               search_bounds, target_modulator_smiles=None, *, target_features=None):
         """Find similar experiments and return weighted process center + spread.
 
         Parameters
-        ---
-        target_linker_smiles    : str - SMILES of the target linker
-        target_precursor_smiles : str - SMILES of the target precursor
-        search_bounds           : dict - param → (lo, hi) from SearchSpace.bounds
-        target_modulator_smiles : str or None - SMILES of the modulator (optional).
+        ----------
+        target_linker_smiles    : str — SMILES of the target linker
+        target_precursor_smiles : str — SMILES of the target precursor
+        search_bounds           : dict — param → (lo, hi) from SearchSpace.bounds
+        target_modulator_smiles : str or None — SMILES of the modulator (optional).
                                   When provided, modulator Tanimoto similarity
                                   is included in the neighbor search with weight
                                   self.modulator_weight.
 
         Returns
-        ---
-        center      : dict - param → weighted-mean process condition value
-        spread      : dict - param → weighted std (seeds trust region radius)
-        neighbors   : DataFrame - top-k neighbors with similarity scores
-        ref_idx     : int - dataset index of nearest-neighbor (chemistry template)
+        -------
+        center      : dict — param → weighted-mean process condition value
+        spread      : dict — param → weighted std (seeds trust region radius)
+        neighbors   : DataFrame — top-k neighbors with similarity scores
+        ref_idx     : int — dataset index of nearest-neighbor (chemistry template)
         """
         tgt_linker_fp    = self._to_fp(target_linker_smiles)
         tgt_precursor_fp = self._to_fp(target_precursor_smiles)
         tgt_modulator_fp = (self._to_fp(target_modulator_smiles)
                             if target_modulator_smiles else None)
 
+        if tgt_linker_fp is None or tgt_precursor_fp is None:
+            raise ValueError("Neighborhood selection requires both target linker and precursor identities.")
         if tgt_modulator_fp is not None:
             print(f"[NeighborhoodTemplate] Modulator included in similarity "
                   f"(weight={self.modulator_weight:.2f})")
@@ -2098,27 +1952,40 @@ class NeighborhoodTemplateSelector:
                                       tgt_modulator_fp)
 
         # Stage 1b: find the single nearest neighbor by FP similarity.
-        # Its chemistry feature row becomes the reference for Stage 2.
+        # Retain its index for diagnostics only; never substitute its chemistry.
         ref_idx  = int(np.argmax(fp_sims))
         ref_fp   = float(fp_sims[ref_idx])
         print(f"[NeighborhoodTemplate] Stage-1 nearest neighbor idx={ref_idx} "
               f"(fp_sim={ref_fp:.3f})")
 
-        # Stage 2: chemistry feature cosine similarity from the NN reference
-        feat_sims = self._feat_similarity(ref_idx)
+        # Stage 2: direct target-to-training feature cosine.
+        feat_sims = self._feat_similarity(target_features)
 
         # Blend the two similarity signals
         combined_sims = (self.fp_blend * fp_sims +
                          (1.0 - self.fp_blend) * np.clip(feat_sims, 0.0, 1.0))
 
+        target_fps = {"linker": tgt_linker_fp, "precursor": tgt_precursor_fp,
+                      "modulator": tgt_modulator_fp}
+        component_sims = self._fp_component_similarities(target_fps)
+        self.metadata_ = {"similarity_reference": "requested_target", "fp_blend": self.fp_blend,
+                          "max_feature_similarity": float(np.max(feat_sims)),
+                          "min_similarity": self.min_similarity, "validated_error_threshold": False,
+                          "fingerprint": self._fingerprint_metadata(target_fps, component_sims, fp_sims, ref_idx)}
+
         # Build neighbor DataFrame
         scores = pd.to_numeric(
-            self.df[self.score_col], errors="coerce").fillna(0.0).values
+            self.df[self.score_col], errors="raise").values
+        if not np.isfinite(scores).all():
+            raise ValueError("Neighborhood outcomes must be finite completed observations.")
 
         rows = []
         for i in range(len(self.df)):
             entry = {
                 "fp_sim":      float(fp_sims[i]),
+                "linker_fp_sim": float(component_sims["linker"][i]),
+                "precursor_fp_sim": float(component_sims["precursor"][i]),
+                "modulator_fp_sim": float(component_sims["modulator"][i]),
                 "feat_sim":    float(feat_sims[i]),
                 "combined_sim": float(combined_sims[i]),
                 "score":       float(scores[i]),
@@ -2143,7 +2010,7 @@ class NeighborhoodTemplateSelector:
         sim_df = sim_df.nlargest(self.top_k, "combined_sim").copy()
         sim_df["hub_elem"] = [self._hub_elements[i] for i in sim_df.index]
 
-        # -- Hub element stratification (auto-triggered) ---
+        # ── Hub element stratification (auto-triggered) ────────────────────────
         # When all top-k neighbors look nearly identical by Morgan FP (typical
         # for phosphine linker datasets where only the hub atom changes), FP
         # similarity can no longer discriminate hub types.  We detect this by
@@ -2165,7 +2032,7 @@ class NeighborhoodTemplateSelector:
             else:
                 print(f"[NeighborhoodTemplate] Hub stratification triggered "
                       f"(mean_pair_fp={mean_pair_sim:.3f}) but only "
-                      f"{len(hub_matched)} {target_hub}-hub experiments found - "
+                      f"{len(hub_matched)} {target_hub}-hub experiments found — "
                       "falling back to all neighbors")
                 hub_matched = sim_df
                 spread_pool = sim_df
@@ -2175,7 +2042,7 @@ class NeighborhoodTemplateSelector:
             hub_matched = sim_df
             spread_pool = sim_df
 
-        # -- Success-only center ---
+        # ── Success-only center ────────────────────────────────────────────────
         # Anchor the trust region center only on successful experiments
         # (score >= success_threshold) to avoid pulling the starting point
         # toward failure conditions.  All hub-matched experiments inform the
@@ -2189,10 +2056,10 @@ class NeighborhoodTemplateSelector:
                   f"{len(success_pool)} successes (score≥{self.success_threshold})")
         else:
             center_pool = hub_matched
-            print(f"[NeighborhoodTemplate] Fewer than 2 successes found - "
+            print(f"[NeighborhoodTemplate] Fewer than 2 successes found — "
                   "using all hub-matched neighbors for center")
 
-        # -- Weighted center (success pool) and spread (full hub pool) ---
+        # ── Weighted center (success pool) and spread (full hub pool) ──────────
         center_pool = center_pool.copy()
         center_pool["weight"] = (
             center_pool["combined_sim"] * (center_pool["score"] + 1.0)
@@ -2216,8 +2083,8 @@ class NeighborhoodTemplateSelector:
 
         print(
             f"[NeighborhoodTemplate] {len(sim_df)} neighbors | "
-            f"fp_sim {sim_df['fp_sim'].min():.2f}-{sim_df['fp_sim'].max():.2f} | "
-            f"feat_sim {sim_df['feat_sim'].min():.2f}-"
+            f"fp_sim {sim_df['fp_sim'].min():.2f}–{sim_df['fp_sim'].max():.2f} | "
+            f"feat_sim {sim_df['feat_sim'].min():.2f}–"
             f"{sim_df['feat_sim'].max():.2f}"
         )
         print("[NeighborhoodTemplate] Process center: "
@@ -2282,7 +2149,7 @@ class TrustRegion:
         self.param_scales = dict(param_scales) if param_scales is not None else {}
 
     def update(self, new_best_score):
-        """Call at the start of each recommend iteration with the current f_best.
+        """Assimilate one newly completed linked result's score.
 
         Updates success/failure counters and adjusts the trust region length.
         Prints a message when the region expands or shrinks.
@@ -2307,7 +2174,7 @@ class TrustRegion:
             print(f"[TrustRegion] Shrunk    → length={self.length:.3f}  "
                   f"(best={self._best_score:.1f})")
             if self.length < self.length_min:
-                print("[TrustRegion] Below minimum - resetting length to 0.8.")
+                print("[TrustRegion] Below minimum — resetting length to 0.8.")
                 self.length = 0.8
 
     def recenter(self, new_center):
@@ -2382,7 +2249,25 @@ class BOCheckpointer:
         return os.path.join(self.checkpoint_dir, f"{name}.pkl")
 
     def save(self, name, state):
-        joblib.dump(state, self._path(name))
+        # Readers keep seeing the previous complete checkpoint until the
+        # replacement is fully written. A failed save must not truncate BO
+        # history or expose a partial pickle to the Record Result page.
+        path = self._path(name)
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{os.path.basename(path)}.", suffix=".tmp",
+            dir=self.checkpoint_dir,
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as fh:
+                joblib.dump(state, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temporary, path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
     def load(self, name):
         path = self._path(name)
@@ -2426,6 +2311,7 @@ class BOCheckpointer:
 VALID_BATCH_STRATEGIES = {
     "ei":        ["constant_liar", "kriging_believer"],
     "lfbo":      ["diverse_greedy"],
+    "lfbo_legacy": ["diverse_greedy"],
     "lfbo_ssl":  ["diverse_greedy"],
     "consensus": ["diverse_greedy"],
     "thompson":  ["diverse_greedy"],
@@ -2436,6 +2322,7 @@ VALID_BATCH_STRATEGIES = {
 DEFAULT_BATCH_STRATEGY = {
     "ei":        "kriging_believer",
     "lfbo":      "diverse_greedy",
+    "lfbo_legacy": "diverse_greedy",
     "lfbo_ssl":  "diverse_greedy",
     "consensus": "diverse_greedy",
     "thompson":  "diverse_greedy",
@@ -2634,7 +2521,7 @@ class BOLoop:
         """Execute the sequential BO loop given pre-computed init/pool splits.
 
         Parameters
-        ---
+        ----------
         X, y_raw          : full feature matrix and raw scores
         init_idx, pool_idx: integer arrays of global indices
         groups             : optional cluster labels (int array, len n)
@@ -2659,6 +2546,7 @@ class BOLoop:
 
         history = {
             "iterations": [],
+            "acquisition_metadata": [],
             "best_so_far": [],
             "selected_indices": [],
             "y_selected": [],
@@ -2682,8 +2570,15 @@ class BOLoop:
                     print(f"[BO] Pool exhausted at iteration {it}")
                 break
 
-            self.surrogate.fit(X_train, y_train)
+            fit_indices = np.r_[init_idx, np.asarray(history["selected_indices"], dtype=int)]
+            fit_groups = np.asarray(groups)[fit_indices] if groups is not None else None
+            # Published LFBO uses a direct classifier, not spread-based scores.
+            # Skip unused calibration explicitly, never reuse an earlier scalar.
+            needs_spread = self.acquisition_name in ("ei", "consensus", "lfbo_legacy")
+            self.surrogate.fit(X_train, y_train, groups=fit_groups, calibrate=needs_spread)
             X_pool = X[remaining]
+
+            acquisition_metadata = {"effective_method": "epsilon_greedy_random", "random_seed": self.random_state}
 
             # Epsilon-greedy exploration
             if self.rng.uniform() < self.epsilon_greedy:
@@ -2695,6 +2590,7 @@ class BOLoop:
                     "random_state": self.random_state + it,
                     "lfbo_adaptive_gamma": self.lfbo_adaptive_gamma,
                     "lfbo_instance": self._lfbo,
+                    "metadata": acquisition_metadata,
                 }
                 acq_vals = _compute_acquisition(
                     self.acquisition_name, self.surrogate,
@@ -2714,7 +2610,7 @@ class BOLoop:
                         )
                     acq_vals = acq_vals * penalties
 
-                sel_local = np.argmax(acq_vals)
+                sel_local = BatchSelector._choose(acq_vals, self.rng)
 
             sel_global = remaining[sel_local]
             oracle_y = y_raw[sel_global]
@@ -2727,6 +2623,7 @@ class BOLoop:
             if groups is not None:
                 cluster_counts[int(groups[sel_global])] += 1
 
+            history["acquisition_metadata"].append(dict(acquisition_metadata))
             history["iterations"].append(it)
             history["best_so_far"].append(f_best)
             history["selected_indices"].append(int(sel_global))
@@ -2833,6 +2730,7 @@ class BOLoop:
 
         history = {
             "iterations": [],
+            "acquisition_metadata": [],
             "best_so_far": [],
             "selected_indices": [],
             "y_selected": [],
@@ -2852,37 +2750,46 @@ class BOLoop:
                 print(f"[BO] Pool too small at batch iteration {batch_it}")
                 break
 
-            self.surrogate.fit(X_train, y_train)
+            fit_indices = np.r_[init_idx, np.asarray(history["selected_indices"], dtype=int)]
+            fit_groups = np.asarray(groups)[fit_indices] if groups is not None else None
+            # Published LFBO uses a direct classifier, not spread-based scores.
+            # Skip unused calibration explicitly, never reuse an earlier scalar.
+            needs_spread = self.acquisition_name in ("ei", "consensus", "lfbo_legacy")
+            self.surrogate.fit(X_train, y_train, groups=fit_groups, calibrate=needs_spread)
             X_pool = X[remaining]
 
+            acquisition_metadata = {}
             acq_kwargs = {
                 "f_best": f_best,
                 "gamma": BO_LFBO_GAMMA,
                 "random_state": self.random_state + batch_it,
                 "lfbo_adaptive_gamma": self.lfbo_adaptive_gamma,
                 "lfbo_instance": self._lfbo,
+                    "metadata": acquisition_metadata,
                 "lfbo_ssl_instance": self._lfbo_ssl,
             }
 
+            current_batch_size = min(self.batch_size, len(remaining))
             if self.batch_strategy == "diverse_greedy":
                 local_indices, _ = BatchSelector.diverse_greedy(
                     self.surrogate, X_train, y_train, X_pool,
-                    None, self.acquisition_name, self.batch_size,
+                    None, self.acquisition_name, current_batch_size,
                     **acq_kwargs,
                 )
             elif self.batch_strategy == "constant_liar":
                 local_indices = BatchSelector.constant_liar(
                     self.surrogate, X_train, y_train, X_pool,
-                    None, self.acquisition_name, self.batch_size,
-                    f_best, **acq_kwargs,
+                    None, self.acquisition_name, current_batch_size,
+                    **acq_kwargs,
                 )
             else:  # kriging_believer
                 local_indices = BatchSelector.kriging_believer(
                     self.surrogate, X_train, y_train, X_pool,
-                    None, self.acquisition_name, self.batch_size,
+                    None, self.acquisition_name, current_batch_size,
                     **acq_kwargs,
                 )
 
+            history["acquisition_metadata"].append(dict(acquisition_metadata))
             for sel_local in local_indices:
                 sel_global = remaining[sel_local]
                 oracle_y = y_raw[sel_global]
@@ -2903,26 +2810,28 @@ class BOLoop:
 
         return history
 
-    def run_recommend(self, X_train, y_train, candidates_df, candidate_features):
+    def run_recommend(self, X_train, y_train, candidates_df, candidate_features, *, groups=None):
         """One-shot ranking for fixed chemistry.
 
         Parameters
-        ---
-        X_train : array - full training feature matrix
-        y_train : array - raw 0-9 scores
-        candidates_df : DataFrame - candidate process params (from SearchSpace)
-        candidate_features : array - featurized candidates (from CandidateFeaturizer)
+        ----------
+        X_train : array — full training feature matrix
+        y_train : array — raw 0-9 scores
+        candidates_df : DataFrame — candidate process params (from SearchSpace)
+        candidate_features : array — featurized candidates (from CandidateFeaturizer)
 
         Returns
-        ---
+        -------
         results_df : DataFrame with columns for params + predictions + acquisition
         """
         # Fit surrogate
-        self.surrogate.fit(X_train, y_train)
+        self.surrogate.fit(X_train, y_train, groups=groups)
         mu, sigma = self.surrogate.predict(candidate_features)
 
+        self.last_acquisition_metadata_ = {}
         acq_kwargs = {
             "f_best": y_train.max(),
+            "metadata": self.last_acquisition_metadata_,
             "gamma": BO_LFBO_GAMMA,
             "random_state": self.random_state,
             "lfbo_instance": self._lfbo,

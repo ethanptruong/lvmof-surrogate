@@ -1,0 +1,103 @@
+name: Validate and deploy reviewed COMPASS repair
+
+on:
+  push:
+    branches: [fix/compass-recommendations-20261130]
+    paths:
+      - '*.py'
+      - 'app/**'
+      - docker-entrypoint.sh
+      - fly.toml
+      - 'tests/test_idle*.py'
+      - 'tests/test_deploy_*.py'
+      - tests/test_public_repair_transform.py
+      - scripts/compass-repair.json
+      - scripts/deploy_compass.py
+      - scripts/apply_compass_repair.py
+      - .github/workflows/deploy-compass.yml
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: Run the enabled public-source repair with private runtime checks
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-reviewed-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/fix/compass-recommendations-20261130' && (github.event_name == 'push' || inputs.execute)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify guarded edits and cleanup without credentials
+        run: python3 scripts/deploy_compass.py --self-test
+      - name: Verify source overlay preflight
+        run: python3 -m unittest discover -s tests -p test_public_repair_transform.py
+      - name: Verify default-policy smoke gates
+        run: python3 -m unittest discover -s tests -p test_deploy_default_smoke.py
+      - name: Verify authorized idle deployment and rollback guards
+        run: python3 -m unittest discover -s tests -p test_deploy_idle_profile.py
+      - name: Verify private validation proof retention
+        run: python3 -m unittest discover -s tests -p test_deploy_validation_receipt.py
+      - name: Verify deployment path selection without credentials
+        run: python3 -m unittest discover -s tests -p test_deploy_workflow_routing.py
+      - name: Select reviewed deployment path
+        id: deployment_route
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          transition = Path("scripts/compass-host-transition.json")
+          in_place = True
+          if transition.exists():
+              plan = json.loads(transition.read_text())
+              if not isinstance(plan, dict) or type(plan.get("enabled")) is not bool:
+                  raise SystemExit("Invalid host transition selection")
+              in_place = plan["enabled"] is False
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("in_place=" + str(in_place).lower() + "\n")
+          print("Ordinary deployment selected" if in_place else "Host transition owns deployment")
+          PY
+      - name: Verify idle runtime and real browser pause on deployed Streamlit version
+        if: steps.deployment_route.outputs.in_place == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/compass-ui-test-venv"
+          COMPASS_UI_PYTHON="$RUNNER_TEMP/compass-ui-test-venv/bin/python"
+          "$COMPASS_UI_PYTHON" -m pip install --disable-pip-version-check streamlit==1.58.0 filelock playwright
+          "$COMPASS_UI_PYTHON" -m playwright install --with-deps chromium
+          export COMPASS_BROWSER_TEST_PYTHON="$COMPASS_UI_PYTHON"
+          export COMPASS_REQUIRE_BROWSER_TESTS=1
+          "$COMPASS_UI_PYTHON" -m unittest discover -s tests -p test_idle_supervisor.py
+          "$COMPASS_UI_PYTHON" -m unittest discover -s tests -p test_idle_browser.py
+      - name: Install flyctl
+        if: steps.deployment_route.outputs.in_place == 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Build, validate isolated recommendation, and deploy enabled repair
+        if: steps.deployment_route.outputs.in_place == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --run
+      - name: Recover interrupted update and remove temporary resources
+        if: always() && steps.deployment_route.outputs.in_place == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --cleanup

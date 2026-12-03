@@ -7,7 +7,7 @@ pages import from here so that a rename only ever has to happen once.
 
 from __future__ import annotations
 
-# -- Color palette (kept in sync with .streamlit/config.toml) ---
+# ── Color palette (kept in sync with .streamlit/config.toml) ─────────────────
 PRIMARY        = "#2563eb"   # blue accent
 BACKGROUND     = "#ffffff"
 SECONDARY_BG   = "#f5f5f7"
@@ -19,20 +19,20 @@ ERROR          = "#dc2626"
 # Highlight color used to mark the top batch_size rows in result tables.
 TOP_PICK_BG    = "#dcfce7"   # very light green
 
-# -- Column → friendly label mapping ---
+# ── Column → friendly label mapping ──────────────────────────────────────────
 # Used by both the Recommend results panel and the Record-result form.
 FRIENDLY_LABELS: dict[str, str] = {
     # Recommendation outputs
     "batch_rank":              "Pick #",
     "pxrd_predicted":          "Predicted crystallinity (0-9)",
-    "uncertainty":             "Model uncertainty (\u00b1)",
-    "acquisition_value":       "BO score",
+    "uncertainty":             "Ensemble spread (score units)",
+    "acquisition_value":       "Acquisition priority",
     # Process / synthesis variables
     "temperature_k":           "Temperature (K)",
     "temperature_c":           "Temperature (\u00b0C)",
     "equivalents":             "Modulator equivalents",
     "linker_conc":             "Linker concentration (\u00b5mol/mL)",
-    "metal_over_linker_ratio": "Metal:linker ratio",
+    "metal_over_linker_ratio": "Precursor molecules per linker",
     "reaction_hours":          "Reaction time (h)",
     # Solvent system
     "solvent_1":               "Solvent 1",
@@ -70,10 +70,9 @@ def friendly_columns(cols) -> dict[str, str]:
     return {c: FRIENDLY_LABELS[c] for c in cols if c in FRIENDLY_LABELS}
 
 
-# -- PXRD score key ---
+# ── PXRD score key ────────────────────────────────────────────────────────────
 # Shown next to the PXRD input on the Record-result page.
 PXRD_KEY = (
-    "**0\u20132** \u2014 amorphous  \u00a0\u00a0"
-    "**3\u20136** \u2014 partially crystalline  \u00a0\u00a0"
-    "**7\u20139** \u2014 crystalline"
+    "Operational score: **0** = no product; use the laboratory rubric for scores 1–9. "
+    "Model categories: **0–2**, **3–5**, **6–9**. Replay hit threshold: **7 or above**."
 )

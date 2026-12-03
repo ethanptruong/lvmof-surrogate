@@ -124,102 +124,82 @@ def select_runs(df: pd.DataFrame, acq: str,
     return indexed
 
 
+
+def _holm_adjust(p_values):
+    """Holm family-wise adjustment, preserving the caller's order."""
+    values = np.asarray(p_values, dtype=float)
+    order = np.argsort(values, kind="stable")
+    adjusted = np.empty(len(values), dtype=float)
+    running = 0.0
+    for rank, index in enumerate(order):
+        running = max(running, (len(values) - rank) * float(values[index]))
+        adjusted[index] = min(1.0, running)
+    return adjusted
+
 def paired_compare(df: pd.DataFrame, acq_a: str, acq_b: str,
                    surrogate: Optional[str] = None,
                    surrogate_a: Optional[str] = None,
                    surrogate_b: Optional[str] = None) -> dict:
-    """Compute paired deltas and Wilcoxon p-values for all metrics.
+    """Paired effects, direct tails, and Holm-adjusted two-sided inference.
 
-    `surrogate` sets both sides; `surrogate_a` / `surrogate_b` override per-side
-    (use ``None`` for surrogate-agnostic methods like lfbo or random).
+    The multiplicity family is every available metric in this comparison.
+    Additional method comparisons require a declared larger family in the
+    publication protocol. A seed label alone does not prove matched splits.
     """
     surr_a = surrogate_a if surrogate_a is not None else surrogate
     surr_b = surrogate_b if surrogate_b is not None else surrogate
-    sub_a = select_runs(df, acq_a, surr_a)
-    sub_b = select_runs(df, acq_b, surr_b)
-
-    common_seeds = sorted(set(sub_a.index) & set(sub_b.index))
-    if not common_seeds:
-        a_str = f"{acq_a}" + (f"|{surr_a}" if surr_a else "")
-        b_str = f"{acq_b}" + (f"|{surr_b}" if surr_b else "")
-        raise ValueError(
-            f"No overlapping seeds between '{a_str}' and '{b_str}'.  "
-            f"A had seeds {sorted(sub_a.index.tolist())}; "
-            f"B had seeds {sorted(sub_b.index.tolist())}."
-        )
-
-    n = len(common_seeds)
-    results = {"n_seeds": n, "common_seeds": common_seeds, "metrics": {}}
-
+    sub_a, sub_b = select_runs(df, acq_a, surr_a), select_runs(df, acq_b, surr_b)
+    seeds = sorted(set(sub_a.index) & set(sub_b.index))
+    if not seeds:
+        raise ValueError("The requested methods have no common seeds.")
+    pairing_verified = "split_id" in df.columns
+    if pairing_verified:
+        left = sub_a.loc[seeds, "split_id"]
+        right = sub_b.loc[seeds, "split_id"]
+        if left.isna().any() or right.isna().any() or not left.astype(str).equals(right.astype(str)):
+            raise ValueError("Paired runs must share the exact split_id for every seed.")
+    results = {"n_seeds": len(seeds), "common_seeds": seeds, "metrics": {},
+               "pairing_verified": pairing_verified,
+               "multiplicity": "Holm across available metrics; two-sided family alpha=0.05",
+               "interpretation": "Nonsignificance does not establish equivalence."}
+    tested = []
     for metric in METRICS:
         if metric not in df.columns:
             continue
-        a_vals = sub_a.loc[common_seeds, metric].astype(float).to_numpy()
-        b_vals = sub_b.loc[common_seeds, metric].astype(float).to_numpy()
-
-        # NaN-aware: drop any seed where either method returned NaN
-        valid = ~(np.isnan(a_vals) | np.isnan(b_vals))
-        a_v = a_vals[valid]
-        b_v = b_vals[valid]
-        n_valid = len(a_v)
-        if n_valid < 3:
-            results["metrics"][metric] = {
-                "n_valid": n_valid,
-                "median_delta": float("nan"),
-                "iqr_delta": (float("nan"), float("nan")),
-                "p_value": float("nan"),
-                "win_rate": float("nan"),
-                "decision": "insufficient_data",
-                "mean_a": float("nan"), "mean_b": float("nan"),
-            }
+        a, b = (sub.loc[seeds, metric].astype(float).to_numpy() for sub in (sub_a, sub_b))
+        valid = np.isfinite(a) & np.isfinite(b)
+        a, b = a[valid], b[valid]
+        record = {"n_valid": len(a), "n_excluded": int((~valid).sum()),
+                  "decision": "insufficient_data"}
+        if len(a) < 3:
+            record.update({"median_delta": float("nan"), "iqr_delta": (float("nan"), float("nan")),
+                           "p_value": float("nan"), "p_adjusted": float("nan"),
+                           "win_rate": float("nan"), "mean_a": float("nan"), "mean_b": float("nan")})
+            results["metrics"][metric] = record
             continue
-
-        # Sign convention: delta = A - B for higher-is-better; B - A otherwise
-        if METRIC_HIGHER_IS_BETTER[metric]:
-            delta = a_v - b_v
-        else:
-            delta = b_v - a_v
-        # Now positive delta == "A is better"
-
-        median_delta = float(np.median(delta))
+        delta = a - b if METRIC_HIGHER_IS_BETTER[metric] else b - a
         q1, q3 = np.percentile(delta, [25, 75])
-
-        # Wilcoxon: H0 median(delta)=0; H1 median(delta)>0 ("A is better")
-        # zero_method='zsplit' handles ties, mode='approx' for n<25 fallback
-        try:
-            stat, p = wilcoxon(delta, alternative="greater",
-                               zero_method="zsplit")
-            p_value = float(p)
-        except ValueError:
-            # All deltas zero
-            p_value = 1.0
-
-        wins  = int(np.sum(delta > 0))
-        win_rate = wins / n_valid
-
-        # Defensible decision rule
-        if n_valid < 10:
-            decision = "underpowered"
-        elif median_delta > 0 and p_value < 0.05 and win_rate >= 0.6:
-            decision = "A_wins"
-        elif median_delta < 0 and (1 - p_value) < 0.05 and win_rate <= 0.4:
-            # symmetric check for B winning would need a separate test; we
-            # report this only as suggestive.
-            decision = "B_likely_better"
+        if np.all(delta == 0):
+            p_a = p_b = p_two = 1.0
         else:
-            decision = "tie"
-
-        results["metrics"][metric] = {
-            "n_valid": n_valid,
-            "median_delta": median_delta,
-            "iqr_delta": (float(q1), float(q3)),
-            "p_value": p_value,
-            "win_rate": win_rate,
-            "decision": decision,
-            "mean_a": float(a_v.mean()),
-            "mean_b": float(b_v.mean()),
-        }
-
+            p_a = float(wilcoxon(delta, alternative="greater", zero_method="zsplit").pvalue)
+            p_b = float(wilcoxon(delta, alternative="less", zero_method="zsplit").pvalue)
+            p_two = float(wilcoxon(delta, alternative="two-sided", zero_method="zsplit").pvalue)
+        record.update({
+            "median_delta": float(np.median(delta)), "iqr_delta": (float(q1), float(q3)),
+            "mean_delta": float(delta.mean()), "paired_deltas": delta.tolist(),
+            "p_value": p_two, "p_greater": p_a, "p_less": p_b,
+            "win_rate": float((delta > 0).mean()), "mean_a": float(a.mean()), "mean_b": float(b.mean()),
+            "decision": "no_detected_difference",
+        })
+        results["metrics"][metric] = record
+        tested.append(metric)
+    adjusted = _holm_adjust([results["metrics"][m]["p_value"] for m in tested])
+    for metric, p_adjusted in zip(tested, adjusted):
+        record = results["metrics"][metric]
+        record["p_adjusted"] = float(p_adjusted)
+        if p_adjusted < 0.05 and record["median_delta"] != 0:
+            record["decision"] = "evidence_A_higher" if record["median_delta"] > 0 else "evidence_B_higher"
     return results
 
 
@@ -233,13 +213,13 @@ def print_report(results: dict, acq_a: str, acq_b: str,
     print("=" * 78)
 
     if n < 10:
-        print(f"[WARN] n_seeds = {n} < 10.  Wilcoxon test is underpowered; "
-              f"all 'wins' should be treated as suggestive only.\n"
+        print(f"[WARN] n_seeds = {n} < 10.  Precision and power have not been established; "
+              f"interpret the effect sizes and paired observations alongside inference.\n"
               f"       Re-run with --bo-ablation-n-seeds 10 (or more) for a "
-              f"defensible test.")
+              f"larger replication set.")
 
     header = (f"{'metric':<22} {'n':>3} {'mean_A':>8} {'mean_B':>8} "
-              f"{'med delta':>8} {'IQR delta':>17} {'p (A>B)':>9} {'win%':>6}  decision")
+              f"{'med delta':>8} {'IQR delta':>17} {'p Holm':>9} {'win%':>6}  decision")
     print(header)
     print("-" * len(header))
     for metric, m in results["metrics"].items():
@@ -250,10 +230,11 @@ def print_report(results: dict, acq_a: str, acq_b: str,
         print(f"{metric:<22} {m['n_valid']:>3} "
               f"{m['mean_a']:>8.3f} {m['mean_b']:>8.3f} "
               f"{m['median_delta']:>+8.3f} {iqr_str:>17} "
-              f"{m['p_value']:>9.4f} {m['win_rate']*100:>5.0f}%  {m['decision']}")
+              f"{m['p_adjusted']:>9.4f} {m['win_rate']*100:>5.0f}%  {m['decision']}")
     print("=" * 78)
     print("Sign convention: positive delta means method A is better on that metric.")
-    print("Decision rule: A_wins requires n>=10 AND median delta>0 AND p<0.05 AND win-rate>=60%.")
+    print("Inference: direct two-sided Wilcoxon with Holm correction across metrics; alpha=0.05.")
+    print("No detected difference does not establish equivalence. Pairing verified:", results["pairing_verified"])
 
 
 _UNSET = object()
@@ -285,7 +266,7 @@ def plot_paired_deltas(results: dict, df: pd.DataFrame,
         surr_str = f" (A={surr_a or 'none'} vs B={surr_b or 'none'})"
     for ax, metric in zip(axes, headline_metrics):
         if metric not in df.columns:
-            ax.set_title(f"{metric} - column missing")
+            ax.set_title(f"{metric} — column missing")
             continue
         a_vals = sub_a.loc[seeds, metric].astype(float).to_numpy()
         b_vals = sub_b.loc[seeds, metric].astype(float).to_numpy()
@@ -307,8 +288,8 @@ def plot_paired_deltas(results: dict, df: pd.DataFrame,
 
         m = results["metrics"].get(metric, {})
         title_extra = ""
-        if m and not np.isnan(m.get("p_value", float("nan"))):
-            title_extra = f"\nmedian delta={m['median_delta']:+.3f}, p={m['p_value']:.3f}, win={m['win_rate']*100:.0f}%"
+        if m and not np.isnan(m.get("p_adjusted", float("nan"))):
+            title_extra = f"\nmedian delta={m['median_delta']:+.3f}, Holm p={m['p_adjusted']:.3f}, win={m['win_rate']*100:.0f}%"
         ax.set_xticks([0, 1])
         ax.set_xticklabels([acq_a, acq_b])
         ax.set_ylabel(metric)

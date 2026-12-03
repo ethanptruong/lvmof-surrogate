@@ -1,0 +1,60 @@
+name: Compare LFBO on isolated 2 GB snapshot
+
+on:
+  push:
+    branches: [compare/compass-lfbo-2gb-20261130]
+    paths:
+      - '*.py'
+      - 'app/**'
+      - scripts/compass-repair.json
+      - scripts/deploy_compass.py
+      - scripts/apply_compass_repair.py
+      - .github/workflows/compare-lfbo.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compass-lfbo-2gb-comparison
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/compare/compass-lfbo-2gb-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FLY_APP: mof-compass
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify isolated LFBO plan
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          plan = json.loads(Path("scripts/compass-repair.json").read_text())
+          assert plan.get("smoke_only") is True
+          assert plan.get("replay_acquisition") == "lfbo"
+          assert plan.get("smoke_cpus", 2) == 2
+          assert plan.get("smoke_memory_mb", 2048) == 2048
+          PY
+      - name: Verify helper guards
+        run: python3 scripts/deploy_compass.py --self-test
+      - name: Verify source overlay preflight
+        run: python3 -m unittest discover -s tests -p test_public_repair_transform.py
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Run isolated LFBO comparison without promotion
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --smoke-only
+      - name: Remove temporary comparison resources
+        if: always()
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/deploy_compass.py --cleanup

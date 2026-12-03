@@ -33,5 +33,6 @@ xgboost==3.2.0
 #   mordred==1.2.0 (--no-deps)
 #   torch==2.10.0 (PyTorch wheel index; CPU build used in Docker)
 
-# Web app (app/) only:
-#   streamlit, filelock (installed in Dockerfile)
+# Web app: fragment polling and the existing stretch-width widgets.
+streamlit>=1.49,<2
+filelock>=3

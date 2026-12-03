@@ -16,8 +16,10 @@ from sklearn.utils.validation import check_X_y, check_array, check_is_fitted
 from sklearn.metrics import make_scorer
 from sklearn.model_selection import cross_val_predict
 from sklearn.impute import SimpleImputer
+
 from sklearn.feature_selection import (VarianceThreshold, SelectKBest,
-                                       mutual_info_classif)
+                                       mutual_info_classif, mutual_info_regression)
+
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.utils.class_weight import compute_sample_weight
@@ -34,13 +36,18 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-ORIGINAL_DISCRETE_MASK = None
 
 
 # ---
 # 1.  Ordinal Classifier
 # ---
-class FrankHallOrdinalClassifier(BaseEstimator, ClassifierMixin):
+
+from scientific_contracts import contrastive_labels
+
+
+from scientific_preprocessing import FoldPreprocessor
+
+class FrankHallOrdinalClassifier(ClassifierMixin, BaseEstimator):
     _estimator_type = "classifier"
 
     def __init__(self, base_estimator=None):
@@ -48,6 +55,9 @@ class FrankHallOrdinalClassifier(BaseEstimator, ClassifierMixin):
 
     def fit(self, X, y):
         X, y = check_X_y(X, y)
+        if not np.isin(y, [0, 1, 2]).all():
+            raise ValueError('Ordinal classifier requires class labels 0, 1, and 2.')
+        self.n_features_in_ = X.shape[1]
         self.classes_     = np.sort(np.unique(y))
         self.classifiers_ = {}
         base = self.base_estimator if self.base_estimator is not None \
@@ -62,19 +72,17 @@ class FrankHallOrdinalClassifier(BaseEstimator, ClassifierMixin):
         return self
 
     def predict_proba(self, X):
-        check_is_fitted(self, ["classifiers_", "classes_"])
+        check_is_fitted(self, ['classifiers_', 'classes_'])
         X = check_array(X)
-        probas_gt = {-1: np.ones(X.shape[0])}
-        for k in self.classifiers_:
-            probas_gt[k] = self.classifiers_[k].predict_proba(X)[:, 1]
-        probas_gt[self.classes_[-1]] = np.zeros(X.shape[0])
-        probs = []
-        for i, k in enumerate(self.classes_):
-            prev_prob = probas_gt[self.classes_[i - 1] if i > 0 else -1]
-            p = np.maximum(0, prev_prob - probas_gt[k])
-            probs.append(p)
-        probs_matrix = np.column_stack(probs)
-        return probs_matrix / probs_matrix.sum(axis=1, keepdims=True)
+        if len(self.classes_) == 1:
+            return np.ones((len(X), 1))
+        cumulative = np.column_stack([self.classifiers_[k].predict_proba(X)[:, 1]
+                                      for k in self.classes_[:-1]])
+        from sklearn.isotonic import isotonic_regression
+        cumulative = np.vstack([isotonic_regression(row, increasing=False,
+                                y_min=0., y_max=1.) for row in cumulative])
+        edges = np.column_stack([np.ones(len(X)), cumulative, np.zeros(len(X))])
+        return edges[:, :-1] - edges[:, 1:]
 
     def predict(self, X):
         check_is_fitted(self, ["classifiers_", "classes_"])
@@ -135,7 +143,7 @@ class FrankHallOrdinalClassifier(BaseEstimator, ClassifierMixin):
 # ---
 # 1b.  Custom Stacking Classifier
 # ---
-class OrdinalStackingClassifier(BaseEstimator, ClassifierMixin):
+class OrdinalStackingClassifier(ClassifierMixin, BaseEstimator):
     _estimator_type = "classifier"
 
     def __init__(self, base_estimators, meta_learner, inner_cv=5):
@@ -287,6 +295,7 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
         device=None,
         concat_original=True,
         verbose=False,
+        target_mode="ordinal_classes",
     ):
         self.embedding_dim    = embedding_dim
         self.hidden_dim       = hidden_dim
@@ -302,6 +311,7 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
         self.device           = device
         self.concat_original  = concat_original
         self.verbose          = verbose
+        self.target_mode      = target_mode
 
     def _get_device(self):
         if self.device is not None:
@@ -314,17 +324,7 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
             torch.cuda.manual_seed_all(self.random_state)
 
     def _triplet_loss(self, z, y):
-        """
-        Triplet margin loss for MOF crystallinity task.
-
-        Anchor:   label == 2 (crystalline)
-        Positive: another label == 2 sample (randomly sampled from the batch)
-        Negative: label == self.negative_class
-                  (1 = partial/hard negatives, 0 = amorphous/easy negatives)
-
-        Anchors with no valid positive or negative in the batch are skipped.
-        Returns None if no valid triplets can be formed.
-        """
+        'Triplet margin loss with category-2 anchors and separate positives.\n\nNegatives are drawn from negative_class, default category 1. For raw PXRD\nscores, category 2 covers 6-9 and category 1 covers 3-5; category 0 covers\n0-2, including no-product records. Labels are operational outcomes rather\nthan verified crystallinity fractions. No valid triplet means a None result.\n'
         z = F.normalize(z, dim=1)
         criterion = nn.TripletMarginLoss(margin=self.margin, reduction="mean")
 
@@ -367,7 +367,7 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
                 ds,
                 batch_size=self.batch_size,
                 shuffle=True,
-                drop_last=True,
+                drop_last=False,
                 generator=gen,
             )
 
@@ -384,15 +384,41 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
             ds,
             batch_size=self.batch_size,
             sampler=sampler,
-            drop_last=True,
+            drop_last=False,
             generator=gen,
         )
 
+
+    def _training_batches(self, loader):
+        """Merge a final singleton without dropping or resampling observations.
+
+        BatchNorm needs at least two rows while training. Delay one batch so
+        a remainder of one joins the preceding batch; other batches and the
+        sampler's order stay unchanged.
+        """
+        pending = None
+        for batch in loader:
+            if pending is None:
+                pending = batch
+            elif len(batch[0]) == 1:
+                pending = tuple(torch.cat([left, right], dim=0)
+                                for left, right in zip(pending, batch))
+            else:
+                yield pending
+                pending = batch
+        if pending is not None:
+            yield pending
+
     def fit(self, X, y):
         self._seed()
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, (int, np.integer)) or self.batch_size < 2:
+            raise ValueError("Contrastive batch size must be an integer of at least two.")
+        self.batch_policy_ = "merge_final_singleton_into_previous_batch_without_resampling"
 
         X = np.asarray(X, dtype=np.float32)
-        y = np.asarray(y)
+        y = contrastive_labels(y, self.target_mode)
+        if np.count_nonzero(y == 2) < 2 or not np.any(y == self.negative_class):
+            raise ValueError("Contrastive training requires two positive-class records and a negative-class record.")
         self.n_features_in_ = X.shape[1]
 
         # Scale features for CL training
@@ -418,12 +444,13 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
         sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=self.epochs)
 
         self.loss_history_ = []
+        self.n_training_updates_ = 0
 
         for epoch in range(self.epochs):
             self.encoder_.train()
             epoch_losses = []
 
-            for xb, yb in loader:
+            for xb, yb in self._training_batches(loader):
                 xb = xb.to(device)
                 yb = yb.to(device)
 
@@ -436,6 +463,7 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
+                self.n_training_updates_ += 1
                 epoch_losses.append(float(loss.item()))
 
             sched.step()   # once per epoch, after all opt.step() calls
@@ -447,6 +475,8 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
                 print(f"[TripletTrainer] epoch {epoch+1:02d}/{self.epochs}  "
                       f"loss={epoch_loss:.4f}")
 
+        if self.n_training_updates_ == 0:
+            raise ValueError("Contrastive training formed no valid triplets.")
         self.encoder_.cpu()
         self.encoder_.eval()
         return self
@@ -478,6 +508,128 @@ class TripletTrainer(BaseEstimator, TransformerMixin):
 # ---
 # 4.  AdaptiveSelectKBest
 # ---
+def _mutual_info_classif_exact(X, y, *, discrete_features, random_state):
+    """Score dense features with sklearn's MI arithmetic and ordered RNG draws.
+
+    Discrete features share target validation and encoding. Binary contingency
+    counts are prepared in bounded blocks; other discrete values retain their
+    sorted category order. The nonzero-cell arithmetic follows sklearn 1.8's
+    ``mutual_info_score``, including its near-zero threshold and summation order,
+    so tied scores keep the selector's existing behavior.
+
+    Continuous columns go through one unchanged ``mutual_info_classif`` call.
+    This retains the original scaling and random-noise draw shape and order.
+    Sparse inputs use sklearn directly.
+    """
+    from math import log
+    from scipy.sparse import issparse
+    from sklearn.utils import check_random_state
+    from sklearn.utils.multiclass import check_classification_targets
+
+    check_classification_targets(y)
+    X, y = check_X_y(X, y, accept_sparse="csc", y_numeric=False)
+    if issparse(X):
+        return mutual_info_classif(
+            X, y, discrete_features=discrete_features, random_state=random_state
+        )
+
+    n_samples, n_features = X.shape
+    if isinstance(discrete_features, (str, bool)):
+        if isinstance(discrete_features, str):
+            if discrete_features != "auto":
+                raise ValueError("Invalid string value for discrete_features.")
+            discrete_features = False
+        discrete_mask = np.full(n_features, discrete_features, dtype=bool)
+    else:
+        discrete_features = check_array(discrete_features, ensure_2d=False)
+        if discrete_features.dtype != "bool":
+            discrete_mask = np.zeros(n_features, dtype=bool)
+            discrete_mask[discrete_features] = True
+        else:
+            discrete_mask = discrete_features
+
+    continuous_mask = ~discrete_mask
+    discrete_indices = np.arange(n_features)[discrete_mask]
+    has_continuous = bool(np.any(continuous_mask))
+    rng = check_random_state(random_state)
+    scores = np.empty(n_features, dtype=float)
+    if has_continuous:
+        scores[continuous_mask] = mutual_info_classif(
+            X[:, continuous_mask], y,
+            discrete_features=False,
+            random_state=rng,
+        )
+    if len(discrete_indices) == 0:
+        return scores
+
+    _, y_inverse, y_counts = np.unique(
+        y, return_inverse=True, return_counts=True
+    )
+    n_labels = len(y_counts)
+    if n_labels == 1:
+        scores[discrete_indices] = 0.0
+        return scores
+
+    log_n = log(n_samples)
+    eps = np.finfo(float).eps
+
+    def score_counts(nz_val, x_counts, y_index):
+        probability = nz_val / n_samples
+        outer = x_counts.astype(np.int64, copy=False) * y_counts[y_index].astype(
+            np.int64, copy=False
+        )
+        log_outer = -np.log(outer) + log_n + log_n
+        terms = (
+            probability * (np.log(nz_val) - log_n)
+            + probability * log_outer
+        )
+        terms = np.where(np.abs(terms) < eps, 0.0, terms)
+        return float(np.clip(terms.sum(), 0.0, None))
+
+    for start in range(0, len(discrete_indices), 256):
+        indices = discrete_indices[start:start + 256]
+        block = X[:, indices]
+        if has_continuous:
+            # sklearn casts every column when any continuous feature is present.
+            # Preserve even large-integer category rounding without a full copy.
+            block = block.astype(np.float64, copy=False)
+        binary_mask = np.all((block == 0) | (block == 1), axis=0)
+        binary_indices = np.flatnonzero(binary_mask)
+        if len(binary_indices):
+            bits = block[:, binary_indices] == 1
+            ones = np.empty((len(binary_indices), n_labels), dtype=np.int64)
+            for label in range(n_labels):
+                ones[:, label] = np.count_nonzero(
+                    bits[y_inverse == label], axis=0
+                )
+            for pos, column in enumerate(binary_indices):
+                count_1 = ones[pos]
+                total_1 = count_1.sum()
+                pi = np.array([n_samples - total_1, total_1], dtype=np.int64)
+                if 0 in pi:
+                    scores[indices[column]] = 0.0
+                    continue
+                contingency = np.stack((y_counts - count_1, count_1))
+                nzx, nzy = np.nonzero(contingency)
+                scores[indices[column]] = score_counts(
+                    contingency[nzx, nzy], pi[nzx], nzy
+                )
+
+        for column in np.flatnonzero(~binary_mask):
+            values, inverse = np.unique(block[:, column], return_inverse=True)
+            if len(values) == 1:
+                scores[indices[column]] = 0.0
+                continue
+            # Sorted joint codes match scipy's row-major nonzero-cell ordering.
+            joint, nz_val = np.unique(
+                inverse * n_labels + y_inverse, return_counts=True
+            )
+            nzx, nzy = np.divmod(joint, n_labels)
+            pi = np.bincount(inverse)
+            scores[indices[column]] = score_counts(nz_val, pi[nzx], nzy)
+    return scores
+
+
 class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
     """
     SelectKBest that:
@@ -494,6 +646,7 @@ class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
         embedding_dim=128,
         base_discrete_mask=None,
         random_state=42,
+        target_mode="ordinal_classes",
     ):
         self.k = k
         self.k_continuous = k_continuous
@@ -501,40 +654,16 @@ class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
         self.embedding_dim = embedding_dim
         self.base_discrete_mask = base_discrete_mask
         self.random_state = random_state
+        self.target_mode = target_mode
 
     def _disc_mask(self, n_features):
-        if not self.with_cl:
-            if self.base_discrete_mask is None:
-                return True
-            mask = np.asarray(self.base_discrete_mask, dtype=bool)
-            # Pipeline's internal VT may drop a few columns vs. the
-            # pre-computed mask.  Truncate if needed (dropped cols are gone).
-            if len(mask) > n_features:
-                mask = mask[:n_features]
-            elif len(mask) < n_features:
-                # Extra columns (shouldn't happen) - assume continuous
-                mask = np.r_[mask, np.zeros(n_features - len(mask), dtype=bool)]
-            return mask
-
-        n_orig = n_features - self.embedding_dim
-        if n_orig <= 0:
-            raise ValueError(
-                f"Expected at least {self.embedding_dim + 1} features, "
-                f"got {n_features}."
-            )
-
         if self.base_discrete_mask is None:
-            base_mask = np.ones(n_orig, dtype=bool)
-        else:
-            base_mask = np.asarray(self.base_discrete_mask, dtype=bool)
-            # Same truncation tolerance as above
-            if len(base_mask) > n_orig:
-                base_mask = base_mask[:n_orig]
-            elif len(base_mask) < n_orig:
-                base_mask = np.r_[base_mask, np.zeros(n_orig - len(base_mask), dtype=bool)]
-
-        # CL embedding columns are continuous
-        return np.r_[base_mask, np.zeros(self.embedding_dim, dtype=bool)]
+            raise ValueError('An explicit, transformed discrete mask is required.')
+        base = np.asarray(self.base_discrete_mask)
+        expected = n_features - self.embedding_dim if self.with_cl else n_features
+        if base.dtype != bool or base.shape != (expected,):
+            raise ValueError('Feature-type mask does not match transformed features; no truncation is permitted.')
+        return np.r_[base, np.zeros(self.embedding_dim, dtype=bool)] if self.with_cl else base.copy()
 
     @staticmethod
     def _find_mi_elbow(scores, max_k):
@@ -570,11 +699,8 @@ class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
         disc = self._disc_mask(X.shape[1])
 
         # Compute MI scores first
-        mi_scores = mutual_info_classif(
-            X, y,
-            discrete_features=disc,
-            random_state=self.random_state,
-        )
+        scorer = mutual_info_regression if self.target_mode == "rank" else _mutual_info_classif_exact
+        mi_scores = scorer(X, y, discrete_features=disc, random_state=self.random_state)
 
         # Determine selected feature mask
         self._selected_mask = None
@@ -606,10 +732,12 @@ class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
 
         # Build a SelectKBest for score storage / fallback transform
         self.selector_ = SelectKBest(
-            score_func=lambda Xin, yin: mi_scores,
+            score_func=mutual_info_classif,
             k=k_use,
         )
-        self.selector_.fit(X, y)
+        self.selector_.scores_ = mi_scores
+        self.selector_.pvalues_ = None
+        self.selector_.n_features_in_ = X.shape[1]
         self.mi_scores_ = mi_scores
         self.k_effective_ = k_use
         return self
@@ -630,375 +758,178 @@ class AdaptiveSelectKBest(BaseEstimator, TransformerMixin):
 # ---
 # 5.  Pipeline step builders
 # ---
-def _base_steps(with_cl: bool, n_chem_features=None) -> list:
-    """
-    Common feature prefix:
-
-      Legacy (n_chem_features=None):
-          impute → vt → [Triplet CL] → mi → smote
-
-      Fold-local KMeans (n_chem_features=int, leakage-free):
-          impute → kmeans_aug → vt → [Triplet CL] → mi → smote
-
-    With CL, the TripletTrainer appends a 128-d embedding to the upstream
-    features before MI selection.
-
-    The augmenter runs *before* VT so that any zero-variance column dropped
-    by VT in a particular CV fold cannot shift the chem-vs-process slice
-    index the augmenter relies on.
-    """
-    steps = [("impute", SimpleImputer(strategy="median"))]
-
-    if n_chem_features is not None:
-        from dimensionality import KMeansFeatureAugmenter
-        from config import N_CLUSTERS
-        steps.append((
-            "kmeans_aug",
-            KMeansFeatureAugmenter(
-                n_clusters=N_CLUSTERS,
-                n_chem_features=n_chem_features,
-                random_state=RANDOM_STATE,
-            ),
-        ))
-
-    steps.append(("vt", VarianceThreshold(threshold=0.0)))
-
-    if with_cl:
-        steps.append((
-            "cl",
-            TripletTrainer(
-                embedding_dim=CL_EMB_DIM,
-                hidden_dim=128,
-                margin=CL_MARGIN,
-                negative_class=CL_NEGATIVE_CLASS,
-                epochs=8,
-                batch_size=128,
-                lr=1e-3,
-                weight_decay=1e-4,
-                balanced_batches=True,
-                random_state=42,
-                concat_original=True,   # [original features | embedding]
-                verbose=False,
-            )
-        ))
-
-    steps += [
-        (
-            "mi",
-            AdaptiveSelectKBest(
-                k=MI_K,
-                k_continuous=MI_K_CONTINUOUS,
-                with_cl=with_cl,
-                embedding_dim=CL_EMB_DIM,
-                base_discrete_mask=ORIGINAL_DISCRETE_MASK,
-                random_state=42,
-            ),
-        ),
-        (
-            "smote",
-            SMOTE(
-                sampling_strategy=SMOTE_STRATEGY,
-                k_neighbors=5,
-                random_state=42,
-            ),
-        ),
-    ]
-    return steps
+def _base_steps(with_cl: bool, n_chem_features=None, *, discrete_mask=None, target_mode="ordinal_classes", seed=42):
+    return [("features", ScientificFeatureTransformer(discrete_mask=discrete_mask,
+            with_cl=with_cl, select_mi=True, target_mode=target_mode, random_state=seed))]
 
 
-def _cl_only_steps(n_chem_features=None) -> list:
-    """
-    CL-only feature pipeline:
-
-      Legacy:        impute → vt → CL → smote
-      Fold-local:    impute → kmeans_aug → vt → CL → smote
-
-    No MI selection: the downstream classifier operates purely on the
-    128-d triplet embedding space. When n_chem_features is provided the
-    augmenter runs before VT so VT cannot disturb the chem slice index.
-    """
-    steps = [("impute", SimpleImputer(strategy="median"))]
-    if n_chem_features is not None:
-        from dimensionality import KMeansFeatureAugmenter
-        from config import N_CLUSTERS
-        steps.append((
-            "kmeans_aug",
-            KMeansFeatureAugmenter(
-                n_clusters=N_CLUSTERS,
-                n_chem_features=n_chem_features,
-                random_state=RANDOM_STATE,
-            ),
-        ))
-    steps.append(("vt", VarianceThreshold(threshold=0.0)))
-    steps += [
-        (
-            "cl",
-            TripletTrainer(
-                embedding_dim=CL_EMB_DIM,
-                hidden_dim=128,
-                margin=CL_MARGIN,
-                negative_class=CL_NEGATIVE_CLASS,
-                epochs=8,
-                batch_size=128,
-                lr=1e-3,
-                weight_decay=1e-4,
-                balanced_batches=True,
-                random_state=42,
-                concat_original=False,   # embedding only
-                verbose=False,
-            ),
-        ),
-        (
-            "smote",
-            SMOTE(
-                sampling_strategy=SMOTE_STRATEGY,
-                k_neighbors=5,
-                random_state=42,
-            ),
-        ),
-    ]
-    return steps
+def _cl_only_steps(n_chem_features=None, *, discrete_mask=None, target_mode="ordinal_classes", seed=42):
+    return [("features", ScientificFeatureTransformer(discrete_mask=discrete_mask,
+            with_cl=True, select_mi=False, target_mode=target_mode, random_state=seed))]
 
 
 # ---
 # 6.  Pipeline factories
 # ---
-def make_rf_pipe(rf_params, with_cl=False, n_chem_features=None):
-    return ImbPipeline(
-        steps=_base_steps(with_cl=with_cl,
-                          n_chem_features=n_chem_features) + [
-            (
-                "ordinal_rf",
-                FrankHallOrdinalClassifier(
-                    base_estimator=RandomForestClassifier(
-                        **rf_params,
-                        bootstrap=True,
-                        n_jobs=-1,
-                        random_state=RANDOM_STATE,
-                    )
-                ),
-            )
-        ]
-    )
+def make_rf_pipe(rf_params, with_cl=False, n_chem_features=None, *, discrete_mask=None, seed=42):
+    return _scientific_pipeline('rf', rf_params, with_cl, True,
+                                discrete_mask, "ordinal_classes", seed)
 
 
-def make_xgb_pipe(xgb_params, with_cl=False, n_chem_features=None):
-    return ImbPipeline(
-        steps=_base_steps(with_cl=with_cl,
-                          n_chem_features=n_chem_features) + [
-            (
-                "ordinal_xgb",
-                FrankHallOrdinalClassifier(
-                    base_estimator=XGBClassifier(
-                        **xgb_params,
-                        **XGB_FIXED,
-                    )
-                ),
-            )
-        ]
-    )
+def make_xgb_pipe(xgb_params, with_cl=False, n_chem_features=None, *, discrete_mask=None, seed=42):
+    return _scientific_pipeline('xgb', xgb_params, with_cl, True,
+                                discrete_mask, "ordinal_classes", seed)
 
 
-def make_rf_pipe_cl_only(rf_params, n_chem_features=None):
-    return ImbPipeline(
-        steps=_cl_only_steps(n_chem_features=n_chem_features) + [
-            (
-                "ordinal_rf",
-                FrankHallOrdinalClassifier(
-                    base_estimator=RandomForestClassifier(
-                        **rf_params,
-                        bootstrap=True,
-                        n_jobs=-1,
-                        random_state=RANDOM_STATE,
-                    )
-                ),
-            )
-        ]
-    )
+def make_rf_pipe_cl_only(rf_params, n_chem_features=None, *, discrete_mask=None, seed=42):
+    return _scientific_pipeline('rf', rf_params, True, False,
+                                discrete_mask, "ordinal_classes", seed)
 
 
-def make_xgb_pipe_cl_only(xgb_params, n_chem_features=None):
-    return ImbPipeline(
-        steps=_cl_only_steps(n_chem_features=n_chem_features) + [
-            (
-                "ordinal_xgb",
-                FrankHallOrdinalClassifier(
-                    base_estimator=XGBClassifier(
-                        **xgb_params,
-                        **XGB_FIXED,
-                    )
-                ),
-            )
-        ]
-    )
+def make_xgb_pipe_cl_only(xgb_params, n_chem_features=None, *, discrete_mask=None, seed=42):
+    return _scientific_pipeline('xgb', xgb_params, True, False,
+                                discrete_mask, "ordinal_classes", seed)
 
 
 # ---
 # 7.  Regression pipeline factories (for BO surrogate)
 # ---
-def _base_steps_regression(with_cl: bool, n_chem_features=None) -> list:
-    """Feature prefix for regression.
-
-      Legacy:     impute → vt → [cl] → mi
-      Fold-local: impute → kmeans_aug → vt → [cl] → mi
-
-    No SMOTE. The augmenter runs before VT so any fold-local zero-variance
-    column drop cannot shift the chem-vs-process slice index.
-    """
-    steps = [("impute", SimpleImputer(strategy="median"))]
-    if n_chem_features is not None:
-        from dimensionality import KMeansFeatureAugmenter
-        from config import N_CLUSTERS
-        steps.append((
-            "kmeans_aug",
-            KMeansFeatureAugmenter(
-                n_clusters=N_CLUSTERS,
-                n_chem_features=n_chem_features,
-                random_state=RANDOM_STATE,
-            ),
-        ))
-    steps.append(("vt", VarianceThreshold(threshold=0.0)))
-    if with_cl:
-        steps.append((
-            "cl",
-            TripletTrainer(
-                embedding_dim=CL_EMB_DIM,
-                hidden_dim=128,
-                margin=CL_MARGIN,
-                negative_class=CL_NEGATIVE_CLASS,
-                epochs=8,
-                batch_size=128,
-                lr=1e-3,
-                weight_decay=1e-4,
-                balanced_batches=True,
-                random_state=42,
-                concat_original=True,
-                verbose=False,
-            )
-        ))
-    steps.append((
-        "mi",
-        AdaptiveSelectKBest(
-            k=MI_K,
-            k_continuous=MI_K_CONTINUOUS,
-            with_cl=with_cl,
-            embedding_dim=CL_EMB_DIM,
-            base_discrete_mask=ORIGINAL_DISCRETE_MASK,
-            random_state=42,
-        ),
-    ))
-    return steps
+def _base_steps_regression(with_cl: bool, n_chem_features=None, *, discrete_mask=None, target_mode="raw_score", seed=42):
+    return [("features", ScientificFeatureTransformer(discrete_mask=discrete_mask,
+            with_cl=with_cl, select_mi=True, target_mode=target_mode, random_state=seed))]
 
 
-def make_rf_regressor_pipe(rf_params, with_cl=False, n_chem_features=None):
-    """RF regressor pipeline for BO surrogate (no SMOTE, no ordinal wrapper)."""
-    return ImbPipeline(
-        steps=_base_steps_regression(with_cl=with_cl,
-                                     n_chem_features=n_chem_features) + [
-            (
-                "rf_reg",
-                RandomForestRegressor(
-                    **rf_params,
-                    bootstrap=True,
-                    n_jobs=-1,
-                    random_state=RANDOM_STATE,
-                ),
-            )
-        ]
-    )
+def make_rf_regressor_pipe(rf_params, with_cl=False, n_chem_features=None, *, discrete_mask=None, target_mode="raw_score", seed=42):
+    return _scientific_pipeline('rf', rf_params, with_cl, True,
+                                discrete_mask, target_mode, seed)
 
 
-def make_xgb_regressor_pipe(xgb_params, with_cl=False, n_chem_features=None):
-    """XGBoost regressor pipeline for BO surrogate (no SMOTE, no ordinal wrapper)."""
-    xgb_reg_fixed = {k: v for k, v in XGB_FIXED.items() if k != "eval_metric"}
-    xgb_reg_fixed["eval_metric"] = "rmse"
-    return ImbPipeline(
-        steps=_base_steps_regression(with_cl=with_cl,
-                                     n_chem_features=n_chem_features) + [
-            (
-                "xgb_reg",
-                XGBRegressor(
-                    **xgb_params,
-                    **xgb_reg_fixed,
-                ),
-            )
-        ]
-    )
+def make_xgb_regressor_pipe(xgb_params, with_cl=False, n_chem_features=None, *, discrete_mask=None, target_mode="raw_score", seed=42):
+    return _scientific_pipeline('xgb', xgb_params, with_cl, True,
+                                discrete_mask, target_mode, seed)
 
 
-def _cl_only_steps_regression(n_chem_features=None) -> list:
-    """CL-only regression feature pipeline.
-
-      Legacy:     impute → vt → CL
-      Fold-local: impute → kmeans_aug → vt → CL
-
-    No MI, no SMOTE. Augmenter runs before VT to keep the chem slice index
-    valid even if VT drops a fold-local zero-variance column.
-    """
-    steps = [("impute", SimpleImputer(strategy="median"))]
-    if n_chem_features is not None:
-        from dimensionality import KMeansFeatureAugmenter
-        from config import N_CLUSTERS
-        steps.append((
-            "kmeans_aug",
-            KMeansFeatureAugmenter(
-                n_clusters=N_CLUSTERS,
-                n_chem_features=n_chem_features,
-                random_state=RANDOM_STATE,
-            ),
-        ))
-    steps.append(("vt", VarianceThreshold(threshold=0.0)))
-    steps += [
-        (
-            "cl",
-            TripletTrainer(
-                embedding_dim=CL_EMB_DIM,
-                hidden_dim=128,
-                margin=CL_MARGIN,
-                negative_class=CL_NEGATIVE_CLASS,
-                epochs=8,
-                batch_size=128,
-                lr=1e-3,
-                weight_decay=1e-4,
-                balanced_batches=True,
-                random_state=42,
-                concat_original=False,   # embedding only
-                verbose=False,
-            ),
-        ),
-    ]
-    return steps
+def _cl_only_steps_regression(n_chem_features=None, *, discrete_mask=None, target_mode="raw_score", seed=42):
+    return [("features", ScientificFeatureTransformer(discrete_mask=discrete_mask,
+            with_cl=True, select_mi=False, target_mode=target_mode, random_state=seed))]
 
 
-def make_rf_regressor_pipe_cl_only(rf_params, n_chem_features=None):
-    """RF regressor on CL-only embedding (no MI, no SMOTE)."""
-    return ImbPipeline(
-        steps=_cl_only_steps_regression(n_chem_features=n_chem_features) + [
-            (
-                "rf_reg",
-                RandomForestRegressor(
-                    **rf_params,
-                    bootstrap=True,
-                    n_jobs=-1,
-                    random_state=RANDOM_STATE,
-                ),
-            )
-        ]
-    )
+def make_rf_regressor_pipe_cl_only(rf_params, n_chem_features=None, *, discrete_mask=None, target_mode="raw_score", seed=42):
+    return _scientific_pipeline('rf', rf_params, True, False,
+                                discrete_mask, target_mode, seed)
 
 
-def make_xgb_regressor_pipe_cl_only(xgb_params, n_chem_features=None):
-    """XGBoost regressor on CL-only embedding (no MI, no SMOTE)."""
-    xgb_reg_fixed = {k: v for k, v in XGB_FIXED.items() if k != "eval_metric"}
-    xgb_reg_fixed["eval_metric"] = "rmse"
-    return ImbPipeline(
-        steps=_cl_only_steps_regression(n_chem_features=n_chem_features) + [
-            (
-                "xgb_reg",
-                XGBRegressor(
-                    **xgb_params,
-                    **xgb_reg_fixed,
-                ),
-            )
-        ]
-    )
+def make_xgb_regressor_pipe_cl_only(xgb_params, n_chem_features=None, *, discrete_mask=None, target_mode="raw_score", seed=42):
+    return _scientific_pipeline('xgb', xgb_params, True, False,
+                                discrete_mask, target_mode, seed)
+
+class ScientificFeatureTransformer(TransformerMixin, BaseEstimator):
+    """One fold-local stage conserves feature types through every transform."""
+    def __init__(self, discrete_mask, *, with_cl=False, select_mi=True,
+                 target_mode='ordinal_classes', random_state=42):
+        self.discrete_mask = discrete_mask
+        self.with_cl = with_cl
+        self.select_mi = select_mi
+        self.target_mode = target_mode
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        self.n_features_in_ = np.asarray(X).shape[1]
+        self.preprocessor_ = FoldPreprocessor(self.discrete_mask).fit(X, y)
+        features = self.preprocessor_.transform(X)
+        self.discrete_mask_ = self.preprocessor_.discrete_mask_.copy()
+        self.cl_ = None
+        if self.with_cl:
+            self.cl_ = TripletTrainer(embedding_dim=CL_EMB_DIM, hidden_dim=128,
+                margin=CL_MARGIN, negative_class=CL_NEGATIVE_CLASS, epochs=8,
+                batch_size=128, lr=.001, weight_decay=.0001,
+                balanced_batches=True, random_state=self.random_state,
+                concat_original=self.select_mi, target_mode=self.target_mode)
+            features = self.cl_.fit_transform(features, y)
+            self.discrete_mask_ = np.r_[self.discrete_mask_, np.zeros(CL_EMB_DIM, dtype=bool)] if self.select_mi else np.zeros(CL_EMB_DIM, dtype=bool)
+        self.selector_ = None
+        if self.select_mi:
+            self.selector_ = AdaptiveSelectKBest(k=MI_K, k_continuous=MI_K_CONTINUOUS,
+                base_discrete_mask=self.discrete_mask_, random_state=self.random_state,
+                target_mode=self.target_mode).fit(features, y)
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self, 'preprocessor_')
+        values = self.preprocessor_.transform(X)
+        if self.cl_ is not None:
+            values = self.cl_.transform(values)
+        if self.selector_ is not None:
+            values = self.selector_.transform(values)
+        if not np.isfinite(values).all():
+            raise ValueError('Scientific representation contains nonfinite values.')
+        return values
+
+    def get_feature_names_out(self, input_features=None):
+        names = self.preprocessor_.get_feature_names_out(input_features)
+        if self.cl_ is not None:
+            embedding = np.array([f'contrastive_{i}' for i in range(CL_EMB_DIM)], dtype=object)
+            names = np.r_[names, embedding] if self.select_mi else embedding
+        if self.selector_ is not None:
+            names = names[self.selector_.get_support()]
+        return names
+
+
+def _scientific_pipeline(model, params, with_cl, select_mi, discrete_mask, target_mode, seed):
+    if discrete_mask is None:
+        raise ValueError('Corrected pipelines require an explicit raw feature schema.')
+    if target_mode not in {'ordinal_classes', 'raw_score', 'rank'}:
+        raise ValueError('Unknown model target mode.')
+    feature_step = ScientificFeatureTransformer(discrete_mask, with_cl=with_cl,
+        select_mi=select_mi, target_mode=target_mode, random_state=seed)
+    settings = dict(params)
+    settings.update(random_state=seed, n_jobs=1)
+    if model == 'rf':
+        settings['bootstrap'] = True
+        estimator = RandomForestClassifier(**settings) if target_mode == 'ordinal_classes' else RandomForestRegressor(**settings)
+    elif model == 'xgb':
+        settings.update(tree_method='hist', eval_metric='logloss' if target_mode == 'ordinal_classes' else 'rmse')
+        settings['objective'] = 'binary:logistic' if target_mode == 'ordinal_classes' else 'reg:squarederror'
+        estimator = XGBClassifier(**settings) if target_mode == 'ordinal_classes' else XGBRegressor(**settings)
+    else:
+        raise ValueError('Unknown model family.')
+    if target_mode == 'ordinal_classes':
+        estimator = FrankHallOrdinalClassifier(estimator)
+        step_name = f'ordinal_{model}'
+    else:
+        step_name = f'{model}_reg'
+    # No fixed-target SMOTE: class weighting is local to the ordinal estimator.
+    return ImbPipeline([('features', feature_step), (step_name, estimator)])
+
+
+def build_publication_pipeline(model_family, representation, task, setting_index,
+                               feature_schema, random_state=42):
+    """Frozen four-setting grids; all fitted statistics stay inside this pipeline."""
+    from config import PUBLICATION_RF_SETTINGS, PUBLICATION_XGB_SETTINGS
+    task_map = {'ordinal': 'ordinal_classes', 'classification': 'ordinal_classes',
+                'raw_score': 'raw_score', 'regression': 'raw_score', 'rank': 'rank'}
+    if task not in task_map or representation not in {'mi', 'cl_mi', 'cl_only', 'process_only'}:
+        raise ValueError('Unsupported publication pipeline specification.')
+    grids = PUBLICATION_RF_SETTINGS if model_family == 'rf' else PUBLICATION_XGB_SETTINGS if model_family == 'xgb' else None
+    if grids is None or isinstance(setting_index, bool) or not isinstance(setting_index, int) or not 0 <= setting_index < len(grids):
+        raise ValueError('Unsupported model family or setting index.')
+    mask = np.asarray(feature_schema['discrete_mask'])
+    if mask.dtype != bool:
+        raise ValueError("Publication feature types must be boolean.")
+    names = list(feature_schema['feature_names'])
+    if len(mask) != len(names):
+        raise ValueError('Publication feature schema is inconsistent.')
+    pipeline = _scientific_pipeline(model_family, grids[setting_index], representation in {'cl_mi', 'cl_only'},
+        representation in {'mi', 'cl_mi'}, mask, task_map[task], random_state)
+    if representation == 'process_only':
+        indices = [i for i, name in enumerate(names) if name.startswith('proc_raw:')]
+        if not indices:
+            raise ValueError('Process-only baseline requires named process columns.')
+        from sklearn.compose import ColumnTransformer
+        pipeline.steps[0][1].discrete_mask = mask[indices]
+        pipeline.steps.insert(0, ('process_columns', ColumnTransformer([('process', 'passthrough', indices)], remainder='drop')))
+        if task_map[task] == 'ordinal_classes' and model_family == 'rf':
+            baseline_settings = dict(grids[setting_index])
+            baseline_settings.update(class_weight='balanced', random_state=random_state, n_jobs=1, bootstrap=True)
+            pipeline.steps[-1] = ('rf_classifier', RandomForestClassifier(**baseline_settings))
+    return pipeline
