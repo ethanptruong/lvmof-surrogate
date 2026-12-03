@@ -316,7 +316,14 @@ def require_original(machine, plan, expected_config=None):
     require(machine.get("id") == plan["source_machine_id"] and machine.get("region") == plan["region"]
         and machine.get("state") in {"started", "stopped"}, "source_machine_changed")
     config = machine.get("config", {})
-    require(config.get("image") == plan["source_image"] and config.get("mounts") == [{"volume": plan["source_volume_id"], "path": "/data"}], "source_mount_changed")
+    mounts = config.get("mounts")
+    one_mount = isinstance(mounts, list) and len(mounts) == 1 and isinstance(mounts[0], dict)
+    identity = {"image_matches": config.get("image") == plan["source_image"],
+        "single_mount": one_mount, "mount_path_matches": one_mount and mounts[0].get("path") == "/data",
+        "mount_volume_matches": one_mount and mounts[0].get("volume") == plan["source_volume_id"]}
+    if not all(identity.values()):
+        deploy.emit("source_identity_mismatch", **identity)
+        raise TransitionError("source_mount_changed")
     require(not config.get("metadata", {}).get(deploy.OWNER_KEY) and not config.get("metadata", {}).get(OWNER_KEY), "source_is_validation_resource")
     if expected_config is not None:
         require(config == expected_config, "source_configuration_changed")
@@ -354,7 +361,11 @@ def require_fork(volume, source, *, destination_machine=None):
 
 def target_config(repair_plan, original, image, volume_id, owner):
     config = deploy.production_config(repair_plan, original, image)
-    require(config["mounts"] == [{"volume": SOURCE_VOLUME, "path": "/data"}], "unexpected_source_mount")
+    mounts = config.get("mounts")
+    require(isinstance(mounts, list) and len(mounts) == 1 and isinstance(mounts[0], dict)
+        and mounts[0].get("volume") == SOURCE_VOLUME and mounts[0].get("path") == "/data", "unexpected_source_mount")
+    # Fly includes optional mount settings in its canonical response. Keep
+    # every original setting and change only the verified fork volume ID.
     config["mounts"][0]["volume"] = volume_id
     require(OWNER_KEY not in config.setdefault("metadata", {}), "transition_metadata_collision")
     config["metadata"][OWNER_KEY] = owner
@@ -390,11 +401,14 @@ def canonical_destination_config(config):
 
 def require_destination(machine, state, *, full_config=True):
     config = machine.get("config", {})
+    mounts = config.get("mounts")
     require(machine.get("id") == state.get("destination_machine") and machine.get("id") != state["source_machine"]
         and machine.get("name") == "compass-idle-" + state["owner"] and machine.get("region") == "sjc"
         and config.get("metadata", {}).get(OWNER_KEY) == state["owner"]
         and config.get("image") == state["candidate_image"]
-        and config.get("mounts") == [{"volume": state["destination_volume"], "path": "/data"}]
+        and isinstance(mounts, list) and len(mounts) == 1 and isinstance(mounts[0], dict)
+        and mounts[0].get("volume") == state["destination_volume"] and mounts[0].get("path") == "/data"
+        and mounts == state["target_config"]["mounts"]
         and config.get("guest") == state["target_config"]["guest"], "destination_identity_changed")
     if full_config:
         require(canonical_destination_config(config) == canonical_destination_config(state["target_config"]), "destination_configuration_changed")

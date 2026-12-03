@@ -99,6 +99,45 @@ class HostTransitionTests(unittest.TestCase):
         self.assertEqual(self.target["services"][0]["min_machines_running"], 0)
         self.assertEqual(self.original, configuration())
 
+    def test_extra_original_mount_options_are_preserved_exactly(self):
+        original = configuration()
+        original["mounts"][0].update(name="compass_data", size_gb=5, encrypted=True)
+        source = {"id": migration.SOURCE_MACHINE, "region": "sjc", "state": "started", "instance_id": "V", "config": original}
+        migration.require_original(source, plan(), copy.deepcopy(original))
+        target = migration.target_config({"production_profile": migration.deploy.IDLE_PRODUCTION_PROFILE}, original,
+            self.target["image"], self.state["destination_volume"], self.owner)
+        expected = copy.deepcopy(original["mounts"]); expected[0]["volume"] = self.state["destination_volume"]
+        self.assertEqual(target["mounts"], expected)
+        self.assertEqual(original["mounts"][0]["volume"], migration.SOURCE_VOLUME)
+        state = {**self.state, "target_config": target}
+        migration.require_destination(self.machine(target), state)
+        changed = copy.deepcopy(target); changed["mounts"][0]["size_gb"] = 6
+        with self.assertRaises(migration.TransitionError):
+            migration.require_destination(self.machine(changed), state, full_config=False)
+
+    def test_original_mount_options_never_relax_volume_path_or_count(self):
+        for mounts in ([{"volume": "vol_wrong", "path": "/data", "name": "compass_data"}],
+                       [{"volume": migration.SOURCE_VOLUME, "path": "/other", "name": "compass_data"}],
+                       configuration()["mounts"] * 2):
+            original = configuration(); original["mounts"] = mounts
+            source = {"id": migration.SOURCE_MACHINE, "region": "sjc", "state": "started", "instance_id": "V", "config": original}
+            with self.subTest(mounts=mounts), patch.object(migration.deploy, "emit") as emit:
+                with self.assertRaises(migration.TransitionError): migration.require_original(source, plan())
+                fields = emit.call_args.kwargs
+                self.assertEqual(set(fields), {"image_matches", "single_mount", "mount_path_matches", "mount_volume_matches"})
+                self.assertTrue(all(type(value) is bool for value in fields.values()))
+                with self.assertRaises(migration.TransitionError):
+                    migration.target_config({"production_profile": migration.deploy.IDLE_PRODUCTION_PROFILE}, original,
+                        self.target["image"], self.state["destination_volume"], self.owner)
+
+    def test_image_mismatch_is_distinguished_without_exposing_config(self):
+        original = configuration(); original["image"] = "PRIVATE_IMAGE_VALUE"
+        source = {"id": migration.SOURCE_MACHINE, "region": "sjc", "state": "started", "instance_id": "V", "config": original}
+        with patch.object(migration.deploy, "emit") as emit, self.assertRaises(migration.TransitionError):
+            migration.require_original(source, plan())
+        self.assertEqual(emit.call_args.kwargs, {"image_matches": False, "single_mount": True,
+            "mount_path_matches": True, "mount_volume_matches": True})
+
     def test_destination_allows_only_exact_two_reviewed_configs(self):
         migration.require_destination(self.machine(), self.state)
         inspection = migration.inspection_config(self.target)
