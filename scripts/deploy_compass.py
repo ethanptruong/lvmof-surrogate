@@ -1996,11 +1996,27 @@ def require_supervised_smoke(smoke):
 
 
 def require_clean_machine_stop(machine, *, not_before):
+    def reject(category, code="staging_idle_exit_not_clean"):
+        # Categories are fixed literals. Never expose raw event/config/error data.
+        emit("staging_idle_exit_diagnostic", category=category)
+        raise RepairError(code)
+
     if machine.get("state") != "stopped":
-        raise RepairError("staging_idle_stop_unproven")
-    for event in machine.get("events", [])[:40]:
-        request = event.get("request") or {}
-        monitor = request.get("MonitorEvent") or {}
+        reject("machine_not_stopped", "staging_idle_stop_unproven")
+    events = machine.get("events", [])
+    if not isinstance(events, list):
+        reject("invalid_event_collection")
+    for event in events[:40]:
+        if not isinstance(event, dict):
+            reject("invalid_event")
+        request = event.get("request")
+        request = {} if request is None else request
+        if not isinstance(request, dict):
+            reject("invalid_request")
+        monitor = request.get("MonitorEvent")
+        monitor = {} if monitor is None else monitor
+        if not isinstance(monitor, dict):
+            reject("invalid_monitor_event")
         values = [value for value in (monitor.get("exit_event"), request.get("exit_event")) if value is not None]
         if not values:
             continue
@@ -2010,23 +2026,32 @@ def require_clean_machine_stop(machine, *, not_before):
         # proves the supervisor intended a clean idle shutdown.
         for value in values:
             if not isinstance(value, dict):
-                raise RepairError("staging_idle_exit_not_clean")
+                reject("invalid_exit_event")
             try:
                 stamp = datetime.fromisoformat(value["exited_at"].replace("Z", "+00:00"))
-                if stamp.tzinfo is None or stamp.year < 2020 or stamp.timestamp() < not_before:
+                if stamp.tzinfo is None or stamp.year < 2020:
                     raise ValueError()
             except (KeyError, AttributeError, ValueError, TypeError):
-                raise RepairError("staging_idle_exit_not_clean") from None
-            fields = {key: value.get(key, 0) for key in ("exit_code", "guest_exit_code", "signal", "guest_signal")}
+                reject("invalid_exit_timestamp")
+            if stamp.timestamp() < not_before:
+                reject("exit_before_current_run")
+            fields = {key: value.get(key, 0) for key in ("exit_code", "guest_exit_code")}
+            signals = {key: value.get(key, 0) for key in ("signal", "guest_signal")}
             flags = {key: value.get(key, False) for key in ("oom_killed", "requested_stop", "restarting")}
-            if (any(type(number) is not int or number != 0 for number in fields.values())
-                    or any(flag is not False for flag in flags.values())):
-                raise RepairError("staging_idle_exit_not_clean")
-            canonical.append((stamp, fields, flags))
+            if any(type(number) is not int or number != 0 for number in fields.values()):
+                reject("nonzero_or_invalid_exit_code")
+            # Observed Fly normal exits use -1 for an unsignaled process.
+            # Zero/omitted is the equivalent fly-go representation. Positive
+            # signals and every other value remain rejected.
+            if any(type(number) is not int or number not in (-1, 0) for number in signals.values()):
+                reject("termination_signal_or_invalid_signal")
+            if any(flag is not False for flag in flags.values()):
+                reject("nonfalse_or_invalid_exit_flag")
+            canonical.append((stamp, fields, dict.fromkeys(signals, 0), flags))
         if any(value != canonical[0] for value in canonical[1:]):
-            raise RepairError("staging_idle_exit_disagreement")
+            reject("conflicting_exit_envelopes", "staging_idle_exit_disagreement")
         return
-    raise RepairError("staging_idle_exit_missing")
+    reject("exit_event_missing", "staging_idle_exit_missing")
 
 
 def require_idle_receipt(receipt, run_id):

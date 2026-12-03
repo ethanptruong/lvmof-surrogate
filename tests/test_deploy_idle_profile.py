@@ -177,14 +177,85 @@ class IdleProfileTests(unittest.TestCase):
         for change in ({"exit_code": 1}, {"guest_exit_code": 137}, {"oom_killed": True},
                        {"signal": 15}, {"requested_stop": True}, {"restarting": True},
                        {"exit_code": False}, {"exited_at": None}, {"exited_at": "invalid"}):
-            with self.subTest(change=change), self.assertRaises(deploy.RepairError):
+            with self.subTest(change=change), patch.object(deploy, "emit"), self.assertRaises(deploy.RepairError):
                 deploy.require_clean_machine_stop(machine({**event, **change}), not_before=1)
-        with self.assertRaises(deploy.RepairError):
+        with patch.object(deploy, "emit"), self.assertRaises(deploy.RepairError):
             deploy.require_clean_machine_stop(machine(event), not_before=9999999999)
         conflicting = machine(event)
         conflicting["events"][0]["request"]["MonitorEvent"] = {"exit_event": {"exited_at": "2026-12-03T12:01:00Z"}}
-        with self.assertRaisesRegex(deploy.RepairError, "staging_idle_exit_disagreement"):
+        with patch.object(deploy, "emit"), self.assertRaisesRegex(deploy.RepairError, "staging_idle_exit_disagreement"):
             deploy.require_clean_machine_stop(conflicting, not_before=1)
+
+    def test_clean_stop_accepts_observed_fly_unsignaled_exit(self):
+        # Actual exit fields from the owned staged validation run. Reconstruct
+        # its stopped state before cleanup changed the archived state.
+        observed = {"type": "exit", "timestamp": 1796323138461,
+                    "request": {"exit_event": {
+                        "exited_at": "2026-12-03T18:38:58.239Z",
+                        "exit_code": 0, "guest_exit_code": 0,
+                        "signal": -1, "guest_signal": -1,
+                        "oom_killed": False, "requested_stop": False, "restarting": False}}}
+        machine = {"state": "stopped", "events": [observed]}
+        before = copy.deepcopy(machine)
+        started_at = deploy.datetime.fromisoformat("2026-12-03T18:31:30+00:00").timestamp()
+        with patch.object(deploy, "emit") as emit:
+            deploy.require_clean_machine_stop(machine, not_before=started_at)
+        emit.assert_not_called()
+        self.assertEqual(machine, before)
+
+    def test_clean_stop_normalizes_equivalent_no_signal_envelopes(self):
+        event = {"exited_at": "2026-12-03T18:38:58.239Z"}
+        forms = ({}, {"signal": 0, "guest_signal": 0},
+                 {"signal": -1, "guest_signal": -1}, {"signal": -1, "guest_signal": 0},
+                 {"signal": 0, "guest_signal": -1})
+        for direct in forms:
+            for monitor in forms:
+                with self.subTest(direct=direct, monitor=monitor), patch.object(deploy, "emit") as emit:
+                    deploy.require_clean_machine_stop({"state": "stopped", "events": [{"request": {
+                        "exit_event": {**event, **direct},
+                        "MonitorEvent": {"exit_event": {**event, **monitor}}}}]}, not_before=1)
+                emit.assert_not_called()
+
+    def test_clean_stop_rejects_nonzero_codes_signals_and_bad_types(self):
+        event = {"exited_at": "2026-12-03T18:38:58.239Z"}
+        groups = (("exit_code", "guest_exit_code"), ("signal", "guest_signal"),
+                  ("oom_killed", "requested_stop", "restarting"))
+        rejected = ((-2, -1, 1, 137, True, False, 0.0, "0", None),
+                    (-2, -9, 1, 9, 15, True, False, -1.0, "-1", None),
+                    (True, 0, 1, "false", None))
+        for fields, values in zip(groups, rejected):
+            for field in fields:
+                for value in values:
+                    with self.subTest(field=field, value=value), patch.object(deploy, "emit"), \
+                            self.assertRaisesRegex(deploy.RepairError, "staging_idle_exit_not_clean"):
+                        deploy.require_clean_machine_stop({"state": "stopped", "events": [
+                            {"request": {"exit_event": {**event, field: value}}}]}, not_before=1)
+
+    def test_clean_stop_timestamp_and_shape_diagnostics_never_expose_payload(self):
+        cases = [
+            ({"state": "stopped", "events": "PRIVATE"}, "invalid_event_collection"),
+            ({"state": "stopped", "events": ["PRIVATE"]}, "invalid_event"),
+            ({"state": "stopped", "events": [{"request": "PRIVATE"}]}, "invalid_request"),
+            ({"state": "stopped", "events": [{"request": {"MonitorEvent": "PRIVATE"}}]}, "invalid_monitor_event"),
+            ({"state": "stopped", "events": [{"request": {"exit_event": "PRIVATE"}}]}, "invalid_exit_event"),
+        ]
+        for stamp in (None, 1796323138239, "PRIVATE", "2026-12-03T18:38:58", "1970-01-01T00:00:00Z"):
+            cases.append(({"state": "stopped", "events": [{"request": {
+                "exit_event": {"exited_at": stamp, "private": "PRIVATE"}}}]}, "invalid_exit_timestamp"))
+        for machine, category in cases:
+            with self.subTest(category=category), patch.object(deploy, "emit") as emit:
+                with self.assertRaisesRegex(deploy.RepairError, "staging_idle_exit_not_clean"):
+                    deploy.require_clean_machine_stop(machine, not_before=1)
+            emit.assert_called_once_with("staging_idle_exit_diagnostic", category=category)
+            self.assertNotIn("PRIVATE", str(emit.call_args))
+
+    def test_clean_stop_stale_event_diagnostic_preserves_current_run_boundary(self):
+        with patch.object(deploy, "emit") as emit:
+            with self.assertRaisesRegex(deploy.RepairError, "staging_idle_exit_not_clean"):
+                deploy.require_clean_machine_stop({"state": "stopped", "events": [{"request": {
+                    "exit_event": {"exited_at": "2026-12-03T18:38:58.239Z", "signal": -1}}}]},
+                    not_before=9999999999)
+        emit.assert_called_once_with("staging_idle_exit_diagnostic", category="exit_before_current_run")
 
     def test_short_idle_timeout_is_restricted_to_owned_cordoned_clone(self):
         state = {"owner": "a" * 16, "production_id": "production", "production_volume": "prod-volume",
