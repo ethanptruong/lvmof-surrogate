@@ -291,10 +291,50 @@ class IdleBrowserIntegrationTests(unittest.TestCase):
         self.page.wait_for_url("**/compass-idle?return=*", timeout=7000)
         self.page.get_by_role("heading", name="Session paused").wait_for()
 
+    def await_backend_session(self, connected, *, timeout=2):
+        """Observe a fresh server-side state while pumping browser events.
+
+        Document navigation and the browser's old-WebSocket close callback are
+        asynchronous. The server's actual session state is the shutdown gate.
+        Require a new heartbeat from this launch, not an earlier startup value.
+        """
+        observed_after = time.monotonic()
+        deadline = observed_after + timeout
+        current = json.loads((self.directory / "jobs/runtime/current.json").read_text())
+        heartbeat_path = Path(current["heartbeat_path"])
+        expected = "ONE_OR_MORE_SESSIONS_CONNECTED" if connected else "NO_SESSIONS_CONNECTED"
+        latest = None
+        while time.monotonic() < deadline:
+            try:
+                latest = json.loads(heartbeat_path.read_text())
+            except (OSError, ValueError):
+                latest = None
+            if (isinstance(latest, dict)
+                    and latest.get("run_id") == current["run_id"]
+                    and latest.get("pid") == current["server_pid"]
+                    and latest.get("ready") is True
+                    and latest.get("connected") is connected
+                    and latest.get("state") == expected
+                    and observed_after <= latest.get("monotonic_at", 0) <= time.monotonic()):
+                return latest
+            if self.process.poll() is not None:
+                break
+            self.page.wait_for_timeout(50)
+        activity_path = self.directory / "jobs/runtime/activity.json"
+        activity = activity_path.read_text() if activity_path.exists() else "unavailable"
+        server_log = (self.directory / "server.log").read_text()[-6000:]
+        self.fail(
+            f"No fresh backend session state {expected}; last heartbeat={latest!r}; "
+            f"activity={activity}; process exit={self.process.poll()!r}; "
+            f"browser sockets opened={len(self.sockets)}, close callbacks={len(self.closed_sockets)}\n"
+            f"{server_log}"
+        )
+
     def test_automatic_reruns_and_synthetic_events_do_not_prevent_stop(self):
         reference = "a" * 32
         query = f"?job={reference}&automatic_rerun=1"
         self.start(query=query)
+        self.await_backend_session(True)
         self.page.evaluate("""() => {
             setInterval(() => document.dispatchEvent(new Event('input')), 100);
         }""")
@@ -302,15 +342,23 @@ class IdleBrowserIntegrationTests(unittest.TestCase):
         self.assertEqual(parse_qs(urlsplit(self.page.url).query)["return"], ["/" + query])
         self.assertEqual(self.page.get_by_role("link", name="Resume MOF COMPASS").get_attribute("href"), "/" + query)
         self.assertTrue(self.sockets)
-        self.assertEqual(len(self.sockets), len(self.closed_sockets))
         requests_after_pause = len(self.requests)
+        sockets_after_pause = len(self.sockets)
+        self.await_backend_session(False)
         self.page.wait_for_timeout(1200)
         self.assertEqual(len(self.requests), requests_after_pause)
+        self.assertEqual(len(self.sockets), sockets_after_pause)
         self.assertEqual(self.process.wait(timeout=6), 0)
         self.page.wait_for_timeout(1200)
         self.assertEqual(len(self.requests), requests_after_pause)
+        self.assertEqual(len(self.sockets), sockets_after_pause)
         receipt = json.loads((self.directory / "jobs/runtime/last_exit.json").read_text())
         self.assertEqual(receipt["reason"], "idle")
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertEqual(receipt["server_exit_code"], 0)
+        self.assertIsNone(receipt["signal"])
+        self.assertEqual(receipt["last_session_state"], "NO_SESSIONS_CONNECTED")
+        self.assertGreater(receipt["blocker_counts"].get("connected_browser", 0), 0)
 
     def test_typing_in_an_unsubmitted_form_extends_browser_activity(self):
         self.start()
