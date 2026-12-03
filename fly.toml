@@ -11,6 +11,7 @@ primary_region = "sjc"   # San Jose, closest to UCSD. See `fly platform regions`
 
 [env]
   COMPASS_DATA_DIR = "/data"
+  COMPASS_IDLE_TIMEOUT_SECONDS = "600"
   PORT = "8501"
 
 # The persistent volume that holds the experiment Excel, checkpoints and docs.
@@ -23,11 +24,10 @@ primary_region = "sjc"   # San Jose, closest to UCSD. See `fly platform regions`
 [http_service]
   internal_port = 8501
   force_https = true
-  # Always keep one machine running so chemists never hit a cold start.
-  # To cut cost (the app sleeps when idle, ~1-2 min wake-up on first hit),
-  # set this to 0 and run: fly scale count 1
-  min_machines_running = 1
-  auto_stop_machines = "suspend"
+  # The app exits after ten idle minutes, only after compute is idle.
+  # Proxy traffic alone does not reflect detached recommendation workers.
+  min_machines_running = 0
+  auto_stop_machines = "off"
   auto_start_machines = true
 
   [[http_service.checks]]
@@ -38,5 +38,9 @@ primary_region = "sjc"   # San Jose, closest to UCSD. See `fly platform regions`
     grace_period = "180s"        # generous: the ML stack takes a while to import
 
 [[vm]]
-  size = "shared-cpu-2x"
-  memory = "2gb"                  # bump to 4gb (fly scale memory 4096) if Recommend OOMs
+  size = "performance-1x"
+  memory = "4gb"
+
+[[restart]]
+  policy = "on-failure"
+  retries = 3

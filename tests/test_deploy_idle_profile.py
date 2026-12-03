@@ -1,0 +1,281 @@
+"""Exact authorization, preservation, and rollback for on-demand Fly sizing."""
+from __future__ import annotations
+
+import copy
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sys
+import tempfile
+import tomllib
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from scripts import deploy_compass as deploy
+
+
+def profile_plan():
+    return {"production_profile": deploy.IDLE_PRODUCTION_PROFILE,
+            "smoke_cpu_kind": "performance", "smoke_cpus": 1, "smoke_memory_mb": 4096}
+
+
+def original_config():
+    return {"image": "original", "guest": {"cpu_kind": "shared", "cpus": 2,
+                "memory_mb": 2048, "kernel_args": ["synthetic-preserved-setting"]},
+            "env": {"PRIVATE_SYNTHETIC_SETTING": "preserved", "PORT": "8501"},
+            "mounts": [{"path": "/data", "volume": "synthetic-original-volume"}],
+            "services": [{"protocol": "tcp", "internal_port": 8501,
+                "autostop": "suspend", "autostart": True, "min_machines_running": 1,
+                "ports": [{"port": 80, "handlers": ["http"], "force_https": True},
+                          {"port": 443, "handlers": ["tls", "http"]}],
+                "checks": [{"type": "http", "path": "/_stcore/health", "interval": "30s"}]}],
+            "restart": {"policy": "always", "max_retries": 10},
+            "metadata": {"synthetic-private-marker": "preserved"},
+            "init": {}, "dns": {"skip_registration": False}}
+
+
+class IdleProfileTests(unittest.TestCase):
+    def test_performance_promotion_requires_exact_reviewed_profile(self):
+        plan = profile_plan()
+        self.assertEqual(deploy.smoke_guest(plan, smoke_only=False), deploy.IDLE_GUEST)
+        del plan["production_profile"]
+        with self.assertRaisesRegex(deploy.RepairError, "performance_smoke_only_required"):
+            deploy.smoke_guest(plan, smoke_only=False)
+        for profile in (None, True, 1, {}, [], "performance-4gb", "performance-8gb-idle-v1"):
+            with self.subTest(profile=profile), patch.object(deploy, "api") as request:
+                with self.assertRaisesRegex(deploy.RepairError, "invalid_production_profile"):
+                    deploy.deploy({**profile_plan(), "production_profile": profile,
+                                   "enabled": True, "paths": ["main.py"]})
+                request.assert_not_called()
+
+    def test_profile_forbids_other_stage_sizes_and_active_job_restart(self):
+        for change in ({"smoke_cpu_kind": "shared", "smoke_cpus": 4},
+                       {"smoke_cpu_kind": "shared", "smoke_cpus": 2, "smoke_memory_mb": 2048},
+                       {"restart_active_recommendation": True}):
+            with self.subTest(change=change), patch.object(deploy, "api") as request:
+                with self.assertRaises(deploy.RepairError):
+                    deploy.deploy({**profile_plan(), "enabled": True, "paths": ["main.py"], **change})
+                request.assert_not_called()
+
+    def test_target_changes_only_authorized_fields(self):
+        original = original_config()
+        before = copy.deepcopy(original)
+        expected = copy.deepcopy(original)
+        expected["image"] = "candidate"
+        expected["guest"].update(cpu_kind="performance", cpus=1, memory_mb=4096)
+        expected["services"][0].update(autostop=False, autostart=True, min_machines_running=0)
+        expected["env"]["COMPASS_IDLE_TIMEOUT_SECONDS"] = "600"
+        expected["restart"] = {"policy": "on-failure", "max_retries": 3}
+        self.assertEqual(deploy.production_config(profile_plan(), original, "candidate"), expected)
+        self.assertEqual(original, before)
+        self.assertEqual(deploy.production_config(profile_plan(), expected, "candidate"), expected)
+        legacy = copy.deepcopy(original); legacy["image"] = "candidate"
+        self.assertEqual(deploy.production_config({}, original, "candidate"), legacy)
+
+    def test_stopped_target_wakes_only_with_existing_exact_idle_profile(self):
+        config = deploy.production_config(profile_plan(), original_config(), "current")
+        stopped = {"id": "synthetic-production", "state": "stopped", "config": config}
+        running = {**stopped, "state": "started"}
+        with patch.object(deploy, "api") as request, patch.object(deploy, "wait_for", return_value=running), patch.object(deploy, "emit"):
+            self.assertEqual(deploy.wake_existing_idle_production(profile_plan(), stopped), running)
+        request.assert_called_once_with("POST", "/machines/synthetic-production/start")
+        for original in (original_config(), {**config, "env": {}}):
+            with patch.object(deploy, "api") as request, self.assertRaises(deploy.RepairError):
+                deploy.wake_existing_idle_production(profile_plan(), {**stopped, "config": original})
+            request.assert_not_called()
+
+    def test_unreviewed_process_service_schedule_and_size_are_refused(self):
+        for change in ({"init": {"exec": ["private-runtime"]}},
+                       {"init": {"entrypoint": ["private-runtime"]}},
+                       {"init": {"cmd": ["private-runtime"]}},
+                       {"processes": [{"exec": ["private-runtime"]}]},
+                       {"schedule": "weekly"}, {"auto_destroy": True},
+                       {"size": "performance-8x"}, {"services": []},
+                       {"services": [{"protocol": "tcp", "internal_port": 8000}]},
+                       {"services": [{"protocol": "udp", "internal_port": 8501}]},
+                       {"guest": {"cpu_kind": "performance", "cpus": 2, "memory_mb": 8192}}):
+            with self.subTest(change=change):
+                original = {**original_config(), **change}
+                before = copy.deepcopy(original)
+                with self.assertRaises(deploy.RepairError):
+                    deploy.production_config(profile_plan(), original, "candidate")
+                self.assertEqual(original, before)
+
+    def test_manifest_and_fly_config_agree_on_authorized_target(self):
+        plan = deploy.load_manifest(deploy.ROOT / "scripts/compass-repair.json")
+        self.assertEqual(plan["production_profile"], deploy.IDLE_PRODUCTION_PROFILE)
+        self.assertIs(plan["smoke_only"], False)
+        self.assertEqual(deploy.smoke_guest(plan, smoke_only=False), deploy.IDLE_GUEST)
+        config = tomllib.loads((deploy.ROOT / "fly.toml").read_text())
+        self.assertEqual(config["env"]["COMPASS_IDLE_TIMEOUT_SECONDS"], "600")
+        self.assertEqual(config["http_service"]["auto_stop_machines"], "off")
+        self.assertIs(config["http_service"]["auto_start_machines"], True)
+        self.assertEqual(config["http_service"]["min_machines_running"], 0)
+        self.assertEqual(config["vm"], [{"size": "performance-1x", "memory": "4gb"}])
+        self.assertEqual(config["restart"], [{"policy": "on-failure", "retries": 3}])
+
+    def test_runtime_entrypoint_must_match_source_before_and_after_update(self):
+        manifest = {"files": [{"path": "docker-entrypoint.sh", "before_sha256": "old",
+                               "after_sha256": "new"}]}
+        for digest, state in (("old", "before"), ("new", "after")):
+            probe = {"hashes": {"docker-entrypoint.sh": digest}, "runtime_entrypoint_sha256": digest}
+            self.assertEqual(deploy.source_state(probe, manifest), state)
+            for installed in (None, "unreviewed"):
+                with self.assertRaisesRegex(deploy.RepairError, "runtime_entrypoint_mismatch"):
+                    deploy.source_state({**probe, "runtime_entrypoint_sha256": installed}, manifest)
+
+    def test_rollback_restores_exact_original_resource_and_lifecycle_config(self):
+        original = original_config()
+        expected = deploy.production_config(profile_plan(), original, "candidate")
+        state = {"production_update_pending": True, "production_verified": False,
+                 "production_id": "synthetic-production", "candidate_image": "candidate",
+                 "original_config": original, "expected_config": expected, "lease_nonce": "synthetic-nonce"}
+        current = {"config": expected, "instance_id": "synthetic-current-instance"}
+        with patch.object(deploy, "api", return_value=current) as request, \
+                patch.object(deploy, "get_lease", return_value={"nonce": "synthetic-nonce"}), \
+                patch.object(deploy, "save_state"), patch.object(deploy, "wait_for"), patch.object(deploy, "emit"):
+            deploy.rollback_if_needed(state)
+        request.assert_any_call("POST", "/machines/synthetic-production",
+            {"config": original, "current_version": "synthetic-current-instance"}, nonce="synthetic-nonce")
+        self.assertIs(state["production_update_pending"], False)
+
+    def test_rollback_refuses_changes_outside_recorded_target(self):
+        original = original_config()
+        expected = deploy.production_config(profile_plan(), original, "candidate")
+        for changed in ("mounts", "env", "guest", "services", "restart", "original_image"):
+            with self.subTest(changed=changed):
+                current = copy.deepcopy(expected)
+                if changed == "original_image": current["image"] = original["image"]
+                else: current[changed] = {"unrelated": "change"}
+                state = {"production_update_pending": True, "production_id": "synthetic-production",
+                         "candidate_image": "candidate", "original_config": original, "expected_config": expected}
+                with patch.object(deploy, "api", return_value={"config": current}) as request:
+                    with self.assertRaisesRegex(deploy.RepairError, "rollback_refused_configuration_drift"):
+                        deploy.rollback_if_needed(state)
+                request.assert_called_once_with("GET", "/machines/synthetic-production")
+
+    def test_clean_stop_accepts_documented_omitted_zero_fields_but_rejects_errors(self):
+        event = {"exited_at": "2026-12-03T12:00:00Z"}
+        def machine(value):
+            return {"state": "stopped", "events": [{"request": {"exit_event": value}}]}
+        deploy.require_clean_machine_stop(machine(event), not_before=1)
+        deploy.require_clean_machine_stop(machine({**event, "exit_code": 0, "oom_killed": False}), not_before=1)
+        for change in ({"exit_code": 1}, {"guest_exit_code": 137}, {"oom_killed": True},
+                       {"signal": 15}, {"requested_stop": True}, {"restarting": True},
+                       {"exit_code": False}, {"exited_at": None}, {"exited_at": "invalid"}):
+            with self.subTest(change=change), self.assertRaises(deploy.RepairError):
+                deploy.require_clean_machine_stop(machine({**event, **change}), not_before=1)
+        with self.assertRaises(deploy.RepairError):
+            deploy.require_clean_machine_stop(machine(event), not_before=9999999999)
+        conflicting = machine(event)
+        conflicting["events"][0]["request"]["MonitorEvent"] = {"exit_event": {"exited_at": "2026-12-03T12:01:00Z"}}
+        with self.assertRaisesRegex(deploy.RepairError, "staging_idle_exit_disagreement"):
+            deploy.require_clean_machine_stop(conflicting, not_before=1)
+
+    def test_short_idle_timeout_is_restricted_to_owned_cordoned_clone(self):
+        state = {"owner": "a" * 16, "production_id": "production", "production_volume": "prod-volume",
+                 "smoke_machine": "clone", "smoke_volume": "clone-volume", "candidate_image": "candidate"}
+        config = {"image": "candidate", "guest": deploy.IDLE_GUEST.copy(),
+                  "mounts": [{"path": "/data", "volume": "clone-volume"}],
+                  "metadata": {deploy.OWNER_KEY: state["owner"]},
+                  "env": {"COMPASS_REPAIR_SMOKE": state["owner"]},
+                  "init": {"exec": ["/bin/sleep", "infinity"]}}
+        machine = {"id": "clone", "config": config}
+        updated = deploy.stage_runtime_config(state, machine)
+        self.assertEqual(updated["init"], {})
+        self.assertEqual(updated["env"]["COMPASS_IDLE_TIMEOUT_SECONDS"], "120")
+        self.assertTrue(updated["env"]["COMPASS_JOB_DIR"].endswith(state["owner"] + "-run2"))
+        self.assertEqual(config["init"], {"exec": ["/bin/sleep", "infinity"]})
+        default = deploy.stage_runtime_config(state, {"id": "clone", "config": updated}, default_job_directory=True)
+        self.assertNotIn("COMPASS_JOB_DIR", default["env"])
+        for change in ({"services": [{"internal_port": 8501}]}, {"checks": None},
+                       {"metadata": {deploy.OWNER_KEY: "another-owner"}},
+                       {"mounts": [{"path": "/data", "volume": "prod-volume"}]},
+                       {"image": "another-image"}):
+            with self.subTest(change=change), self.assertRaises(deploy.RepairError):
+                deploy.stage_runtime_config(state, {"id": "clone", "config": {**config, **change}})
+        with self.assertRaises(deploy.RepairError):
+            deploy.stage_runtime_config(state, {"id": "production", "config": config})
+
+    def test_worker_proof_requires_live_compute_longer_than_idle_timeout(self):
+        proof = {"supervised_no_browser_sessions": True, "supervised_web_health": True,
+                 "supervised_run_identity_verified": True, "detached_worker_outlived_idle_timeout": True,
+                 "supervised_runtime_samples": 30, "recommendation_seconds": 300}
+        deploy.require_supervised_smoke(proof)
+        for key, value in proof.items():
+            changed = {**proof, key: False if type(value) is bool else 1}
+            with self.subTest(key=key), self.assertRaises(deploy.RepairError):
+                deploy.require_supervised_smoke(changed)
+        private = {**proof, "exported_csv_path": "/data/PRIVATE.csv", "exported_csv_sha256": "PRIVATE",
+                   "supervised_run_id": "PRIVATE", "runtime_receipts": {"owner": "PRIVATE"}}
+        self.assertNotIn("PRIVATE", json.dumps(deploy.sanitize_smoke(private, [])))
+
+    @contextmanager
+    def fence_fixture(self):
+        contract = deploy.deployment_fence_contract()
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = Path(directory) / "jobs"; jobs.mkdir()
+            source = deploy.ROOT / "app/services/bo_runner.py"
+            actual_path = Path
+            def mapped_path(*args, **kwargs):
+                if args and str(args[0]) == "/data/checkpoints/jobs": return jobs
+                if args and str(args[0]) == "/app/app/services/bo_runner.py": return source
+                return actual_path(*args, **kwargs)
+            locked = []
+            blocked = set()
+            @contextmanager
+            def acquire(path):
+                if str(path) in blocked: raise BlockingIOError("synthetic held lock")
+                locked.append(Path(path).name)
+                yield
+            class Busy(RuntimeError): pass
+            def check_admission():
+                if (jobs / "deployment.json").exists(): raise Busy()
+            module = ModuleType("app.services")
+            module.bo_runner = SimpleNamespace(jobs_dir=lambda: jobs,
+                _file_lock=lambda path: SimpleNamespace(acquire=lambda timeout: acquire(path)),
+                _worker_alive=lambda value: value.get("synthetic_live", False),
+                _check_admission=check_admission, ComputeBusyError=Busy,
+                _atomic_write_json=lambda path, value: path.write_text(json.dumps(value)))
+            with patch("pathlib.Path", side_effect=mapped_path), patch("os.chdir"), \
+                    patch.dict(sys.modules, {"app.services": module}), patch.object(sys, "path", sys.path.copy()), \
+                    patch.dict("os.environ", {"COMPASS_DEPLOYMENT_OWNER": ""}):
+                yield jobs, contract, locked, blocked
+
+    def test_fence_verifies_live_contract_and_releases_only_own_marker(self):
+        with self.fence_fixture() as (jobs, contract, locked, blocked):
+            request = {"owner": "a" * 32, "contract": contract, "action": "probe"}
+            self.assertTrue(deploy.remote_deployment_fence(request)["admission_contract_verified"])
+            self.assertEqual(list(jobs.iterdir()), [])
+            self.assertTrue(deploy.remote_deployment_fence({**request, "action": "acquire"})["fenced"])
+            self.assertEqual(locked[:2], ["admission.lock", "compute.lock"])
+            marker = jobs / "deployment.json"
+            before = marker.read_bytes()
+            with self.assertRaisesRegex(ValueError, "deployment_fence_owned_elsewhere"):
+                deploy.remote_deployment_fence({**request, "owner": "b" * 32, "action": "release"})
+            self.assertEqual(marker.read_bytes(), before)
+            self.assertTrue(deploy.remote_deployment_fence({**request, "action": "release"})["released"])
+            self.assertFalse(marker.exists())
+            with self.assertRaisesRegex(ValueError, "live_admission_contract_mismatch"):
+                deploy.remote_deployment_fence({**request, "contract": {**contract, "start_job": "unreviewed"}})
+            self.assertFalse(marker.exists())
+
+    def test_fence_refuses_live_pending_and_unknown_jobs_without_mutation(self):
+        for record in ({"running": True, "synthetic_live": True}, {"running": "unknown"}, None):
+            with self.subTest(record=record), self.fence_fixture() as (jobs, contract, locked, blocked):
+                job = jobs / ("b" * 32); job.mkdir()
+                if record is not None: (job / "status.json").write_text(json.dumps(record))
+                with self.assertRaises(ValueError):
+                    deploy.remote_deployment_fence({"owner": "a" * 32, "contract": contract, "action": "acquire"})
+                self.assertFalse((jobs / "deployment.json").exists())
+        with self.fence_fixture() as (jobs, contract, locked, blocked):
+            blocked.add(str(jobs / "compute.lock"))
+            with self.assertRaises(BlockingIOError):
+                deploy.remote_deployment_fence({"owner": "a" * 32, "contract": contract, "action": "acquire"})
+            self.assertFalse((jobs / "deployment.json").exists())
+            self.assertTrue(deploy.remote_deployment_fence({"owner": "a" * 32, "contract": contract, "action": "release"})["released"])
+
+
+if __name__ == "__main__":
+    unittest.main()

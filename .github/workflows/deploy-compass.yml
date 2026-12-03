@@ -6,6 +6,11 @@ on:
     paths:
       - '*.py'
       - 'app/**'
+      - docker-entrypoint.sh
+      - fly.toml
+      - 'tests/test_idle*.py'
+      - 'tests/test_deploy_*.py'
+      - tests/test_public_repair_transform.py
       - scripts/compass-repair.json
       - scripts/deploy_compass.py
       - scripts/apply_compass_repair.py
@@ -38,12 +43,27 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Verify guarded edits and cleanup without credentials
         run: python3 scripts/deploy_compass.py --self-test
       - name: Verify source overlay preflight
         run: python3 -m unittest discover -s tests -p test_public_repair_transform.py
       - name: Verify default-policy smoke gates
         run: python3 -m unittest discover -s tests -p test_deploy_default_smoke.py
+      - name: Verify authorized idle deployment and rollback guards
+        run: python3 -m unittest discover -s tests -p test_deploy_idle_profile.py
+      - name: Verify idle runtime and real browser pause on deployed Streamlit version
+        run: |
+          python3 -m venv "$RUNNER_TEMP/compass-ui-test-venv"
+          COMPASS_UI_PYTHON="$RUNNER_TEMP/compass-ui-test-venv/bin/python"
+          "$COMPASS_UI_PYTHON" -m pip install --disable-pip-version-check streamlit==1.58.0 filelock playwright
+          "$COMPASS_UI_PYTHON" -m playwright install --with-deps chromium
+          export COMPASS_BROWSER_TEST_PYTHON="$COMPASS_UI_PYTHON"
+          export COMPASS_REQUIRE_BROWSER_TESTS=1
+          "$COMPASS_UI_PYTHON" -m unittest discover -s tests -p test_idle_supervisor.py
+          "$COMPASS_UI_PYTHON" -m unittest discover -s tests -p test_idle_browser.py
       - name: Install flyctl
         uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Build, validate isolated recommendation, and deploy enabled repair

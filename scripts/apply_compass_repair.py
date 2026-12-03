@@ -13,14 +13,17 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 
 
 PUNCTUATION = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
 PURE_PRINT_CALLS = {"len", "str", "int", "float", "round", "sum", "min", "max", "sorted", "repr", "format", "type", "isinstance"}
 PURE_PRINT_METHODS = {"to_string", "head", "tail", "item", "tolist", "round", "upper", "lower", "join", "strip", "keys", "values", "items", "get", "mean", "min", "max", "sum", "std", "median", "isfinite", "isnan", "percentile", "nanmean", "nanmedian"}
+DEPLOYMENT_FILES = {"docker-entrypoint.sh", "fly.toml"}
 
 
 def diagnostic_print(node):
@@ -209,7 +212,9 @@ def reconcile_source(live: str, baseline: str, repaired: str, filename: str = "m
 
 
 def safe_path(root: Path, name: str):
-    if root.is_symlink() or not isinstance(name, str) or not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py", name) or any(part in ("", ".", "..") for part in name.split("/")):
+    if (root.is_symlink() or not isinstance(name, str)
+            or (name not in DEPLOYMENT_FILES and not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py", name))
+            or any(part in ("", ".", "..") for part in name.split("/"))):
         raise ValueError("unsafe_source_path")
     current = root
     for part in name.split("/"):
@@ -231,7 +236,20 @@ def apply_public_repair(root: Path, baseline_root: Path, repaired_root: Path, pl
         baseline = safe_path(baseline_root, name)
         repaired = safe_path(repaired_root, name)
         public_after = repaired.read_bytes().decode("utf-8")
-        if baseline.exists():
+        if name in DEPLOYMENT_FILES:
+            # Shell/TOML do not use the Python scoped merge. Exact bytes must
+            # match the reviewed baseline, including any private settings.
+            if not baseline.is_file() or not actual.is_file() or actual.read_bytes() != baseline.read_bytes():
+                raise ValueError("changed_private_deployment_file")
+            result, mode = public_after, actual.stat().st_mode & 0o777
+            if name == "fly.toml":
+                tomllib.loads(result)
+            else:
+                checked = subprocess.run(["sh", "-n"], input=result.encode("utf-8"),
+                                         capture_output=True, timeout=10, check=False)
+                if checked.returncode:
+                    raise ValueError("invalid_entrypoint_syntax")
+        elif baseline.exists():
             before_bytes = actual.read_bytes()
             result = reconcile_source(before_bytes.decode("utf-8"), baseline.read_bytes().decode("utf-8"), public_after, name)
             mode = actual.stat().st_mode & 0o777
@@ -239,7 +257,8 @@ def apply_public_repair(root: Path, baseline_root: Path, repaired_root: Path, pl
             if actual.exists():
                 raise ValueError("new_public_file_collision")
             result, mode = public_after, 0o644
-        compile(result, name, "exec")
+        if name not in DEPLOYMENT_FILES:
+            compile(result, name, "exec")
         prepared.append((actual, result.encode("utf-8"), mode))
     for path, payload, mode in prepared:
         path.parent.mkdir(parents=True, exist_ok=True)

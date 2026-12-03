@@ -66,6 +66,46 @@ class PublicRepairTransformTests(unittest.TestCase):
         self.fixture("new/package/worker.py", None, "def run():\n    return True\n")
         return ["a_first.py", "new/package/worker.py"]
 
+    def test_deployment_files_require_exact_baseline_and_preserve_mode(self):
+        shell_before = "#!/bin/sh\nexec streamlit run app.py\n"
+        shell_after = "#!/bin/sh\nexec python -m app.services.idle_supervisor\n"
+        self.fixture("docker-entrypoint.sh", shell_before, shell_after)
+        self.fixture("fly.toml", '[env]\nPORT = "8501"\n',
+                     '[env]\nPORT = "8501"\nCOMPASS_IDLE_TIMEOUT_SECONDS = "600"\n')
+        (self.live / "docker-entrypoint.sh").chmod(0o750)
+        result = repair.apply_public_repair(self.live, self.before, self.after,
+                                           self.plan("docker-entrypoint.sh", "fly.toml"))
+        self.assertEqual(result["changed_files"], 2)
+        self.assertEqual((self.live / "docker-entrypoint.sh").read_text(), shell_after)
+        self.assertEqual(stat.S_IMODE((self.live / "docker-entrypoint.sh").stat().st_mode), 0o750)
+
+    def test_private_deployment_edits_fail_before_any_source_writes(self):
+        earlier = self.earlier_valid_changes()
+        for name, before, after, live in (
+            ("docker-entrypoint.sh", "#!/bin/sh\nexec old\n", "#!/bin/sh\nexec new\n",
+             "#!/bin/sh\nexec private\n"),
+            ("fly.toml", 'app = "public"\n', 'app = "updated"\n', 'app = "private"\n'),
+        ):
+            with self.subTest(name=name):
+                self.fixture(name, before, after, live)
+                self.assert_preflight_rejects(self.plan(*earlier, name))
+
+    def test_invalid_shell_and_toml_fail_before_any_source_writes(self):
+        earlier = self.earlier_valid_changes()
+        for name, before, after in (
+            ("docker-entrypoint.sh", "#!/bin/sh\nexec old\n", "#!/bin/sh\nif then\n"),
+            ("fly.toml", 'app = "public"\n', '[env\n'),
+        ):
+            with self.subTest(name=name):
+                self.fixture(name, before, after)
+                self.assert_preflight_rejects(self.plan(*earlier, name))
+
+    def test_deployment_overlay_rejects_new_or_unallowlisted_files(self):
+        for name in ("docker-entrypoint.sh", "fly.toml", "Dockerfile", "requirements.txt", "app/fly.toml"):
+            with self.subTest(name=name):
+                self.fixture(name, None, "new file\n")
+                self.assert_preflight_rejects(self.plan(name))
+
     def test_preserves_private_units_class_siblings_bytes_and_modes(self):
         before = '''import os
 

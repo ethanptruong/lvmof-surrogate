@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from app.services.smiles_validator import SmilesCheck, render_png, validate
+from app.ui.idle_browser import render_idle_browser
 from app.ui.theme import friendly_columns
 
 # ── Lab branding ─────────────────────────────────────────────────────────────
@@ -27,6 +28,7 @@ def page_header(title: str, *, caption: Optional[str] = None) -> None:
     logo lives at ``docs/Picture2.png`` under the project root; if it's
     missing the header still renders without it.
     """
+    render_idle_browser()
     cols = st.columns([1, 6], vertical_alignment="center")
     with cols[0]:
         if os.path.exists(LAB_LOGO_PATH):

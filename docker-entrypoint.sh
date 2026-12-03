@@ -35,8 +35,6 @@ if [ -d "$VOL/artifacts" ]; then
   cp -a "$VOL/artifacts/." /app/ 2>/dev/null || true
 fi
 
-exec streamlit run app/streamlit_app.py \
-  --server.port "${PORT:-8501}" \
-  --server.address 0.0.0.0 \
-  --server.headless true \
-  --browser.gatherUsageStats false
+# The supervisor protects detached compute jobs after a browser disconnects.
+# Its clean idle exit leaves Fly stopped; the next request starts the machine.
+exec python -u -m app.services.idle_supervisor

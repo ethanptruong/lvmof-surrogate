@@ -31,6 +31,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKER = "COMPASS_REPAIR_V1 "
 STAGE = "initialization"
 OWNER_KEY = "compass-repair-smoke"
+IDLE_PRODUCTION_PROFILE = "performance-4gb-idle-v1"
+IDLE_GUEST = {"cpu_kind": "performance", "cpus": 1, "memory_mb": 4096}
+IDLE_TIMEOUT_SECONDS = 600
+STAGED_IDLE_TIMEOUT_SECONDS = 120
 RESOURCE_PHASES = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_matrix_prepare", "acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready"}
 DEPENDENCY_FRAME = r"(?:morfeus|sklearn|scipy|numpy|torch|transformers|requests|urllib3|rdkit|pandas|mendeleev|sqlalchemy)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.py"
 
@@ -95,20 +99,89 @@ def save_state(state):
     os.replace(temporary, path)
 
 
+def production_profile(plan):
+    """One reviewed resource/lifecycle migration, never arbitrary sizing."""
+    if "production_profile" not in plan:
+        return None
+    if (type(plan["production_profile"]) is not str
+            or plan["production_profile"] != IDLE_PRODUCTION_PROFILE):
+        raise RepairError("invalid_production_profile")
+    if plan.get("restart_active_recommendation", False):
+        raise RepairError("production_profile_conflicts_with_restart")
+    return plan["production_profile"]
+
+
 def smoke_guest(plan, *, smoke_only):
+    profile = production_profile(plan)
     kind = plan.get("smoke_cpu_kind", "shared")
     cpus, memory = plan.get("smoke_cpus", 2), plan.get("smoke_memory_mb", 2048)
     if (type(kind) is not str or type(cpus) is not int or type(memory) is not int
             or (kind, cpus, memory) not in {("shared", 2, 2048), ("shared", 4, 4096), ("performance", 1, 4096)}):
         raise RepairError("unsupported_smoke_resources")
-    if kind == "performance" and smoke_only is not True:
+    if kind == "performance" and smoke_only is not True and profile is None:
         raise RepairError("performance_smoke_only_required")
-    return {"cpu_kind": kind, "cpus": cpus, "memory_mb": memory}
+    guest = {"cpu_kind": kind, "cpus": cpus, "memory_mb": memory}
+    if profile is not None and guest != IDLE_GUEST:
+        raise RepairError("production_profile_smoke_resource_mismatch")
+    return guest
+
+
+def production_config(plan, original, image):
+    """Preserve the live private config except the exact reviewed changes."""
+    updated = copy.deepcopy(original)
+    updated["image"] = image
+    if production_profile(plan) is None:
+        return updated
+    guest = original.get("guest", {})
+    if (not isinstance(guest, dict) or type(guest.get("cpu_kind")) is not str
+            or any(type(guest.get(key)) is not int for key in ("cpus", "memory_mb"))):
+        raise RepairError("unexpected_production_size")
+    size = tuple(guest.get(key) for key in ("cpu_kind", "cpus", "memory_mb"))
+    if size not in {("shared", 2, 2048), ("performance", 1, 4096)}:
+        raise RepairError("unexpected_production_size")
+    # A custom executable or additional process would bypass the reviewed
+    # supervisor. Keep those private configurations intact and fail closed.
+    if (not isinstance(original.get("init", {}), dict)
+            or not isinstance(original.get("env", {}), dict)
+            or original.get("size") or original.get("processes") or original.get("schedule")
+            or original.get("auto_destroy") is True
+            or any(original.get("init", {}).get(key) for key in ("exec", "entrypoint", "cmd"))):
+        raise RepairError("production_runtime_override")
+    services = updated.get("services", [])
+    if (not isinstance(services, list) or len(services) != 1
+            or not isinstance(services[0], dict)
+            or services[0].get("internal_port") != 8501
+            or services[0].get("protocol") != "tcp"):
+        raise RepairError("unexpected_production_services")
+    # The Machines API serializes off/stop as legacy booleans. Match its
+    # canonical response so strict config equality also protects rollback.
+    services[0].update(autostop=False, autostart=True, min_machines_running=0)
+    updated["guest"].update(IDLE_GUEST)
+    updated.setdefault("env", {})["COMPASS_IDLE_TIMEOUT_SECONDS"] = str(IDLE_TIMEOUT_SECONDS)
+    updated["restart"] = {"policy": "on-failure", "max_retries": 3}
+    return updated
+
+
+def wake_existing_idle_production(plan, machine):
+    """Wake an already configured idle target without changing its config."""
+    if machine.get("state") == "started":
+        return machine
+    original = machine.get("config", {})
+    if (production_profile(plan) is None or machine.get("state") != "stopped"
+            or production_config(plan, original, original.get("image")) != original):
+        raise RepairError("stopped_production_requires_idle_profile")
+    api("POST", "/machines/" + machine["id"] + "/start")
+    running = wait_for(lambda: api("GET", "/machines/" + machine["id"]),
+                       lambda value: value.get("state") == "started")
+    if running.get("config") != original:
+        raise RepairError("production_changed")
+    emit("production_started_for_validation", configuration_preserved=True)
+    return running
 
 
 def load_manifest(path):
     plan = json.loads(path.read_bytes())
-    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpu_kind", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults", "expected_input_rows", "smoke_repetitions"}
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpu_kind", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults", "expected_input_rows", "smoke_repetitions", "production_profile"}
     if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
         raise RepairError("invalid_manifest")
     if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
@@ -148,6 +221,109 @@ def load_manifest(path):
             or not 1 <= plan["expected_input_rows"] <= 1000000):
         raise RepairError("invalid_expected_input_rows")
     return plan
+
+
+def deployment_fence_contract():
+    import ast
+    names = {"_check_admission", "compute_admission", "compute_state_guard", "start_job", "_worker_alive"}
+    tree = ast.parse((ROOT / "app/services/bo_runner.py").read_text())
+    contract = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str):
+                node.body = node.body[1:]
+            contract[node.name] = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+    if set(contract) != names:
+        raise RepairError("public_admission_contract_missing")
+    return contract
+
+
+def remote_deployment_fence(request):
+    """Fence ordinary production updates without stopping any computation."""
+    import ast
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import sys
+    import time
+
+    owner, action = request.get("owner"), request.get("action")
+    if not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{32}", owner) or action not in {"probe", "acquire", "release"}:
+        raise ValueError("invalid_deployment_fence_request")
+    names = {"_check_admission", "compute_admission", "compute_state_guard", "start_job", "_worker_alive"}
+    expected = request.get("contract")
+    if not isinstance(expected, dict) or set(expected) != names:
+        raise ValueError("invalid_deployment_fence_contract")
+    actual = {}
+    tree = ast.parse(Path("/app/app/services/bo_runner.py").read_text())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str):
+                node.body = node.body[1:]
+            actual[node.name] = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+    if actual != expected:
+        raise ValueError("live_admission_contract_mismatch")
+    os.chdir("/app"); sys.path.insert(0, "/app")
+    from app.services import bo_runner
+    root = Path("/data/checkpoints/jobs")
+    if (root.is_symlink() or not root.is_dir() or bo_runner.jobs_dir().resolve() != root
+            or os.environ.get("COMPASS_DEPLOYMENT_OWNER")):
+        raise ValueError("unsafe_deployment_fence_directory")
+    if action == "probe":
+        return {"admission_contract_verified": True}
+    marker = root / "deployment.json"
+
+    def read_marker():
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 8192:
+            raise ValueError("invalid_deployment_fence_marker")
+        value = json.loads(marker.read_bytes())
+        if not isinstance(value, dict) or value.get("owner") != owner or value.get("purpose") != "idle-production-update":
+            raise ValueError("deployment_fence_owned_elsewhere")
+        return value
+
+    # These two locks use the same ordering as worker launch/state edits.
+    # A child admitted just before this fence is detected by execution.lock
+    # or its fresh running record, even before it obtains compute.lock.
+    with bo_runner._file_lock(root / "admission.lock").acquire(timeout=2):
+        if action == "release":
+            if marker.exists() or marker.is_symlink():
+                read_marker()
+                marker.unlink()
+            return {"released": True, "admission_contract_verified": True}
+        with bo_runner._file_lock(root / "compute.lock").acquire(timeout=0):
+            if marker.exists() or marker.is_symlink():
+                read_marker()
+                return {"fenced": True, "admission_contract_verified": True}
+            if any(root.glob("cancel-*.json")):
+                raise ValueError("production_cancellation_active")
+            with os.scandir(root) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > 1000:
+                        raise ValueError("deployment_fence_job_scan_limit")
+                    if not re.fullmatch(r"[a-f0-9]{32}", entry.name):
+                        continue
+                    directory = Path(entry.path)
+                    if not entry.is_dir(follow_symlinks=False):
+                        raise ValueError("deployment_fence_job_state_unknown")
+                    with bo_runner._file_lock(directory / "execution.lock").acquire(timeout=0):
+                        path = directory / "status.json"
+                        if path.is_symlink() or not path.is_file() or path.stat().st_size > 262144:
+                            raise ValueError("deployment_fence_job_state_unknown")
+                        state = json.loads(path.read_bytes())
+                        if not isinstance(state, dict) or type(state.get("running")) is not bool:
+                            raise ValueError("deployment_fence_job_state_unknown")
+                        if state["running"] and bo_runner._worker_alive(state):
+                            raise ValueError("production_compute_job_active")
+            bo_runner._atomic_write_json(marker, {"owner": owner, "purpose": "idle-production-update", "created_at": time.time()})
+            read_marker()
+            try:
+                bo_runner._check_admission()
+            except bo_runner.ComputeBusyError:
+                return {"fenced": True, "admission_contract_verified": True}
+            marker.unlink()
+            raise ValueError("deployment_fence_not_enforced")
 
 
 def remote_input_identity(request):
@@ -220,6 +396,11 @@ def remote_probe(request):
         if path.is_symlink() or not path.resolve().is_relative_to(Path("/app")):
             raise ValueError("unsafe_source_path")
         hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    runtime_entrypoint = None
+    if "docker-entrypoint.sh" in hashes:
+        installed = Path("/usr/local/bin/docker-entrypoint.sh")
+        if installed.is_file() and not installed.is_symlink():
+            runtime_entrypoint = hashlib.sha256(installed.read_bytes()).hexdigest()
     mount_type, prefix_length = None, -1
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         left, right = line.split(" - ", 1)
@@ -240,6 +421,12 @@ def remote_probe(request):
         value = marker.read_text().strip()
         if len(value) == 64 and all(char in "0123456789abcdef" for char in value): repair_id = value
     jobs = None
+    streamlit_version = None
+    if request.get("runtime_version"):
+        import importlib.metadata
+        streamlit_version = importlib.metadata.version("streamlit")
+        if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", streamlit_version):
+            raise ValueError("unsupported_streamlit_version_format")
     if request.get("check_jobs"):
         jobs = {"scan_complete": True, "active_jobs": 0, "uncertain_jobs": 0}
         directory = Path("/data/checkpoints/jobs")
@@ -282,10 +469,62 @@ def remote_probe(request):
                                 jobs["uncertain_jobs"] += 1
             except OSError:
                 jobs["scan_complete"] = False
-    return {"hashes": hashes, "repair_id": repair_id, "scratch_filesystem": mount_type if mount_type in {"ext4", "ext3", "ext2", "xfs", "btrfs", "overlay", "tmpfs", "ramfs"} else "other",
+    return {"hashes": hashes, "runtime_entrypoint_sha256": runtime_entrypoint, "streamlit_version": streamlit_version, "repair_id": repair_id, "scratch_filesystem": mount_type if mount_type in {"ext4", "ext3", "ext2", "xfs", "btrfs", "overlay", "tmpfs", "ramfs"} else "other",
             "scratch_disk_backed": mount_type not in (None, "tmpfs", "ramfs"),
             "scratch_available_bytes": space.f_bavail * space.f_frsize, "health": health,
             "jobs": jobs}
+
+
+def remote_idle_runtime(request):
+    """Read the real server capability check and private lifecycle receipts."""
+    import json
+    import hashlib
+    import os
+    from pathlib import Path
+    import sys
+    import time
+
+    if os.environ.get("COMPASS_REPAIR_SMOKE") != request["owner"]:
+        raise ValueError("not_a_smoke_machine")
+    os.chdir("/app"); sys.path.insert(0, "/app")
+    from app.services.streamlit_server import probe_capabilities
+    from app.services.idle_supervisor import _snapshot
+    capabilities = probe_capabilities()
+    result = {"capabilities": capabilities}
+    if request.get("receipts"):
+        directory = Path(os.environ.get("COMPASS_JOB_DIR", "/data/checkpoints/jobs")).resolve() / "runtime"
+        if not directory.is_relative_to(Path("/data")) or directory.is_symlink():
+            raise ValueError("unsafe_runtime_receipts")
+        for name in ("current", "last_exit"):
+            path = directory / (name + ".json")
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 8192)):
+                raise ValueError("unsafe_runtime_receipts")
+            result[name] = json.loads(path.read_bytes()) if path.is_file() else None
+        current = result.get("current")
+        if isinstance(current, dict):
+            heartbeat = Path(current["heartbeat_path"])
+            if heartbeat.is_symlink() or not heartbeat.resolve().is_relative_to(Path("/tmp")):
+                raise ValueError("unsafe_runtime_receipts")
+            result["session_state"] = _snapshot(heartbeat, current["run_id"], current["server_pid"], time.monotonic(), 10)
+        if "previous_job_dir" in request:
+            previous = Path(request["previous_job_dir"])
+            if str(previous) != "/data/checkpoints/repair-smoke-jobs/" + request["owner"] + "-run2":
+                raise ValueError("unsafe_runtime_receipts")
+            path = previous / "runtime/last_exit.json"
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 8192:
+                raise ValueError("unsafe_runtime_receipts")
+            result["previous_exit"] = json.loads(path.read_bytes())
+    if "artifact_path" in request:
+        artifact = Path(request["artifact_path"])
+        if (artifact.is_symlink() or not artifact.resolve().is_relative_to(Path("/data"))
+                or not artifact.is_file() or artifact.stat().st_size > 268435456):
+            raise ValueError("unsafe_runtime_artifact")
+        digest = hashlib.sha256()
+        with artifact.open("rb") as handle:
+            for block in iter(lambda: handle.read(1048576), b""):
+                digest.update(block)
+        result["artifact_sha256"] = digest.hexdigest()
+    return result
 
 
 def remote_smoke(request):
@@ -327,6 +566,8 @@ def remote_smoke(request):
         cgroup_peak_scope="machine_lifetime_including_prior_runs",
         memory_available_scope="sampled_minimum_not_continuous_peak",
         cpu_delta_scope="whole_machine_request_window")
+    if "supervised_run_id" in request:
+        result["cgroup_peak_scope"] = "current_machine_boot_including_web_server"
     resource_seen, profile_size, last_sample = set(), 0, -30.0
     profile_pending = b""
     job = None
@@ -375,6 +616,33 @@ def remote_smoke(request):
         memory_sample_count += 1
         result["machine_memory_samples"] = memory_sample_count
         return sample
+
+    def verify_supervised_worker(status):
+        if "supervised_run_id" not in request:
+            return
+        import urllib.request
+        from app.services.idle_supervisor import _snapshot
+        current_path = Path(os.environ["COMPASS_JOB_DIR"]) / "runtime/current.json"
+        current = json.loads(current_path.read_bytes())
+        timeout = request["supervised_idle_timeout_seconds"]
+        if (current.get("run_id") != request["supervised_run_id"]
+                or current.get("idle_timeout_seconds") != timeout):
+            raise ValueError("supervised_runtime_identity_changed")
+        heartbeat = Path(current["heartbeat_path"])
+        if heartbeat.is_symlink() or not heartbeat.resolve().is_relative_to(Path("/tmp")):
+            raise ValueError("supervised_runtime_identity_changed")
+        sessions = _snapshot(heartbeat, current["run_id"], current["server_pid"], time.monotonic(), 10)
+        if sessions is None or sessions.get("connected") is not False:
+            raise ValueError("supervised_session_state_unproven")
+        with urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=3) as response:
+            if response.status != 200:
+                raise ValueError("supervised_web_health_failed")
+        result["supervised_runtime_samples"] = result.get("supervised_runtime_samples", 0) + 1
+        result["supervised_no_browser_sessions"] = True
+        result["supervised_web_health"] = True
+        result["supervised_run_identity_verified"] = True
+        if status.running is True and status.elapsed_seconds > timeout:
+            result["detached_worker_outlived_idle_timeout"] = True
 
     def preserve_campaign_state():
         # Repeating the same production request must also repeat its starting
@@ -975,6 +1243,7 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
             status = bo_runner.load_job(job)
             if status is None: raise ValueError("job_record_missing")
             bo_runner.refresh_status(status)
+            verify_supervised_worker(status)
             diagnose(status.log)
             sample_worker()
             sample_machine_memory()
@@ -999,6 +1268,10 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
         csv_path = Path(status.result["csv_path"])
         if not csv_path.resolve().is_relative_to(Path("/data")):
             raise ValueError("result_outside_copy")
+        # Paths and digests stay in private runner state. After a real Machine
+        # stop/start, the lifecycle gate checks these same exported bytes.
+        result["exported_csv_path"] = str(csv_path.resolve())
+        result["exported_csv_sha256"] = file_digest(csv_path)
         with csv_path.open(newline="") as handle:
             exported = list(csv.DictReader(handle))
         result.update(inspect_exported_rows(exported, batch_size))
@@ -1042,6 +1315,7 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
     except Exception as exc:
         if type(exc).__name__ in exception_types: result["exception_type"] = type(exc).__name__
         known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed", "input_identity_unproven", "analysis_receipt_unproven", "campaign_repeat_state_invalid", "candidate_pool_count_unproven"}
+        known |= {"supervised_runtime_identity_changed", "supervised_session_state_unproven", "supervised_web_health_failed"}
         result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in known else "smoke_exception"
         return result
     finally:
@@ -1426,6 +1700,10 @@ def ssh(machine_id, function, payload, *, timeout=60):
 
 def source_state(probe, manifest):
     hashes = probe["hashes"]
+    if ("docker-entrypoint.sh" in hashes
+            and (hashes["docker-entrypoint.sh"] is None
+                 or probe.get("runtime_entrypoint_sha256") != hashes["docker-entrypoint.sh"])):
+        raise RepairError("runtime_entrypoint_mismatch")
     if all(hashes.get(row["path"]) == row["after_sha256"] for row in manifest["files"]): return "after"
     if all(hashes.get(row["path"]) == row["before_sha256"] for row in manifest["files"]): return "before"
     raise RepairError("live_source_hash_mismatch")
@@ -1536,9 +1814,17 @@ def build_candidate(plan, image_ref, state, live_probe):
     repaired, repair_id = public_repair_inputs(plan)
     capture(["flyctl", "auth", "docker"], timeout=60)
     capture(["docker", "pull", base], timeout=900)
+    if production_profile(plan) is not None:
+        entrypoint = json.loads(capture(["docker", "image", "inspect", "--format", "{{json .Config.Entrypoint}}", base]))
+        if entrypoint != ["/usr/local/bin/docker-entrypoint.sh"]:
+            raise RepairError("unreviewed_image_entrypoint")
     base_probe = image_probe(base, plan["paths"])
     if base_probe["hashes"] != live_probe["hashes"]:
         raise RepairError("live_source_differs_from_pinned_image")
+    if "docker-entrypoint.sh" in plan["changed_paths"]:
+        if any(probe.get("runtime_entrypoint_sha256") != probe["hashes"].get("docker-entrypoint.sh")
+               or probe.get("runtime_entrypoint_sha256") is None for probe in (base_probe, live_probe)):
+            raise RepairError("runtime_entrypoint_mismatch")
     if base_probe.get("repair_id") == repair_id and live_probe.get("repair_id") == repair_id:
         manifest = {"repair_id": repair_id, "files": [{"path": name, "before_sha256": value, "after_sha256": value} for name, value in base_probe["hashes"].items()]}
         return base, manifest, True
@@ -1556,10 +1842,19 @@ def build_candidate(plan, image_ref, state, live_probe):
                 original = context / "baseline" / name; original.parent.mkdir(parents=True, exist_ok=True)
                 original.write_bytes(capture(["git", "show", plan["baseline_commit"] + ":" + name], cwd=ROOT))
         shutil.copyfile(ROOT / "scripts/apply_compass_repair.py", context / "apply_compass_repair.py")
-        (context / "Dockerfile").write_text("ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY compass-repair.json apply_compass_repair.py public-repair-id /repair/\nCOPY baseline/ /repair/baseline/\nCOPY repaired/ /repair/repaired/\nRUN python -I -B /repair/apply_compass_repair.py /app /repair/baseline /repair/repaired /repair/compass-repair.json\n")
+        dockerfile = "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY compass-repair.json apply_compass_repair.py public-repair-id /repair/\nCOPY baseline/ /repair/baseline/\nCOPY repaired/ /repair/repaired/\n"
+        if "docker-entrypoint.sh" in plan["changed_paths"]:
+            dockerfile += "RUN test ! -L /usr/local/bin/docker-entrypoint.sh && cmp -s /app/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh\n"
+        dockerfile += "RUN python -I -B /repair/apply_compass_repair.py /app /repair/baseline /repair/repaired /repair/compass-repair.json\n"
+        if "docker-entrypoint.sh" in plan["changed_paths"]:
+            dockerfile += "RUN install -m 0755 /app/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh\n"
+        (context / "Dockerfile").write_text(dockerfile)
         capture(["docker", "build", "--build-arg", "BASE_IMAGE=" + base, "--tag", tag, str(context)], timeout=900)
     candidate_probe = image_probe(tag, plan["paths"])
     if candidate_probe.get("repair_id") != repair_id: raise RepairError("candidate_repair_identity_missing")
+    if ("docker-entrypoint.sh" in plan["changed_paths"]
+            and candidate_probe.get("runtime_entrypoint_sha256") != candidate_probe["hashes"].get("docker-entrypoint.sh")):
+        raise RepairError("runtime_entrypoint_mismatch")
     manifest = runtime_manifest(plan, base_probe["hashes"], candidate_probe["hashes"], repair_id)
     state["runtime_manifest"] = manifest; save_state(state)
     capture(["docker", "push", tag], timeout=900)
@@ -1587,6 +1882,177 @@ def wait_health(machine_id, manifest, *, seconds=180):
     raise RepairError("production_health_failed")
 
 
+def require_runtime_capabilities(probe):
+    capabilities = probe.get("capabilities")
+    if (not isinstance(capabilities, dict)
+            or capabilities.get("streamlit_version") != "1.58.0"
+            or capabilities.get("server_backend") != "starlette"
+            or any(capabilities.get(name) is not True for name in
+                   ("javascript_html", "route_factory", "session_states", "supported"))):
+        raise RepairError("unsupported_streamlit_runtime")
+    return {key: capabilities[key] for key in ("streamlit_version", "server_backend",
+            "javascript_html", "route_factory", "session_states", "supported")}
+
+
+def require_runtime_started(probe, *, previous_run=None):
+    require_runtime_capabilities(probe)
+    current, sessions = probe.get("current"), probe.get("session_state")
+    if (not isinstance(current, dict) or not isinstance(sessions, dict)
+            or not isinstance(current.get("run_id"), str)
+            or not re.fullmatch(r"[a-f0-9]{32}", current["run_id"])
+            or current["run_id"] == previous_run
+            or type(current.get("started_at")) not in (int, float)
+            or not math.isfinite(current["started_at"])
+            or any(type(current.get(key)) is not int or current[key] <= 0
+                   for key in ("server_pid", "supervisor_pid"))
+            or current.get("idle_timeout_seconds") != STAGED_IDLE_TIMEOUT_SECONDS
+            or sessions.get("run_id") != current["run_id"]
+            or sessions.get("pid") != current.get("server_pid")
+            or sessions.get("ready") is not True or sessions.get("connected") is not False):
+        raise RepairError("staging_runtime_start_unproven")
+    return current["run_id"]
+
+
+def stage_runtime_config(state, machine, *, default_job_directory=False):
+    """Only the owned, cordoned snapshot clone can receive a test timeout."""
+    config = machine.get("config", {})
+    mounts = config.get("mounts", [])
+    if (machine.get("id") != state.get("smoke_machine")
+            or machine.get("id") == state.get("production_id")
+            or config.get("metadata", {}).get(OWNER_KEY) != state["owner"]
+            or config.get("image") != state["candidate_image"]
+            or config.get("services", []) != [] or config.get("checks", {}) != {}
+            or len(mounts) != 1 or mounts[0].get("path") != "/data"
+            or mounts[0].get("volume") != state["smoke_volume"]
+            or mounts[0].get("volume") == state["production_volume"]
+            or {key: config.get("guest", {}).get(key) for key in IDLE_GUEST} != IDLE_GUEST
+            or config.get("env", {}).get("COMPASS_REPAIR_SMOKE") != state["owner"]):
+        raise RepairError("staging_runtime_ownership_failed")
+    updated = copy.deepcopy(config)
+    updated["init"] = {}
+    updated["restart"] = {"policy": "on-failure", "max_retries": 3}
+    updated["env"]["COMPASS_IDLE_TIMEOUT_SECONDS"] = str(STAGED_IDLE_TIMEOUT_SECONDS)
+    if default_job_directory:
+        updated["env"].pop("COMPASS_JOB_DIR", None)
+    else:
+        updated["env"]["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + state["owner"] + "-run2"
+    return updated
+
+
+def start_staging_runtime(state, manifest):
+    machine_id = state["smoke_machine"]
+    capabilities = require_runtime_capabilities(ssh(machine_id, remote_idle_runtime, {"owner": state["owner"]}, timeout=60))
+    emit("staging_runtime_capabilities_verified", **capabilities)
+    current = api("GET", "/machines/" + machine_id)
+    updated = stage_runtime_config(state, current)
+    state["lifecycle_job_directory"] = updated["env"]["COMPASS_JOB_DIR"]
+    save_state(state)
+    api("POST", "/machines/" + machine_id,
+        {"config": updated, "current_version": current["instance_id"], "skip_service_registration": True})
+    wait_health(machine_id, manifest)
+    probe = ssh(machine_id, remote_idle_runtime, {"owner": state["owner"], "receipts": True}, timeout=60)
+    state["lifecycle_run_id"] = require_runtime_started(probe)
+    state["lifecycle_started_at"] = probe["current"]["started_at"]
+    save_state(state)
+    emit("staging_real_server_started", web_health=True, idle_timeout_seconds=STAGED_IDLE_TIMEOUT_SECONDS)
+
+
+def require_supervised_smoke(smoke):
+    if (any(smoke.get(key) is not True for key in
+            ("supervised_no_browser_sessions", "supervised_web_health",
+             "supervised_run_identity_verified", "detached_worker_outlived_idle_timeout"))
+            or type(smoke.get("supervised_runtime_samples")) is not int
+            or smoke["supervised_runtime_samples"] < 2
+            or type(smoke.get("recommendation_seconds")) not in (int, float)
+            or not math.isfinite(smoke["recommendation_seconds"])
+            or smoke["recommendation_seconds"] <= STAGED_IDLE_TIMEOUT_SECONDS):
+        raise RepairError("staging_detached_worker_protection_unproven")
+
+
+def require_clean_machine_stop(machine, *, not_before):
+    if machine.get("state") != "stopped":
+        raise RepairError("staging_idle_stop_unproven")
+    for event in machine.get("events", [])[:40]:
+        request = event.get("request") or {}
+        monitor = request.get("MonitorEvent") or {}
+        values = [value for value in (monitor.get("exit_event"), request.get("exit_event")) if value is not None]
+        if not values:
+            continue
+        canonical = []
+        # fly-go MachineExitEvent omits successful zero/false fields, but
+        # always emits exited_at. The run-specific durable receipt separately
+        # proves the supervisor intended a clean idle shutdown.
+        for value in values:
+            if not isinstance(value, dict):
+                raise RepairError("staging_idle_exit_not_clean")
+            try:
+                stamp = datetime.fromisoformat(value["exited_at"].replace("Z", "+00:00"))
+                if stamp.tzinfo is None or stamp.year < 2020 or stamp.timestamp() < not_before:
+                    raise ValueError()
+            except (KeyError, AttributeError, ValueError, TypeError):
+                raise RepairError("staging_idle_exit_not_clean") from None
+            fields = {key: value.get(key, 0) for key in ("exit_code", "guest_exit_code", "signal", "guest_signal")}
+            flags = {key: value.get(key, False) for key in ("oom_killed", "requested_stop", "restarting")}
+            if (any(type(number) is not int or number != 0 for number in fields.values())
+                    or any(flag is not False for flag in flags.values())):
+                raise RepairError("staging_idle_exit_not_clean")
+            canonical.append((stamp, fields, flags))
+        if any(value != canonical[0] for value in canonical[1:]):
+            raise RepairError("staging_idle_exit_disagreement")
+        return
+    raise RepairError("staging_idle_exit_missing")
+
+
+def require_idle_receipt(receipt, run_id):
+    if (not isinstance(receipt, dict) or receipt.get("run_id") != run_id
+            or receipt.get("reason") != "idle" or receipt.get("exit_code") != 0
+            or receipt.get("server_exit_code") != 0
+            or receipt.get("signal") is not None
+            or receipt.get("idle_timeout_seconds") != STAGED_IDLE_TIMEOUT_SECONDS
+            or any(type(receipt.get(name)) not in (int, float) or not math.isfinite(receipt[name])
+                   for name in ("started_at", "stopped_at"))
+            or receipt["stopped_at"] - receipt["started_at"] < STAGED_IDLE_TIMEOUT_SECONDS):
+        raise RepairError("staging_idle_receipt_unproven")
+
+
+def finish_staging_lifecycle(state, manifest, smoke, input_identity):
+    """Prove real job survival, idle exit, durable results, and restart."""
+    require_supervised_smoke(smoke)
+    machine_id = state["smoke_machine"]
+    stopped = wait_for(lambda: api("GET", "/machines/" + machine_id),
+                       lambda value: value.get("state") == "stopped", seconds=STAGED_IDLE_TIMEOUT_SECONDS + 180)
+    require_clean_machine_stop(stopped, not_before=state["lifecycle_started_at"])
+    # The second boot checks the copied production job directory as well,
+    # including stale historical job records and any admission barriers.
+    updated = stage_runtime_config(state, stopped, default_job_directory=True)
+    api("POST", "/machines/" + machine_id,
+        {"config": updated, "current_version": stopped["instance_id"], "skip_service_registration": True})
+    wait_health(machine_id, manifest)
+    if input_identity is not None:
+        require_input_identity(ssh(machine_id, remote_input_identity, {}, timeout=60),
+                               expected_rows=input_identity["rows"], expected=input_identity)
+    probe = ssh(machine_id, remote_idle_runtime, {
+        "owner": state["owner"], "receipts": True,
+        "previous_job_dir": state["lifecycle_job_directory"],
+        "artifact_path": smoke["exported_csv_path"],
+    }, timeout=60)
+    require_runtime_started(probe, previous_run=state["lifecycle_run_id"])
+    require_idle_receipt(probe.get("previous_exit"), state["lifecycle_run_id"])
+    artifact_digest = smoke.get("exported_csv_sha256")
+    if (not isinstance(artifact_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact_digest)
+            or probe.get("artifact_sha256") != artifact_digest):
+        raise RepairError("staging_result_persistence_unproven")
+    stopped = wait_for(lambda: api("GET", "/machines/" + machine_id),
+                       lambda value: value.get("state") == "stopped", seconds=STAGED_IDLE_TIMEOUT_SECONDS + 180)
+    require_clean_machine_stop(stopped, not_before=probe["current"]["started_at"])
+    state["lifecycle_verified"] = True
+    save_state(state)
+    emit("staging_lifecycle_verified", detached_worker_outlived_idle_timeout=True,
+         no_browser_sessions=True, clean_idle_exit=True, restart_web_health=True,
+         original_input_preserved=True, exported_result_preserved=True,
+         default_job_directory_idle_stop=True, final_machine_state="stopped")
+
+
 def get_lease(machine_id):
     try:
         response = api("GET", "/machines/" + machine_id + "/lease")
@@ -1601,9 +2067,13 @@ def rollback_if_needed(state):
     current = api("GET", "/machines/" + state["production_id"])
     if current["config"]["image"] != state["candidate_image"]:
         if current["config"]["image"] == state["original_config"]["image"]:
+            if current["config"] != state["original_config"]:
+                raise RepairError("rollback_refused_configuration_drift")
             state["production_update_pending"] = False; save_state(state); return
         raise RepairError("rollback_refused_unexpected_image")
-    expected = copy.deepcopy(state["original_config"]); expected["image"] = state["candidate_image"]
+    expected = state.get("expected_config")
+    if expected is None:
+        expected = copy.deepcopy(state["original_config"]); expected["image"] = state["candidate_image"]
     if current["config"] != expected:
         raise RepairError("rollback_refused_configuration_drift")
     lease = get_lease(state["production_id"])
@@ -1627,6 +2097,20 @@ def cleanup(state):
     errors = []
     try: rollback_if_needed(state)
     except Exception: errors.append("rollback_failed")
+    if state.get("deployment_fence_pending"):
+        try:
+            if state.get("production_update_pending") and not state.get("production_verified"):
+                raise RepairError("deployment_fence_retained_for_rollback")
+            released = ssh(state["production_id"], remote_deployment_fence, {
+                "owner": state["deployment_fence_owner"], "action": "release",
+                "contract": state["deployment_fence_contract"],
+            }, timeout=60)
+            if released.get("released") is not True:
+                raise RepairError("deployment_fence_release_failed")
+            state["deployment_fence_pending"] = False
+            save_state(state)
+        except Exception:
+            errors.append("deployment_fence_release_failed")
     if state.get("restart_fenced"):
         try:
             ssh(state["production_id"], remote_restart, {"owner": state["restart_owner"], "action": "release"}, timeout=60)
@@ -1662,7 +2146,8 @@ def cleanup(state):
     if errors:
         emit("cleanup_incomplete", rollback_failed="rollback_failed" in errors,
              temporary_cleanup_failed="temporary_cleanup_failed" in errors,
-             restart_fence_release_failed="restart_fence_release_failed" in errors)
+             restart_fence_release_failed="restart_fence_release_failed" in errors,
+             deployment_fence_release_failed="deployment_fence_release_failed" in errors)
         raise RepairError("cleanup_incomplete")
     state_path().unlink(missing_ok=True)
     emit("temporary_resources_removed")
@@ -1675,6 +2160,8 @@ def sanitize_smoke(smoke, paths):
     cpu_flags = {"cpu_cgroup_throttle_available", "cpu_cgroup_quota_available", "cpu_cgroup_quota_unlimited"}
     delta_keys = {key + "_delta" for key in cpu_keys if key not in {"cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}}
     keys = {"ok", "cancellation_verified", "cancellation_seconds", "recommendation_seconds", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "fallback_triggered", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "exported_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "worker_cpu_seconds_last_sample", "worker_rss_kib_last_sample", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line", "use_current_defaults", "copied_target_constraints_preserved", "current_defaults_policy_verified", "lfbo_probes_passed", "acquisition_route_verified", "distinct_batch", "finite_selected_scores", "exported_priorities_zero", "input_identity_verified", "input_unchanged", "worker_input_identity_verified", "repeat_identity_verified", "cgroup_limit_bytes", "cgroup_sampled_peak_bytes", "memory_min_available_kib", "machine_memory_samples", "campaign_state_replayed", "analysis_receipt_verified", "analysis_source_records", "analysis_eligible_records", "analysis_excluded_records", "analysis_scored_records", "analysis_fraction_rows_derived", "analysis_fraction_cells_derived"} | cpu_keys | cpu_flags | delta_keys
+    keys |= {"supervised_runtime_samples", "supervised_no_browser_sessions", "supervised_web_health",
+             "supervised_run_identity_verified", "detached_worker_outlived_idle_timeout"}
     safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
     for key, expected in {
         "cgroup_peak_scope": "machine_lifetime_including_prior_runs",
@@ -1683,6 +2170,8 @@ def sanitize_smoke(smoke, paths):
     }.items():
         if smoke.get(key) == expected:
             safe[key] = expected
+    if smoke.get("cgroup_peak_scope") == "current_machine_boot_including_web_server":
+        safe["cgroup_peak_scope"] = smoke["cgroup_peak_scope"]
     for key in ("source_acquisition", "effective_acquisition"):
         if smoke.get(key) in {"lfbo", "lfbo_ssl"}: safe[key] = smoke[key]
     acquisition_names = {"lfbo", "lfbo_ssl", "ei", "ucb", "pi", "consensus", "random"}
@@ -1850,6 +2339,9 @@ def deploy(plan, *, smoke_only=False):
     if expected_rows is not None and (type(expected_rows) is not int or not 1 <= expected_rows <= 1000000):
         raise RepairError("invalid_expected_input_rows")
     verify_input = expected_rows is not None or repetitions > 1
+    profile = production_profile(plan)
+    if profile is not None and (repetitions != 2 or use_current_defaults is not True or expected_rows != 775):
+        raise RepairError("production_profile_validation_requirements")
     restart = plan.get("restart_active_recommendation", False)
     if type(restart) is not bool or restart and (smoke_only or plan.get("replay_acquisition") != "lfbo"):
         raise RepairError("invalid_restart_option")
@@ -1862,12 +2354,14 @@ def deploy(plan, *, smoke_only=False):
     owner = hashlib.sha256(run_id.encode()).hexdigest()[:16]
     STAGE = "discover_production"
     machines = api("GET", "/machines")
-    targets = [m for m in machines if not m.get("config", {}).get("metadata", {}).get(OWNER_KEY) and m.get("state") == "started" and any(mount.get("path") == "/data" for mount in m.get("config", {}).get("mounts", []))]
+    target_states = {"started", "stopped"} if profile is not None else {"started"}
+    targets = [m for m in machines if not m.get("config", {}).get("metadata", {}).get(OWNER_KEY) and m.get("state") in target_states and any(mount.get("path") == "/data" for mount in m.get("config", {}).get("mounts", []))]
     if len(targets) != 1: raise RepairError("production_selection_ambiguous")
     production = targets[0]; config = production["config"]
     guest = config.get("guest", {})
-    if (guest.get("cpu_kind"), guest.get("cpus"), guest.get("memory_mb")) != ("shared", 2, 2048): raise RepairError("unexpected_production_size")
-    if not smoke_only and staged_guest != {key: guest[key] for key in ("cpu_kind", "cpus", "memory_mb")}:
+    proposed_config = production_config(plan, config, config["image"]) if profile else config
+    if profile is None and (guest.get("cpu_kind"), guest.get("cpus"), guest.get("memory_mb")) != ("shared", 2, 2048): raise RepairError("unexpected_production_size")
+    if not smoke_only and staged_guest != {key: proposed_config["guest"][key] for key in ("cpu_kind", "cpus", "memory_mb")}:
         raise RepairError("smoke_resource_mismatch_for_deployment")
     emit("staging_resources_selected", cpu_kind=staged_guest["cpu_kind"], cpus=staged_guest["cpus"], memory_mb=staged_guest["memory_mb"], smoke_only=smoke_only)
     mounts = [mount for mount in config["mounts"] if mount.get("path") == "/data"]
@@ -1875,8 +2369,18 @@ def deploy(plan, *, smoke_only=False):
     volume_id = mounts[0]["volume"]
     volume = api("GET", "/volumes/" + volume_id)
     if volume.get("encrypted") is not True or volume.get("attached_machine_id") != production["id"]: raise RepairError("invalid_production_volume")
+    if profile is not None:
+        production = wake_existing_idle_production(plan, production)
     paths = plan["paths"]
-    probe = ssh(production["id"], remote_probe, {"paths": paths})
+    probe_request = {"paths": paths}
+    if profile is not None:
+        probe_request["runtime_version"] = True
+    probe = ssh(production["id"], remote_probe, probe_request)
+    if profile is not None:
+        version = probe.get("streamlit_version")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", version):
+            raise RepairError("runtime_version_unavailable")
+        emit("production_runtime_identified", streamlit_version=version)
     if probe.get("scratch_disk_backed") is not True: raise RepairError("disk_backed_scratch_required")
     emit("production_scratch_verified", filesystem=probe["scratch_filesystem"], available_bytes=probe["scratch_available_bytes"])
     state = {"owner": owner, "volume_name": "repair_smoke_" + owner,
@@ -1884,12 +2388,25 @@ def deploy(plan, *, smoke_only=False):
         "original_config": config, "production_update_pending": False, "production_verified": False,
         "restart_owner": hashlib.sha256(run_id.encode()).hexdigest()[:32] if restart else None,
         "restart_fenced": False, "replay_started": False, "replay_verified": False}
+    if profile is not None:
+        state.update(deployment_fence_owner=hashlib.sha256(run_id.encode()).hexdigest()[:32],
+                     deployment_fence_contract=deployment_fence_contract(), deployment_fence_pending=False)
     save_state(state)
     try:
+        if profile is not None:
+            fenced = ssh(production["id"], remote_deployment_fence, {
+                "owner": state["deployment_fence_owner"], "action": "probe",
+                "contract": state["deployment_fence_contract"],
+            }, timeout=60)
+            if fenced.get("admission_contract_verified") is not True:
+                raise RepairError("production_admission_contract_unproven")
+            emit("production_admission_contract_verified")
         STAGE = "build_candidate"
         candidate, manifest, already_applied = build_candidate(plan, production["image_ref"], state, probe)
         if already_applied and not smoke_only:
             if restart: raise RepairError("restart_requires_new_reviewed_image")
+            if production_config(plan, config, candidate) != config:
+                raise RepairError("existing_repair_configuration_mismatch")
             health = ssh(production["id"], remote_probe, {"paths": paths, "health": True})
             if source_state(health, manifest) != "after" or health.get("health") is not True: raise RepairError("existing_repair_verification_failed")
             emit("repair_already_applied", source_files=len(paths), web_health=True)
@@ -1933,12 +2450,19 @@ def deploy(plan, *, smoke_only=False):
         # an expensive real-data validation timeout by the repetition count.
         smoke_deadline = time.monotonic() + timeout
         for run_index in range(1, repetitions + 1):
+            if profile is not None and run_index == 2:
+                STAGE = "start_staging_real_server"
+                start_staging_runtime(state, manifest)
+                STAGE = "supervised_recommendation_smoke"
             remaining = min(timeout, int(smoke_deadline - time.monotonic()))
             if remaining < 60:
                 raise RepairError("smoke_validation_budget_exhausted")
             try:
                 smoke_request = {"owner": owner, "timeout_seconds": remaining, "source_paths": paths, "smoke_only": smoke_only}
                 if repetitions > 1: smoke_request["run_index"] = run_index
+                if profile is not None and run_index == 2:
+                    smoke_request.update(supervised_run_id=state["lifecycle_run_id"],
+                                         supervised_idle_timeout_seconds=STAGED_IDLE_TIMEOUT_SECONDS)
                 if input_identity is not None:
                     smoke_request["expected_input_sha256"] = input_identity["sha256"]
                     smoke_request["expected_input_rows"] = input_identity["rows"]
@@ -1956,9 +2480,14 @@ def deploy(plan, *, smoke_only=False):
                 require_smoke_identity(smoke, input_identity, previous=smoke_runs[-1] if smoke_runs else None)
             if restart and smoke.get("cancellation_verified") is not True:
                 raise RepairError("staging_cancellation_failed")
+            if profile is not None and run_index == 2:
+                require_supervised_smoke(smoke)
             smoke_runs.append(smoke)
             state["smoke_runs"] = smoke_runs
             save_state(state)
+        if profile is not None:
+            STAGE = "verify_staging_idle_lifecycle"
+            finish_staging_lifecycle(state, manifest, smoke_runs[-1], input_identity)
         if smoke_only:
             emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=smoke["full_classifier_path"],
                  actual_acquisition_route=smoke["actual_acquisition_route"], source_files=len(paths),
@@ -1967,6 +2496,8 @@ def deploy(plan, *, smoke_only=False):
         STAGE = "predeployment_snapshot"
         current = api("GET", "/machines/" + production["id"])
         if current["config"] != config: raise RepairError("production_changed")
+        if profile is not None:
+            current = wake_existing_idle_production(plan, current)
         preflight = ssh(production["id"], remote_probe, {"paths": paths, "check_jobs": True})
         if restart:
             checked = ssh(production["id"], remote_restart, {"owner": state["restart_owner"], "action": "check"})
@@ -1995,19 +2526,33 @@ def deploy(plan, *, smoke_only=False):
             emit("authorized_worker_fenced", original_compute_lock_verified=True)
         else:
             require_idle_production(ssh(production["id"], remote_probe, {"check_jobs": True}))
+            if profile is not None:
+                # Record intent before SSH so interruption after marker write
+                # still leaves enough private state for owner-only cleanup.
+                state["deployment_fence_pending"] = True
+                save_state(state)
+                fenced = ssh(production["id"], remote_deployment_fence, {
+                    "owner": state["deployment_fence_owner"], "action": "acquire",
+                    "contract": state["deployment_fence_contract"],
+                }, timeout=60)
+                if fenced.get("fenced") is not True or fenced.get("admission_contract_verified") is not True:
+                    raise RepairError("production_admission_fence_unproven")
+                emit("production_admission_fenced")
         if input_identity is not None:
             require_input_identity(ssh(production["id"], remote_input_identity, {}, timeout=60),
                                    expected_rows=expected_rows, expected=input_identity)
-        updated_config = copy.deepcopy(config); updated_config["image"] = candidate
+        updated_config = production_config(plan, config, candidate)
+        state["expected_config"] = updated_config
         state["production_update_pending"] = True; save_state(state)
         api("POST", "/machines/" + production["id"], {"config": updated_config, "current_version": current["instance_id"]}, nonce=state["lease_nonce"])
         STAGE = "verify_production"
         wait_health(production["id"], manifest)
         final = api("GET", "/machines/" + production["id"])
-        final_config = copy.deepcopy(final["config"]); final_config["image"] = config["image"]
-        if final_config != config: raise RepairError("production_configuration_drift")
+        if final["config"] != updated_config: raise RepairError("production_configuration_drift")
         state["production_verified"] = True; save_state(state)
-        emit("repair_deployed", source_files=len(paths), volume_preserved=True, resources_preserved=True, web_health=True)
+        emit("repair_deployed", source_files=len(paths), volume_preserved=True,
+             resources_preserved=profile is None, production_profile=profile,
+             web_health=True)
         if restart:
             STAGE = "restart_authorized_recommendation"
             replay = ssh(production["id"], remote_restart, {"owner": state["restart_owner"], "action": "replay"}, timeout=150)
@@ -2487,7 +3032,7 @@ def self_test():
             self.assertFalse(any(method == "DELETE" for method, _ in calls))
 
         def test_remote_functions_are_self_contained_syntax(self):
-            for function in (remote_probe, remote_input_identity, remote_smoke, remote_restart, remote_watch_restart):
+            for function in (remote_probe, remote_input_identity, remote_idle_runtime, remote_deployment_fence, remote_smoke, remote_restart, remote_watch_restart):
                 compile(inspect.getsource(function), "<remote-helper>", "exec")
 
         def test_cleanup_waits_for_volume_detachment(self):
