@@ -56,8 +56,9 @@ def run_identity():
 
 def load_plan(path=PLAN_PATH):
     plan = json.loads(path.read_bytes())
-    require(isinstance(plan, dict) and set(plan) == {"schema_version", "enabled", "app", "region",
-        "source_machine_id", "source_volume_id", "source_image", "production_profile", "capacity_evidence"}, "invalid_transition_plan")
+    fields = {"schema_version", "enabled", "app", "region", "source_machine_id", "source_volume_id",
+        "source_image", "production_profile", "capacity_evidence"}
+    require(isinstance(plan, dict) and fields <= set(plan) and set(plan) <= fields | {"resume_validation"}, "invalid_transition_plan")
     require(type(plan["schema_version"]) is int and plan["schema_version"] == 1
         and type(plan["enabled"]) is bool, "invalid_transition_plan")
     require(plan["app"] == "mof-compass" and deploy.APP == plan["app"] and plan["region"] == "sjc"
@@ -72,6 +73,12 @@ def load_plan(path=PLAN_PATH):
             and evidence["category"] in {"capacity_cpu", "capacity_memory"}, "invalid_capacity_evidence")
     if plan["enabled"]:
         require(evidence is not None, "capacity_evidence_required")
+    if "resume_validation" in plan:
+        try:
+            from scripts.resume_compass_validation import validate_selector
+        except ModuleNotFoundError:
+            from resume_compass_validation import validate_selector
+        validate_selector(plan["resume_validation"])
     return plan
 
 
@@ -177,17 +184,21 @@ def remote_transition_record(request):
     owner, phase, record = request["owner"], request["phase"], request["record"]
     if not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{16}", owner) or phase not in {"prepared", "verified"}:
         raise ValueError("invalid_transition_record")
-    common = {"schema_version", "owner", "source_run", "source_commit", "validation_receipt_sha256", "source_machine",
+    common = {"schema_version", "owner", "source_run", "source_commit", "validation_owner", "validation_source_run", "validation_source_commit", "validation_receipt_sha256", "source_machine",
         "source_volume", "source_config_sha256", "candidate_image", "input_identity"}
     extra = {"destination_machine", "destination_volume", "copied_volume_identity", "destination_config_sha256"}
     if not isinstance(record, dict) or set(record) != common | (extra if phase == "verified" else set()):
         raise ValueError("invalid_transition_record")
     if type(record["schema_version"]) is not int or record["schema_version"] != 1 or record["owner"] != owner:
         raise ValueError("invalid_transition_record")
-    for key in ("source_commit",):
+    for key in ("source_commit", "validation_source_commit"):
         if not isinstance(record[key], str) or not re.fullmatch(r"[a-f0-9]{40}", record[key]):
             raise ValueError("invalid_transition_record")
     if not isinstance(record["source_run"], str) or not re.fullmatch(r"[0-9]{1,20}-[0-9]{1,4}", record["source_run"]) or hashlib.sha256(record["source_run"].encode()).hexdigest()[:16] != owner:
+        raise ValueError("invalid_transition_record")
+    if (not isinstance(record["validation_source_run"], str) or not re.fullmatch(r"[0-9]{1,20}-[0-9]{1,4}", record["validation_source_run"])
+            or not isinstance(record["validation_owner"], str) or not re.fullmatch(r"[a-f0-9]{16}", record["validation_owner"])
+            or hashlib.sha256(record["validation_source_run"].encode()).hexdigest()[:16] != record["validation_owner"]):
         raise ValueError("invalid_transition_record")
     for key in ("validation_receipt_sha256", "source_config_sha256") + (("destination_config_sha256",) if phase == "verified" else ()):
         if not isinstance(record[key], str) or not re.fullmatch(r"[a-f0-9]{64}", record[key]):
@@ -217,6 +228,9 @@ def remote_transition_record(request):
     try:
         directory = os.open("/data", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); descriptors.append(directory)
         for part in ("checkpoints", "deployments", owner):
+            if part != "checkpoints":
+                try: os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError: pass
             directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory); descriptors.append(directory)
             info = os.fstat(directory)
             if not stat.S_ISDIR(info.st_mode) or (part != "checkpoints" and (info.st_uid != os.geteuid() or info.st_mode & 0o022)):
@@ -296,16 +310,28 @@ def remote_production_runtime(request):
 
 
 def require_proof(proof, plan, machine):
+    try:
+        from scripts.diagnose_host_handoff import resolved_image
+    except ModuleNotFoundError:
+        from diagnose_host_handoff import resolved_image
     require(isinstance(proof, dict) and set(proof) == {"production_id", "owner", "receipt_sha256", "receipt"}, "invalid_validation_handoff")
     receipt = proof["receipt"]
     valid = deploy.remote_validation_receipt({"action": "validate", "owner": proof["owner"], "receipt": receipt})
     require(valid.get("receipt_sha256") == proof["receipt_sha256"] == digest(receipt), "validation_proof_digest_changed")
-    require(receipt["source_run"] == run_identity() and receipt["source_commit"] == os.environ.get("GITHUB_SHA")
-        and proof["production_id"] == plan["source_machine_id"] == machine["id"]
+    if "resume_validation" in plan:
+        try:
+            from scripts.resume_compass_validation import validate_retained_receipt
+        except ModuleNotFoundError:
+            from resume_compass_validation import validate_retained_receipt
+        validate_retained_receipt(receipt, proof["owner"], plan["resume_validation"])
+    else:
+        require(receipt["source_run"] == run_identity() and receipt["source_commit"] == os.environ.get("GITHUB_SHA")
+            and 0 <= time.time() - receipt["validated_at"] <= 600, "validation_proof_not_current")
+    require(proof["production_id"] == plan["source_machine_id"] == machine["id"]
         and receipt["original_volume_id"] == plan["source_volume_id"]
-        and receipt["baseline_image"] == plan["source_image"]
-        and receipt["original_config_sha256"] == digest(machine["config"])
-        and 0 <= time.time() - receipt["validated_at"] <= 600, "validation_proof_not_current")
+        and machine["config"].get("image") == plan["source_image"]
+        and receipt["baseline_image"] == resolved_image(machine)
+        and receipt["original_config_sha256"] == digest(machine["config"]), "validation_proof_not_current")
     require(all(run["analysis_source_records"] == 775 and run["analysis_eligible_records"] == 772
         and run["analysis_excluded_records"] == 3 and run["full_classifier_path"] is True
         and run["actual_acquisition_route"] == "classifier" for run in receipt["smoke_runs"]), "scientific_population_changed")
@@ -463,6 +489,9 @@ def fence(state, machine_id, action):
 def record(state, phase):
     result = {"schema_version": 1, "owner": state["owner"], "source_run": state["source_run"],
         "source_commit": state["source_commit"], "validation_receipt_sha256": state["receipt_sha256"],
+        "validation_owner": state.get("validation_owner", state["owner"]),
+        "validation_source_run": state.get("validation_source_run", state["source_run"]),
+        "validation_source_commit": state.get("validation_source_commit", state["source_commit"]),
         "source_machine": state["source_machine"], "source_volume": state["source_volume"],
         "source_config_sha256": digest(state["original_config"]), "candidate_image": state["candidate_image"],
         "input_identity": state["input_identity"]}
@@ -514,7 +543,15 @@ def transition(plan):
     require_original_volume(volume, plan)
     STAGE = "fresh_scientific_and_idle_validation"
     overall_deadline = time.monotonic() + 55 * 60
-    proof = deploy.validate_candidate_only(repair_plan)
+    if "resume_validation" in plan:
+        try:
+            from scripts import resume_compass_validation as retained
+        except ModuleNotFoundError:
+            import resume_compass_validation as retained
+        STAGE = "recheck_retained_validation"
+        proof = retained.load_retained_proof(plan, repair_plan, source)
+    else:
+        proof = deploy.validate_candidate_only(repair_plan)
     # The validation helper cancels its own alarm during cleanup. Restore a
     # separate bound before any source fence, stop, fork or routing mutation.
     remaining = int(overall_deadline - time.monotonic())
@@ -525,8 +562,12 @@ def transition(plan):
     receipt = require_proof(proof, plan, source)
     volume = deploy.api("GET", "/volumes/" + plan["source_volume_id"])
     require_original_volume(volume, plan)
-    state = {"schema_version": 1, "source_run": run_identity(), "source_commit": receipt["source_commit"],
-        "owner": proof["owner"], "receipt_sha256": proof["receipt_sha256"], "source_machine": source["id"],
+    current_owner = hashlib.sha256(run_identity().encode()).hexdigest()[:16]
+    current_commit = os.environ.get("GITHUB_SHA", "")
+    require(isinstance(current_commit, str) and re.fullmatch(r"[a-f0-9]{40}", current_commit), "invalid_transition_source_commit")
+    state = {"schema_version": 1, "source_run": run_identity(), "source_commit": current_commit,
+        "owner": current_owner, "validation_owner": proof["owner"], "validation_source_run": receipt["source_run"],
+        "validation_source_commit": receipt["source_commit"], "receipt_sha256": proof["receipt_sha256"], "source_machine": source["id"],
         "source_volume": volume["id"], "source_volume_details": volume, "original_config": copy.deepcopy(original),
         "candidate_image": receipt["candidate_image"], "source_files": receipt["source_files"],
         "repair_id": receipt["repair_id"], "input_identity": receipt["input_identity"],
@@ -543,6 +584,11 @@ def transition(plan):
     state["fence_pending"] = True; save_state(state)
     fence(state, source["id"], "acquire")
     deploy.require_input_identity(deploy.ssh(source["id"], deploy.remote_input_identity, {}, timeout=60), expected_rows=775, expected=state["input_identity"])
+    if "resume_validation" in plan:
+        # Read again while ordinary jobs and data edits are excluded. No
+        # campaign reset, replay, receipt rewrite or model training occurs.
+        retained.require_live_identity(source["id"], receipt)
+        retained.validate_retained_receipt(receipt, proof["owner"], plan["resume_validation"])
     persist_record(state, source["id"], "prepared")
     state["source_cordon_attempted"] = True; save_state(state)
     require(deploy.api("POST", "/machines/" + source["id"] + "/cordon", nonce=state["source_lease"]).get("ok") is True, "source_cordon_unproven")

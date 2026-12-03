@@ -31,6 +31,7 @@ def volume():
 def plan():
     result = json.loads(migration.PLAN_PATH.read_bytes())
     result["enabled"] = True
+    result.pop("resume_validation", None)
     return result
 
 
@@ -276,7 +277,8 @@ class HostTransitionTests(unittest.TestCase):
             "receipt_sha256": migration.digest(receipt), "receipt": receipt}
 
     def test_proof_binds_same_run_source_config_volume_input_and_full_classifier(self):
-        source = {"id": migration.SOURCE_MACHINE, "config": self.original}
+        source = {"id": migration.SOURCE_MACHINE, "config": self.original,
+            "image_ref": {"registry": "registry.fly.io", "repository": "mof-compass", "digest": migration.SOURCE_IMAGE.split("@", 1)[1]}}
         with patch.object(migration.time, "time", return_value=1796322000.0):
             proof = self.proof()
             self.assertEqual(migration.require_proof(proof, plan(), source), proof["receipt"])
@@ -293,11 +295,81 @@ class HostTransitionTests(unittest.TestCase):
             with self.assertRaisesRegex(migration.TransitionError, "scientific_population_changed"):
                 migration.require_proof(bad, plan(), source)
 
+    def test_resolved_baseline_is_pinned_separately_from_configured_index(self):
+        with patch.object(migration.time, "time", return_value=1796322000.0):
+            proof = self.proof()
+            proof["receipt"]["baseline_image"] = "registry.fly.io/mof-compass@sha256:" + "a" * 64
+            proof["receipt_sha256"] = migration.digest(proof["receipt"])
+            source = {"id": migration.SOURCE_MACHINE, "config": self.original,
+                "image_ref": {"registry": "registry.fly.io", "repository": "mof-compass", "digest": "sha256:" + "a" * 64}}
+            migration.require_proof(proof, plan(), source)
+            wrong = copy.deepcopy(source); wrong["image_ref"]["digest"] = "sha256:" + "b" * 64
+            with self.assertRaises(migration.TransitionError): migration.require_proof(proof, plan(), wrong)
+            wrong = copy.deepcopy(source); wrong["config"]["image"] = proof["receipt"]["baseline_image"]
+            with self.assertRaises(migration.TransitionError): migration.require_proof(proof, plan(), wrong)
+
+    def test_exact_prior_proof_has_fixed_age_and_new_workflow_ownership(self):
+        from scripts import resume_compass_validation as retained
+        with patch.object(migration.time, "time", return_value=1796322000.0):
+            proof = self.proof()
+        receipt = proof["receipt"]
+        selector = retained.expected_selector()
+        receipt.update(owner=selector["owner"], source_run=selector["source_run"], source_commit=selector["source_commit"], candidate_image=selector["candidate_image"])
+        with patch.object(retained.time, "time", return_value=receipt["validated_at"] + 7200):
+            retained.validate_retained_receipt(receipt, selector["owner"], selector)
+        for age in (-1, 7201):
+            with self.subTest(age=age), patch.object(retained.time, "time", return_value=receipt["validated_at"] + age), self.assertRaises(migration.deploy.RepairError):
+                retained.validate_retained_receipt(receipt, selector["owner"], selector)
+        for field, value in (("source_commit", "f" * 40), ("candidate_image", "registry.fly.io/mof-compass@sha256:" + "f" * 64), ("max_age_seconds", 7201)):
+            with self.subTest(field=field), self.assertRaises(migration.deploy.RepairError):
+                retained.validate_selector({**selector, field: value})
+        state = {**self.state, "validation_owner": selector["owner"], "validation_source_run": selector["source_run"], "validation_source_commit": selector["source_commit"]}
+        with self.mapped_volume() as root:
+            prior = root / "checkpoints/deployments" / selector["owner"]; prior.mkdir(parents=True, mode=0o700); prior.parent.chmod(0o700)
+            old_receipt = prior / "validated.json"; old_receipt.write_bytes(b"immutable-private-proof"); old_receipt.chmod(0o600)
+            value = migration.record(state, "prepared")
+            migration.remote_transition_record({"owner": state["owner"], "phase": "prepared", "record": value})
+            current = prior.parent / state["owner"]
+            self.assertEqual(current.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(value["owner"], self.owner)
+            self.assertEqual(value["source_run"], "12345-1")
+            self.assertEqual(value["validation_owner"], selector["owner"])
+            self.assertFalse((current / "validated.json").exists())
+            self.assertEqual(old_receipt.read_bytes(), b"immutable-private-proof")
+
+    def test_read_only_scientific_context_matches_validation_digest_algorithm(self):
+        from scripts import resume_compass_validation as retained
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); app = root / "app"; data = root / "data"
+            app.mkdir(); jobs = data / "checkpoints/jobs"; jobs.mkdir(parents=True)
+            (app / "checkpoints").symlink_to(data / "checkpoints", target_is_directory=True)
+            (app / "config.py").write_text('BO_CHECKPOINT_DIR = "checkpoints/bo"\n')
+            job = jobs / ("a" * 32); job.mkdir()
+            (job / "status.json").write_text(json.dumps({"started_at": 123.0}))
+            args = {"bo_acquisition": "lfbo_ssl", "chemical": "PRIVATE", "bo_batch_size": 9}
+            (job / "request.json").write_text(json.dumps({"kind": "recommend", "args": args}))
+            campaign = data / "checkpoints/bo"; campaign.mkdir(); (campaign / "state.json").write_bytes(b"private-campaign")
+            actual_path = Path
+            def mapped(value, *parts):
+                value = str(value)
+                if value == "/app" or value.startswith("/app/"): value = str(app) + value[4:]
+                if value == "/data" or value.startswith("/data/"): value = str(data) + value[5:]
+                return actual_path(value, *parts)
+            with patch("pathlib.Path", side_effect=mapped), patch.dict(os.environ, {"FLY_MACHINE_ID": migration.SOURCE_MACHINE}):
+                result = retained.remote_scientific_context_identity({"machine_id": migration.SOURCE_MACHINE})
+            replay = {**args, "bo_surrogate": "rf_mi", "bo_acquisition": "lfbo", "bo_batch_strategy": "diverse_greedy", "bo_batch_size": 3, "bo_diversity_lambda": 0.3, "bo_ranking_target": False}
+            expected = {"request_sha256": migration.digest(replay), "campaign_start_sha256": migration.digest([
+                {"path": "state.json", "sha256": hashlib.sha256(b"private-campaign").hexdigest()}])}
+            self.assertEqual(result, expected)
+            self.assertEqual(json.loads((job / "request.json").read_bytes())["args"], args)
+            self.assertEqual((campaign / "state.json").read_bytes(), b"private-campaign")
+
     def test_full_transition_fences_stops_copies_verifies_then_exposes_stopped_target(self):
         events, saved, leases = [], [], {}
         with patch.object(migration.time, "time", return_value=1796322000.0):
             proof = self.proof()
-        original_machine = {"id": migration.SOURCE_MACHINE, "name": "original", "region": "sjc", "state": "started", "instance_id": "V1", "config": copy.deepcopy(self.original)}
+        original_machine = {"id": migration.SOURCE_MACHINE, "name": "original", "region": "sjc", "state": "started", "instance_id": "V1", "config": copy.deepcopy(self.original),
+            "image_ref": {"registry": "registry.fly.io", "repository": "mof-compass", "digest": migration.SOURCE_IMAGE.split("@", 1)[1]}}
         machines = {migration.SOURCE_MACHINE: original_machine}
         volumes = {migration.SOURCE_VOLUME: volume()}
         identity = {"sha256": "8" * 64, "files": 8, "bytes": 800, "entries": 16}

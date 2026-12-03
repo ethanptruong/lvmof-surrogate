@@ -11,5 +11,12 @@
     "workflow_run_id": 47190401759,
     "commit_sha": "9a406d7b3d02ba25d9f91e6145e0649433b9432a",
     "category": "capacity_memory"
+  },
+  "resume_validation": {
+    "owner": "27db59ef8cdc5f09",
+    "source_run": "47199111100-1",
+    "source_commit": "dfe6987d62779d6783867caea3f492b46b9741c2",
+    "candidate_image": "registry.fly.io/mof-compass@sha256:4b84fcc8a49fa962b3c9512a2c536b564aa356bcd82f0e83f8bf80bd27110227",
+    "max_age_seconds": 7200
   }
 }

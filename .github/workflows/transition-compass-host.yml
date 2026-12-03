@@ -5,6 +5,7 @@ on:
     branches: [fix/compass-recommendations-20261130]
     paths:
       - scripts/migrate_compass_host.py
+      - scripts/resume_compass_validation.py
       - scripts/compass-host-transition.json
       - tests/test_compass_host_transition.py
       - .github/workflows/transition-compass-host.yml
