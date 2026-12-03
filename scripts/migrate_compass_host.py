@@ -594,13 +594,15 @@ def transition(plan):
     machine = current_machine(machine["id"])
     require_destination(machine, state, full_config=False)
     require(machine.get("state") == "stopped", "inspection_stop_unproven")
-    deploy.api("POST", "/machines/" + machine["id"], {"config": state["target_config"], "current_version": machine["instance_id"],
-        "skip_launch": True, "skip_service_registration": True}, nonce=state["destination_lease"])
-    ensure_lease(state, "destination")
-    machine = current_machine(machine["id"])
+    def save_destination_nonce(value):
+        if value is None:
+            state.pop("destination_lease", None)
+        else:
+            state["destination_lease"] = value
+        save_state(state)
+    machine = deploy.update_stopped_machine_and_start(machine["id"], machine["config"], state["target_config"],
+        phase="destination_runtime", nonce=state.get("destination_lease"), save_nonce=save_destination_nonce)
     require_destination(machine, state)
-    require(machine.get("state") in {"stopped", "created"}, "destination_update_not_stopped")
-    deploy.api("POST", "/machines/" + machine["id"] + "/start", nonce=state["destination_lease"])
     verify_new_runtime(state)
     persist_record(state, machine["id"], "verified")
     ensure_lease(state, "source")

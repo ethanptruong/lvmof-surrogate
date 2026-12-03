@@ -93,7 +93,7 @@ def capture(command, *, input_bytes=None, timeout=60, cwd=None):
     return result.stdout
 
 
-def api(method, path, body=None, *, nonce=None):
+def api(method, path, body=None, *, nonce=None, timeout=45):
     if not re.fullmatch(r"[a-z0-9-]+", APP):
         raise RepairError("invalid_app")
     headers = {"Authorization": "Bearer " + os.environ["FLY_API_TOKEN"],
@@ -103,13 +103,228 @@ def api(method, path, body=None, *, nonce=None):
     request = urllib.request.Request("https://api.machines.dev/v1/apps/" + APP + path,
         data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(8 * 1024 * 1024 + 1)
     except urllib.error.HTTPError as exc:
-        raise RepairError("api_http_" + str(exc.code)) from None
+        # The official Fly error envelope has top-level error/status fields.
+        # Retain only a fixed category, never the private body or message.
+        category = "unclassified"
+        try:
+            raw_error = exc.read(65537)
+            if len(raw_error) <= 65536:
+                category = machine_api_error_category(exc.code, json.loads(raw_error))
+        except (OSError, ValueError, UnicodeError):
+            pass
+        failure = RepairError("api_http_" + str(exc.code))
+        failure.fly_category = category
+        raise failure from None
     if len(raw) > 8 * 1024 * 1024:
         raise RepairError("api_response_too_large")
     return json.loads(raw) if raw else {}
+
+
+def machine_api_error_category(status, body):
+    """Classify exact official-client refusals; unknown payloads stay private."""
+    if not isinstance(body, dict):
+        return "unclassified"
+    code, message = body.get("status"), body.get("error")
+    if isinstance(code, str) and code in {"volume_placement_capacity", "cpu_overcommit_exceeded", "memory_overcommit_exceeded"}:
+        return code
+    if not isinstance(message, str):
+        return "unclassified"
+    if status == 412 and code in (None, "", "failed_precondition"):
+        message = message.removeprefix("failed_precondition: ")
+        return {"machine build not ready, retry the start request": "build_not_ready",
+            "unable to start machine from current state: 'created'": "created_not_ready",
+            "unable to start machine from current state: 'stopping'": "stopping",
+            "machine getting replaced, refusing to start": "replacement_in_progress",
+            "machine getting replaced, refusing to start. Retry the start request after the replacement finishes": "replacement_in_progress"}.get(message, "unclassified")
+    if status == 409 and code in (None, "", "aborted") and message.removeprefix("aborted: ") == "machine still attempting to start":
+        return "start_in_progress"
+    return "unclassified"
+
+
+def lifecycle_api(phase, operation, method, path, body=None, *, nonce=None, timeout=45):
+    if phase not in {"staging_preflight", "staging_restart", "destination_runtime"} or operation not in {
+            "read", "stop", "update", "start", "retry_start", "read_lease", "acquire_lease", "release_lease"}:
+        raise RepairError("invalid_lifecycle_operation")
+    try:
+        return api(method, path, body, nonce=nonce, timeout=timeout)
+    except Exception as exc:
+        if operation == "read_lease" and type(exc) is RepairError and str(exc) == "api_http_404":
+            return {"data": {}}
+        match = re.fullmatch(r"api_http_([0-9]{3})", str(exc)) if type(exc) is RepairError else None
+        category = getattr(exc, "fly_category", "unclassified")
+        if category not in {"unclassified", "build_not_ready", "created_not_ready", "stopping", "replacement_in_progress",
+                "start_in_progress", "volume_placement_capacity", "cpu_overcommit_exceeded", "memory_overcommit_exceeded"}:
+            category = "unclassified"
+        emit("machine_lifecycle_api_failure", phase=phase, operation=operation,
+             http_status=int(match.group(1)) if match else None, category=category)
+        raise
+
+
+def machine_version(machine):
+    version, legacy = machine.get("version"), machine.get("instance_id")
+    if version is not None and legacy is not None and version != legacy:
+        raise RepairError("machine_version_fields_disagree")
+    value = version if version is not None else legacy
+    if not isinstance(value, str) or not value or len(value) > 128:
+        raise RepairError("machine_version_missing")
+    return value
+
+
+def canonical_lifecycle_config(config):
+    """Allow only Fly's empty/default serialization forms, preserving values."""
+    value = copy.deepcopy(config)
+    for key, empty in (("services", []), ("checks", {})):
+        if key not in value or value[key] is None:
+            value[key] = empty
+    init = value.get("init")
+    if init is None:
+        init = {}; value["init"] = init
+    if isinstance(init, dict):
+        for key in ("exec", "entrypoint", "cmd"):
+            if key in init and init[key] in (None, []):
+                init.pop(key)
+        if init.get("tty") is False:
+            init.pop("tty")
+    restart = value.get("restart")
+    if isinstance(restart, dict) and restart.get("policy") == "no" and type(restart.get("max_retries")) is int and restart["max_retries"] == 0:
+        restart.pop("max_retries")
+    return value
+
+
+def update_stopped_machine_and_start(machine_id, original_config, target_config, *, phase, nonce=None, save_nonce):
+    """Pin the accepted new version before start; retry only exact refusals.
+
+    Official flyctl start.go retries build-not-ready/created refusals only
+    under the same version, owned lease and stopped state. Arbitrary HTTP412,
+    failed updates and uncertain transport responses are never retried here.
+    """
+    deadline = time.monotonic() + 180
+    operation = "preflight"
+    before, after = canonical_lifecycle_config(original_config), canonical_lifecycle_config(target_config)
+    def request(operation, method, path, body=None, *, nonce=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RepairError("lifecycle_transition_timeout")
+        return lifecycle_api(phase, operation, method, path, body, nonce=nonce, timeout=min(45, remaining))
+    def read():
+        machine = request("read", "GET", "/machines/" + machine_id)
+        if machine.get("id") != machine_id:
+            raise RepairError("lifecycle_machine_identity_changed")
+        return machine
+    def check(machine, config, version=None):
+        if canonical_lifecycle_config(machine.get("config", {})) != config:
+            raise RepairError("lifecycle_configuration_changed")
+        if version is not None and machine_version(machine) != version:
+            raise RepairError("lifecycle_version_changed")
+    def owned_lease(version, *, refresh):
+        nonlocal nonce
+        response = request("read_lease", "GET", "/machines/" + machine_id + "/lease")
+        lease = response.get("data") or {}
+        if lease.get("nonce") and lease.get("nonce") != nonce:
+            raise RepairError("lifecycle_lease_owned_elsewhere")
+        if (lease.get("nonce") == nonce and nonce and lease.get("version") == version
+                and type(lease.get("expires_at")) in (int, float) and lease["expires_at"] > time.time() + 45):
+            return lease
+        if not refresh:
+            raise RepairError("lifecycle_lease_version_unproven")
+        if lease.get("nonce"):
+            request("release_lease", "DELETE", "/machines/" + machine_id + "/lease", nonce=nonce)
+        nonce = None; save_nonce(None)
+        response = request("acquire_lease", "POST", "/machines/" + machine_id + "/lease",
+            {"ttl": 600, "description": "Reviewed COMPASS lifecycle transition"})
+        lease = response.get("data") or {}
+        value = lease.get("nonce")
+        if not isinstance(value, str) or not value:
+            raise RepairError("lifecycle_lease_missing")
+        nonce = value; save_nonce(nonce)
+        if lease.get("version") != version or type(lease.get("expires_at")) not in (int, float) or lease["expires_at"] <= time.time() + 45:
+            raise RepairError("lifecycle_lease_version_unproven")
+        return lease
+    def pause():
+        if time.monotonic() >= deadline:
+            raise RepairError("lifecycle_transition_timeout")
+        time.sleep(2)
+    try:
+        current = read(); check(current, before)
+        if current.get("state") != "stopped":
+            raise RepairError("lifecycle_update_requires_stopped")
+        old_version = machine_version(current)
+        owned_lease(old_version, refresh=True)
+        current = read(); check(current, before, old_version)
+        if current.get("state") != "stopped":
+            raise RepairError("lifecycle_update_requires_stopped")
+        operation = "update"
+        accepted = request("update", "POST", "/machines/" + machine_id, {
+            "config": target_config, "current_version": old_version, "skip_launch": True,
+            "skip_service_registration": True}, nonce=nonce)
+        if accepted.get("id") != machine_id:
+            raise RepairError("lifecycle_update_identity_missing")
+        new_version = machine_version(accepted)
+        if new_version == old_version:
+            raise RepairError("lifecycle_new_version_unproven")
+        check(accepted, after, new_version)
+        operation = "await_prepared_version"
+        while True:
+            current = read(); observed = machine_version(current)
+            if observed == new_version:
+                check(current, after, new_version)
+                if current.get("state") in {"created", "stopped"}:
+                    break
+                if current.get("state") not in {"creating", "updating", "replacing"}:
+                    raise RepairError("lifecycle_prepared_state_unexpected")
+            elif observed == old_version:
+                check(current, before, old_version)
+            else:
+                raise RepairError("lifecycle_version_changed")
+            pause()
+        # Updates can move the Machine to a new version before its existing
+        # lease follows. Renew our own lease, then recheck the exact version.
+        owned_lease(new_version, refresh=True)
+        current = read(); check(current, after, new_version)
+        if current.get("state") not in {"created", "stopped"}:
+            raise RepairError("lifecycle_prepared_state_unexpected")
+        operation = "start"
+        try:
+            request("start", "POST", "/machines/" + machine_id + "/start", nonce=nonce)
+        except RepairError as exc:
+            category = getattr(exc, "fly_category", None)
+            if str(exc) != "api_http_412" or category not in {"build_not_ready", "created_not_ready"}:
+                raise
+            operation = "await_explicit_start_readiness"
+            readiness_deadline = min(deadline, time.monotonic() + 60)
+            while True:
+                current = read(); check(current, after, new_version)
+                if time.monotonic() >= readiness_deadline:
+                    raise RepairError("lifecycle_start_readiness_unproven")
+                if current.get("state") == "started":
+                    break
+                if current.get("state") == "stopped":
+                    owned_lease(new_version, refresh=False)
+                    current = read(); check(current, after, new_version)
+                    if current.get("state") != "stopped":
+                        raise RepairError("lifecycle_retry_state_changed")
+                    operation = "retry_start"
+                    request("retry_start", "POST", "/machines/" + machine_id + "/start", nonce=nonce)
+                    break
+                if current.get("state") not in {"created", "creating", "starting"} or time.monotonic() >= readiness_deadline:
+                    raise RepairError("lifecycle_start_readiness_unproven")
+                pause()
+        operation = "await_started"
+        while True:
+            current = read(); check(current, after, new_version)
+            if current.get("state") == "started":
+                emit("machine_lifecycle_started", phase=phase, accepted_version_verified=True, configuration_verified=True)
+                return current
+            if current.get("state") not in {"created", "creating", "starting", "stopped"}:
+                raise RepairError("lifecycle_start_state_unexpected")
+            pause()
+    except Exception as exc:
+        code = str(exc) if type(exc) is RepairError and re.fullmatch(r"[a-z_0-9]{1,80}", str(exc)) else "unexpected_failure"
+        emit("machine_lifecycle_failed", phase=phase, operation=operation, code=code)
+        raise
 
 
 def state_path():
@@ -2244,6 +2459,104 @@ def require_idle_receipt(receipt, run_id):
         raise RepairError("staging_idle_receipt_unproven")
 
 
+def release_staging_lifecycle_lease(state, *, phase):
+    nonce = state.get("smoke_lease_nonce")
+    if not nonce:
+        return
+    machine_id = state["smoke_machine"]
+    if machine_id == state["production_id"]:
+        raise RepairError("staging_runtime_ownership_failed")
+    response = lifecycle_api(phase, "read_lease", "GET", "/machines/" + machine_id + "/lease")
+    lease = response.get("data") or {}
+    if lease.get("nonce") and lease["nonce"] != nonce:
+        raise RepairError("staging_lease_owned_elsewhere")
+    if lease.get("nonce"):
+        lifecycle_api(phase, "release_lease", "DELETE", "/machines/" + machine_id + "/lease", nonce=nonce)
+    state.pop("smoke_lease_nonce", None); save_state(state)
+
+
+def update_owned_staging_and_start(state, stopped, target, *, phase):
+    # This calls the existing strict ownership/mount/image/resource guard;
+    # its returned profile is deliberately unused for a sleep-only preflight.
+    stage_runtime_config(state, stopped)
+    def save_nonce(value):
+        if value is None:
+            state.pop("smoke_lease_nonce", None)
+        else:
+            state["smoke_lease_nonce"] = value
+        save_state(state)
+    try:
+        return update_stopped_machine_and_start(state["smoke_machine"], stopped["config"], target,
+            phase=phase, nonce=state.get("smoke_lease_nonce"), save_nonce=save_nonce)
+    finally:
+        release_staging_lifecycle_lease(state, phase=phase)
+
+
+def acquire_staging_lifecycle_lease(state, machine, *, phase):
+    stage_runtime_config(state, machine)
+    machine_id, version = machine["id"], machine_version(machine)
+    response = lifecycle_api(phase, "read_lease", "GET", "/machines/" + machine_id + "/lease")
+    lease = response.get("data") or {}
+    if lease.get("nonce") and lease.get("nonce") != state.get("smoke_lease_nonce"):
+        raise RepairError("staging_lease_owned_elsewhere")
+    if lease.get("nonce"):
+        release_staging_lifecycle_lease(state, phase=phase)
+    response = lifecycle_api(phase, "acquire_lease", "POST", "/machines/" + machine_id + "/lease",
+        {"ttl": 600, "description": "Reviewed COMPASS sleep-only preflight"})
+    lease = response.get("data") or {}
+    nonce = lease.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        raise RepairError("staging_lease_missing")
+    state["smoke_lease_nonce"] = nonce; save_state(state)
+    if lease.get("version") != version or type(lease.get("expires_at")) not in (int, float) or lease["expires_at"] <= time.time() + 180:
+        raise RepairError("staging_lease_version_unproven")
+
+
+def preflight_staging_restart(state, manifest, input_identity):
+    """Exercise Fly restart preparation before any expensive scientific run."""
+    machine_id = state["smoke_machine"]
+    machine = lifecycle_api("staging_preflight", "read", "GET", "/machines/" + machine_id)
+    stage_runtime_config(state, machine)
+    config = copy.deepcopy(machine["config"])
+    normalized = canonical_lifecycle_config(config)
+    if (machine.get("state") != "started" or normalized.get("init") != {"exec": ["/bin/sleep", "infinity"]}
+            or normalized.get("restart") != {"policy": "no"}
+            or normalized.get("services") != [] or normalized.get("checks") != {}
+            or "COMPASS_JOB_DIR" in config.get("env", {})
+            or "COMPASS_IDLE_TIMEOUT_SECONDS" in config.get("env", {})):
+        raise RepairError("staging_preflight_sleep_identity_changed")
+    try:
+        acquire_staging_lifecycle_lease(state, machine, phase="staging_preflight")
+        current = lifecycle_api("staging_preflight", "read", "GET", "/machines/" + machine_id)
+        stage_runtime_config(state, current)
+        if (current.get("state") != "started" or machine_version(current) != machine_version(machine)
+                or canonical_lifecycle_config(current["config"]) != normalized):
+            raise RepairError("staging_preflight_configuration_changed")
+        lifecycle_api("staging_preflight", "stop", "POST", "/machines/" + machine_id + "/stop",
+            {"signal": "SIGTERM", "timeout": "30s"}, nonce=state["smoke_lease_nonce"])
+        stopped = wait_for(lambda: lifecycle_api("staging_preflight", "read", "GET", "/machines/" + machine_id),
+            lambda value: value.get("state") == "stopped", seconds=120)
+        stage_runtime_config(state, stopped)
+        if canonical_lifecycle_config(stopped["config"]) != normalized:
+            raise RepairError("staging_preflight_configuration_changed")
+        target = copy.deepcopy(config)
+        if "compass-lifecycle-preflight" in target.setdefault("metadata", {}):
+            raise RepairError("staging_preflight_metadata_collision")
+        target["metadata"]["compass-lifecycle-preflight"] = state["owner"]
+        update_owned_staging_and_start(state, stopped, target, phase="staging_preflight")
+        probe = ssh(machine_id, remote_probe, {"paths": [row["path"] for row in manifest["files"]]}, timeout=60)
+        # source_state also verifies the installed entrypoint against the exact
+        # docker-entrypoint.sh digest, as in the initial snapshot preflight.
+        if source_state(probe, manifest) != "after" or probe.get("scratch_disk_backed") is not True:
+            raise RepairError("staging_preflight_source_changed")
+        require_input_identity(ssh(machine_id, remote_input_identity, {"before_entrypoint": True}, timeout=60),
+            expected_rows=775, expected=input_identity)
+        emit("staging_restart_preflight_verified", sleep_only=True, app_not_started=True,
+            source_identity_preserved=True, input_identity_preserved=True)
+    finally:
+        release_staging_lifecycle_lease(state, phase="staging_preflight")
+
+
 def finish_staging_lifecycle(state, manifest, smoke, input_identity):
     """Prove real job survival, idle exit, durable results, and restart."""
     require_supervised_smoke(smoke)
@@ -2254,12 +2567,7 @@ def finish_staging_lifecycle(state, manifest, smoke, input_identity):
     # The second boot checks the copied production job directory as well,
     # including stale historical job records and any admission barriers.
     updated = stage_runtime_config(state, stopped, default_job_directory=True)
-    api("POST", "/machines/" + machine_id,
-        {"config": updated, "current_version": stopped["instance_id"],
-         "skip_service_registration": True, "skip_launch": True})
-    # A stopped clone remained stopped after a successful config update in the
-    # live lifecycle validation. Make the intended second boot explicit.
-    api("POST", "/machines/" + machine_id + "/start")
+    update_owned_staging_and_start(state, stopped, updated, phase="staging_restart")
     wait_health(machine_id, manifest)
     if input_identity is not None:
         require_input_identity(ssh(machine_id, remote_input_identity, {}, timeout=60),
@@ -2424,6 +2732,8 @@ def cleanup(state):
         owned = [m for m in machines if m.get("config", {}).get("metadata", {}).get(OWNER_KEY) == state["owner"]]
         for machine in owned:
             if machine["id"] == state.get("production_id"): raise RepairError("cleanup_target_conflict")
+            if machine["id"] == state.get("smoke_machine") and state.get("smoke_lease_nonce"):
+                release_staging_lifecycle_lease(state, phase="staging_restart")
             api("DELETE", "/machines/" + machine["id"] + "?force=true")
         volumes = api("GET", "/volumes")
         for volume in volumes:
@@ -2745,6 +3055,9 @@ def deploy(plan, *, smoke_only=False):
             require_input_identity(ssh(staged["id"], remote_input_identity, {"before_entrypoint": True}, timeout=60),
                                    expected_rows=expected_rows, expected=input_identity)
             emit("staging_input_verified", input_rows=input_identity["rows"], snapshot_matches_live=True)
+        if profile is not None:
+            STAGE = "staging_restart_preflight"
+            preflight_staging_restart(state, manifest, input_identity)
         STAGE = "real_recommendation_smoke"
         timeout = plan.get("smoke_timeout_seconds", 1200)
         if type(timeout) is not int or not 60 <= timeout <= 1800: raise RepairError("invalid_smoke_timeout")

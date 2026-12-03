@@ -294,7 +294,7 @@ class HostTransitionTests(unittest.TestCase):
                 migration.require_proof(bad, plan(), source)
 
     def test_full_transition_fences_stops_copies_verifies_then_exposes_stopped_target(self):
-        events, saved = [], []
+        events, saved, leases = [], [], {}
         with patch.object(migration.time, "time", return_value=1796322000.0):
             proof = self.proof()
         original_machine = {"id": migration.SOURCE_MACHINE, "name": "original", "region": "sjc", "state": "started", "instance_id": "V1", "config": copy.deepcopy(self.original)}
@@ -303,6 +303,13 @@ class HostTransitionTests(unittest.TestCase):
         identity = {"sha256": "8" * 64, "files": 8, "bytes": 800, "entries": 16}
         def api(method, path, body=None, **kwargs):
             events.append((method, path))
+            if path.endswith("/lease"):
+                machine_id = path.split("/")[2]
+                if method == "GET": return {"data": copy.deepcopy(leases.get(machine_id, {}))}
+                if method == "DELETE": leases.pop(machine_id, None); return {"ok": True}
+                if method == "POST":
+                    leases[machine_id] = {"nonce": "new-owned-lease", "version": machines[machine_id]["instance_id"], "expires_at": 1796322600.0}
+                    return {"data": copy.deepcopy(leases[machine_id])}
             if method == "GET" and path.startswith("/volumes/"):
                 return copy.deepcopy(volumes[path.split("/")[2]])
             if method == "GET" and path.startswith("/machines/"):
@@ -328,6 +335,7 @@ class HostTransitionTests(unittest.TestCase):
                     self.assertIs(body["skip_service_registration"], True)
                     self.assertEqual(body["current_version"], row["instance_id"])
                     row["config"] = copy.deepcopy(body["config"]); row["instance_id"] = "V2"
+                    return copy.deepcopy(row)
                 elif bits[3] == "stop": row["state"] = "stopped"
                 elif bits[3] == "start": row["state"] = "started"
                 elif bits[3] == "uncordon":
@@ -351,7 +359,10 @@ class HostTransitionTests(unittest.TestCase):
             if function is migration.remote_volume_fingerprint: return identity
             raise AssertionError(function.__name__)
         def lease(state, which):
-            state[which + "_lease"] = which + "-OWNED"; return state[which + "_lease"]
+            state[which + "_lease"] = which + "-OWNED"
+            machine_id = state[which + "_machine"]
+            leases[machine_id] = {"nonce": state[which + "_lease"], "version": machines[machine_id]["instance_id"], "expires_at": 1796322600.0}
+            return state[which + "_lease"]
         def validate(repair):
             events.append(("VALIDATION", "complete")); return proof
         def runtime(state):

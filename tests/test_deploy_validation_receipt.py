@@ -302,6 +302,7 @@ class ValidationReceiptTests(unittest.TestCase):
                 order.append("lifecycle")
             with self.subTest(drift=drift), ExitStack() as stack:
                 patches = {"api": {"side_effect": api}, "ssh": {"side_effect": ssh},
+                    "preflight_staging_restart": {"side_effect": lambda *args: order.append("restart_preflight")},
                     "build_candidate": {"side_effect": build}, "start_staging_runtime": {"side_effect": start},
                     "finish_staging_lifecycle": {"side_effect": lifecycle}, "save_state": {}, "emit": {},
                     "wait_for": {"return_value": {}}, "newest_snapshot": {"return_value": {"id": "snapshot"}}}
@@ -315,7 +316,7 @@ class ValidationReceiptTests(unittest.TestCase):
                     result = deploy.deploy(plan, smoke_only=True)
                     self.assertEqual(result["receipt"], written[0])
                     self.assertEqual(result["production_id"], "production")
-                    self.assertEqual(order, ["smoke1", "supervisor", "smoke2", "lifecycle", "fresh_source", "fresh_input", "receipt"])
+                    self.assertEqual(order, ["restart_preflight", "smoke1", "supervisor", "smoke2", "lifecycle", "fresh_source", "fresh_input", "receipt"])
                 snapshot.assert_called_once()
                 cleanup.assert_called_once()
             self.assertFalse(any(method != "GET" and path.startswith("/machines/production") for method, path in calls))

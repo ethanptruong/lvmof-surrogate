@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+import io
 import json
 from pathlib import Path
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import tomllib
 from types import ModuleType, SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from scripts import deploy_compass as deploy
@@ -327,34 +329,26 @@ class IdleProfileTests(unittest.TestCase):
             "artifact_sha256": proof["exported_csv_sha256"],
         }
         order = []
-        def request(method, path, body=None):
-            self.assertEqual(method, "POST")
-            if path == "/machines/clone":
-                order.append("update")
-                self.assertEqual(body["current_version"], stopped["instance_id"])
-                self.assertIs(body["skip_launch"], True)
-                self.assertIs(body["skip_service_registration"], True)
-                self.assertEqual(body["config"], deploy.stage_runtime_config(state, stopped, default_job_directory=True))
-                self.assertNotIn("COMPASS_JOB_DIR", body["config"]["env"])
-            elif path == "/machines/clone/start":
-                self.assertEqual(order, ["update"])
-                self.assertIsNone(body)
-                order.append("start")
-            else:
-                self.fail("unexpected machine operation")
-            return {}
+        def restart(actual_state, actual_stopped, target, *, phase):
+            self.assertEqual(actual_state, state)
+            self.assertEqual(actual_stopped, stopped)
+            self.assertEqual(phase, "staging_restart")
+            self.assertEqual(target, deploy.stage_runtime_config(state, stopped, default_job_directory=True))
+            self.assertNotIn("COMPASS_JOB_DIR", target["env"])
+            order.extend(["update", "start"])
+            return {**stopped, "state": "started", "config": target}
         def health(machine_id, manifest):
             self.assertEqual(machine_id, "clone")
             self.assertEqual(order, ["update", "start"])
             order.append("health")
         with patch.object(deploy, "wait_for", side_effect=[stopped, second_stop]) as wait, \
-                patch.object(deploy, "api", side_effect=request) as api, \
+                patch.object(deploy, "update_owned_staging_and_start", side_effect=restart) as restart_call, \
                 patch.object(deploy, "wait_health", side_effect=health), \
                 patch.object(deploy, "ssh", side_effect=[identity, probe]) as ssh, \
                 patch.object(deploy, "save_state"), patch.object(deploy, "emit") as emit:
             deploy.finish_staging_lifecycle(state, {"files": []}, proof, identity)
         self.assertEqual(order, ["update", "start", "health"])
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(restart_call.call_count, 1)
         self.assertEqual(wait.call_count, 2)
         self.assertTrue(all(call.kwargs["seconds"] == 300 for call in wait.call_args_list))
         self.assertEqual(ssh.call_args_list[0].args[1], deploy.remote_input_identity)
@@ -428,6 +422,195 @@ class IdleProfileTests(unittest.TestCase):
                 deploy.remote_deployment_fence({"owner": "a" * 32, "contract": contract, "action": "acquire"})
             self.assertFalse((jobs / "deployment.json").exists())
             self.assertTrue(deploy.remote_deployment_fence({"owner": "a" * 32, "contract": contract, "action": "release"})["released"])
+
+
+class LifecycleRestartTests(unittest.TestCase):
+    def setUp(self):
+        self.before = {"image": "private-image", "env": {"PRIVATE": "private-value"},
+            "mounts": [{"volume": "private-volume", "path": "/data"}], "init": {}, "services": [], "checks": {}}
+        self.after = copy.deepcopy(self.before); self.after["env"]["REVIEWED"] = "new"
+
+    def machine(self, version, state, config):
+        return {"id": "clone", "instance_id": version, "state": state, "config": copy.deepcopy(config)}
+
+    @contextmanager
+    def transport(self, *, failure=None, drift=None, old_reads=1):
+        old = self.machine("v1", "stopped", self.before)
+        new = self.machine("v2", "created", self.after)
+        records, saved = [], []
+        situation = {"updated": False, "ready_reads": old_reads, "starts": 0,
+            "lease": {"nonce": "owned-v1", "version": "v1", "expires_at": 1600.0}}
+        def request(method, path, body=None, **kwargs):
+            records.append((method, path, copy.deepcopy(body), copy.deepcopy(kwargs)))
+            if path.endswith("/lease"):
+                if method == "GET": return {"data": copy.deepcopy(situation["lease"])}
+                if method == "DELETE": situation["lease"] = {}; return {}
+                if method == "POST":
+                    situation["lease"] = {"nonce": "owned-v2", "version": "v2", "expires_at": 1600.0}
+                    return {"data": copy.deepcopy(situation["lease"])}
+            if method == "GET":
+                if not situation["updated"]: return copy.deepcopy(old)
+                if situation["ready_reads"]:
+                    situation["ready_reads"] -= 1; return copy.deepcopy(old)
+                result = copy.deepcopy(new)
+                if drift == "version": result["instance_id"] = "unreviewed-v3"
+                if drift == "config": result["config"]["env"]["PRIVATE"] = "changed"
+                return result
+            if path == "/machines/clone" and method == "POST":
+                if failure == "update": raise deploy.RepairError("api_http_412")
+                self.assertEqual(body["current_version"], "v1")
+                self.assertIs(body["skip_launch"], True)
+                self.assertIs(body["skip_service_registration"], True)
+                self.assertEqual(kwargs["nonce"], "owned-v1")
+                situation["updated"] = True
+                return copy.deepcopy(new)
+            if path == "/machines/clone/start":
+                self.assertEqual(situation["ready_reads"], 0)
+                self.assertEqual(kwargs["nonce"], "owned-v2")
+                self.assertEqual(situation["lease"]["version"], "v2")
+                situation["starts"] += 1
+                if failure and situation["starts"] == 1:
+                    error = deploy.RepairError("api_http_412"); error.fly_category = failure
+                    if failure in {"build_not_ready", "created_not_ready"}: new["state"] = "stopped"
+                    if drift == "lease": situation["lease"]["nonce"] = "FOREIGN"
+                    raise error
+                new["state"] = "started"; return {}
+            raise AssertionError((method, path))
+        with patch.object(deploy, "api", side_effect=request), patch.object(deploy.time, "time", return_value=1000.0), patch.object(deploy.time, "sleep"), patch.object(deploy, "emit") as emit:
+            yield records, saved, situation, emit
+
+    def run_helper(self, saved):
+        return deploy.update_stopped_machine_and_start("clone", self.before, self.after,
+            phase="staging_restart", nonce="owned-v1", save_nonce=lambda nonce: saved.append(nonce))
+
+    def test_new_version_is_observed_and_lease_rebound_before_single_start(self):
+        with self.transport(old_reads=2) as (records, saved, situation, emit):
+            result = self.run_helper(saved)
+        self.assertEqual(result["state"], "started")
+        self.assertEqual(situation["starts"], 1)
+        self.assertEqual(saved, [None, "owned-v2"])
+        post_update = next(index for index, row in enumerate(records) if row[:2] == ("POST", "/machines/clone"))
+        start = next(index for index, row in enumerate(records) if row[:2] == ("POST", "/machines/clone/start"))
+        self.assertGreaterEqual(sum(row[:2] == ("GET", "/machines/clone") for row in records[post_update + 1:start]), 4)
+        self.assertNotIn("private-value", str(emit.call_args_list))
+
+    def test_exact_official_refusals_allow_one_guarded_retry(self):
+        for category in ("build_not_ready", "created_not_ready"):
+            with self.subTest(category=category), self.transport(failure=category) as (records, saved, situation, emit):
+                self.assertEqual(self.run_helper(saved)["state"], "started")
+                self.assertEqual(situation["starts"], 2)
+
+    def test_unknown_or_capacity_412_is_not_retried(self):
+        for category in ("unclassified", "volume_placement_capacity", "replacement_in_progress", "stopping"):
+            with self.subTest(category=category), self.transport(failure=category) as (records, saved, situation, emit):
+                with self.assertRaisesRegex(deploy.RepairError, "api_http_412"): self.run_helper(saved)
+                self.assertEqual(situation["starts"], 1)
+                diagnostic = [call.kwargs for call in emit.call_args_list if call.args == ("machine_lifecycle_api_failure",)]
+                self.assertEqual(diagnostic[-1]["operation"], "start")
+                self.assertEqual(diagnostic[-1]["category"], category)
+
+    def test_failed_update_is_not_retried_or_started(self):
+        with self.transport(failure="update") as (records, saved, situation, emit):
+            with self.assertRaisesRegex(deploy.RepairError, "api_http_412"): self.run_helper(saved)
+        self.assertEqual(situation["starts"], 0)
+        self.assertEqual(sum(row[:2] == ("POST", "/machines/clone") for row in records), 1)
+        self.assertEqual(emit.call_args.kwargs["operation"], "update")
+
+    def test_unexpected_config_version_or_retry_lease_never_starts(self):
+        for drift in ("version", "config", "lease"):
+            with self.subTest(drift=drift), self.transport(failure="build_not_ready" if drift == "lease" else None, drift=drift) as (records, saved, situation, emit):
+                with self.assertRaises(deploy.RepairError): self.run_helper(saved)
+                self.assertEqual(situation["starts"], 1 if drift == "lease" else 0)
+
+    def test_error_envelope_only_accepts_exact_official_refusal(self):
+        message = "machine build not ready, retry the start request"
+        self.assertEqual(deploy.machine_api_error_category(412, {"error": message, "status": "failed_precondition"}), "build_not_ready")
+        for body in ({"message": message}, {"error": "private prefix " + message}, {"error": message, "status": "unknown"},
+                     {"error": message, "status": []}, {"error": message, "status": {}}, {"error": {"message": message}}):
+            with self.subTest(body=body): self.assertEqual(deploy.machine_api_error_category(412, body), "unclassified")
+        self.assertEqual(deploy.machine_api_error_category(412, {"error": message, "status": "volume_placement_capacity"}), "volume_placement_capacity")
+
+    def test_http_diagnostic_never_prints_private_error_body(self):
+        error = urllib.error.HTTPError("https://private.invalid", 412, "PRIVATE", {}, io.BytesIO(json.dumps({"error": "PRIVATE_BODY", "status": "unknown"}).encode()))
+        with patch.dict(deploy.os.environ, {"FLY_API_TOKEN": "PRIVATE_TOKEN"}), patch.object(deploy.urllib.request, "urlopen", side_effect=error), patch.object(deploy, "emit") as emit:
+            with self.assertRaisesRegex(deploy.RepairError, "api_http_412"):
+                deploy.lifecycle_api("staging_restart", "start", "POST", "/machines/clone/start", nonce="PRIVATE_NONCE")
+        self.assertNotIn("PRIVATE", str(emit.call_args_list))
+        self.assertEqual(emit.call_args.kwargs, {"phase": "staging_restart", "operation": "start", "http_status": 412, "category": "unclassified"})
+
+    def test_stage_lease_released_after_failed_restart_and_recoverable_in_cleanup(self):
+        state = {"owner": "a" * 16, "production_id": "production", "production_volume": "prodvol",
+            "smoke_machine": "clone", "smoke_volume": "clonevol", "candidate_image": "candidate", "smoke_lease_nonce": "OWNED"}
+        with patch.object(deploy, "stage_runtime_config"), patch.object(deploy, "update_stopped_machine_and_start", side_effect=deploy.RepairError("synthetic_failure")), patch.object(deploy, "release_staging_lifecycle_lease") as release:
+            with self.assertRaises(deploy.RepairError): deploy.update_owned_staging_and_start(state, {"config": {}}, {}, phase="staging_restart")
+        release.assert_called_once_with(state, phase="staging_restart")
+        with patch.object(deploy, "lifecycle_api", return_value={"data": {"nonce": "OWNED"}}) as api, patch.object(deploy, "save_state"):
+            deploy.release_staging_lifecycle_lease(state, phase="staging_restart")
+        self.assertNotIn("smoke_lease_nonce", state)
+        self.assertEqual(api.call_args.args[2], "DELETE")
+        self.assertEqual(api.call_args.kwargs["nonce"], "OWNED")
+
+    def test_cleanup_releases_only_owned_stage_lease_before_clone_delete(self):
+        for observed in ("OWNED", "FOREIGN"):
+            state = {"owner": "a" * 16, "production_id": "production", "production_volume": "prodvol",
+                "smoke_machine": "clone", "smoke_volume": "clonevol", "candidate_image": "candidate",
+                "smoke_lease_nonce": "OWNED", "volume_name": "temporary"}
+            order = []
+            def api(method, path, body=None, **kwargs):
+                if method == "GET" and path == "/machines":
+                    return [{"id": "clone", "config": {"metadata": {deploy.OWNER_KEY: state["owner"]}}}]
+                if method == "GET" and path.endswith("/lease"): return {"data": {"nonce": observed}}
+                if method == "DELETE" and path.endswith("/lease"):
+                    self.assertEqual(kwargs["nonce"], "OWNED"); order.append("lease_release"); return {}
+                if method == "DELETE" and path == "/machines/clone?force=true":
+                    self.assertEqual(order, ["lease_release"]); order.append("clone_delete"); return {}
+                if method == "GET" and path == "/volumes": return []
+                raise AssertionError((method, path))
+            with self.subTest(observed=observed), tempfile.TemporaryDirectory() as directory, patch.object(deploy, "rollback_if_needed"), patch.object(deploy, "api", side_effect=api), patch.object(deploy, "save_state"), patch.object(deploy, "state_path", return_value=Path(directory) / "state.json"), patch.object(deploy, "emit"):
+                if observed == "FOREIGN":
+                    with self.assertRaises(deploy.RepairError): deploy.cleanup(state)
+                    self.assertEqual(order, [])
+                else:
+                    deploy.cleanup(state)
+                    self.assertEqual(order, ["lease_release", "clone_delete"])
+
+    def test_early_preflight_changes_only_stage_metadata_and_keeps_scientific_runtime_cold(self):
+        state = {"owner": "a" * 16, "production_id": "production", "production_volume": "prodvol", "smoke_machine": "clone", "smoke_volume": "clonevol", "candidate_image": "candidate"}
+        config = {"image": "candidate", "guest": deploy.IDLE_GUEST.copy(), "services": [], "checks": {},
+            "mounts": [{"path": "/data", "volume": "clonevol"}], "metadata": {deploy.OWNER_KEY: state["owner"]},
+            "env": {"COMPASS_REPAIR_SMOKE": state["owner"]}, "init": {"exec": ["/bin/sleep", "infinity"]}, "restart": {"policy": "no"}}
+        machine = {"id": "clone", "state": "started", "config": config, "instance_id": "v1"}
+        stopped = {**machine, "state": "stopped"}
+        identity = {"sha256": "a" * 64, "rows": 775}
+        manifest = {"files": [{"path": "docker-entrypoint.sh", "before_sha256": "b" * 64, "after_sha256": "c" * 64}]}
+        probe = {"hashes": {"docker-entrypoint.sh": "c" * 64}, "runtime_entrypoint_sha256": "c" * 64, "scratch_disk_backed": True}
+        order = []
+        def acquire(actual_state, actual_machine, *, phase):
+            order.append("lease")
+            actual_state["smoke_lease_nonce"] = "OWNED"
+        def api(phase, operation, method, path, body=None, **kwargs):
+            if operation == "stop":
+                self.assertEqual(order, ["lease"])
+                self.assertEqual(kwargs["nonce"], "OWNED"); order.append("stop")
+            return machine
+        with patch.object(deploy, "lifecycle_api", side_effect=api), patch.object(deploy, "acquire_staging_lifecycle_lease", side_effect=acquire), patch.object(deploy, "release_staging_lifecycle_lease") as release, patch.object(deploy, "wait_for", return_value=stopped), patch.object(deploy, "update_owned_staging_and_start") as restart, patch.object(deploy, "ssh", side_effect=[probe, identity]) as ssh, patch.object(deploy, "wait_health") as health, patch.object(deploy, "emit"):
+            deploy.preflight_staging_restart(state, manifest, identity)
+        target = restart.call_args.args[2]
+        expected = copy.deepcopy(config); expected["metadata"]["compass-lifecycle-preflight"] = state["owner"]
+        self.assertEqual(target, expected)
+        self.assertEqual(restart.call_args.kwargs["phase"], "staging_preflight")
+        health.assert_not_called()
+        self.assertEqual([call.args[1] for call in ssh.call_args_list], [deploy.remote_probe, deploy.remote_input_identity])
+        self.assertEqual(ssh.call_args_list[1].args[2], {"before_entrypoint": True})
+        release.assert_called_once_with(state, phase="staging_preflight")
+        self.assertEqual(order, ["lease", "stop"])
+        def failing_api(phase, operation, *args, **kwargs):
+            if operation == "stop": raise deploy.RepairError("api_http_412")
+            return machine
+        with patch.object(deploy, "lifecycle_api", side_effect=failing_api), patch.object(deploy, "acquire_staging_lifecycle_lease", side_effect=acquire), patch.object(deploy, "release_staging_lifecycle_lease") as release, patch.object(deploy, "ssh") as ssh:
+            with self.assertRaises(deploy.RepairError): deploy.preflight_staging_restart(state, manifest, identity)
+        release.assert_called_once_with(state, phase="staging_preflight")
+        ssh.assert_not_called()
 
 
 if __name__ == "__main__":
