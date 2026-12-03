@@ -95,9 +95,20 @@ def save_state(state):
     os.replace(temporary, path)
 
 
+def smoke_guest(plan, *, smoke_only):
+    kind = plan.get("smoke_cpu_kind", "shared")
+    cpus, memory = plan.get("smoke_cpus", 2), plan.get("smoke_memory_mb", 2048)
+    if (type(kind) is not str or type(cpus) is not int or type(memory) is not int
+            or (kind, cpus, memory) not in {("shared", 2, 2048), ("shared", 4, 4096), ("performance", 1, 4096)}):
+        raise RepairError("unsupported_smoke_resources")
+    if kind == "performance" and smoke_only is not True:
+        raise RepairError("performance_smoke_only_required")
+    return {"cpu_kind": kind, "cpus": cpus, "memory_mb": memory}
+
+
 def load_manifest(path):
     plan = json.loads(path.read_bytes())
-    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults", "expected_input_rows", "smoke_repetitions"}
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpu_kind", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults", "expected_input_rows", "smoke_repetitions"}
     if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
         raise RepairError("invalid_manifest")
     if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
@@ -129,9 +140,7 @@ def load_manifest(path):
         raise RepairError("invalid_restart_option")
     if "replay_acquisition" in plan and (plan["replay_acquisition"] != "lfbo" or not (plan.get("smoke_only") is True or restart)):
         raise RepairError("invalid_replay_acquisition")
-    cpus, memory = plan.get("smoke_cpus", 2), plan.get("smoke_memory_mb", 2048)
-    if type(cpus) is not int or type(memory) is not int or (cpus, memory) not in {(2, 2048), (4, 4096)}:
-        raise RepairError("unsupported_smoke_resources")
+    smoke_guest(plan, smoke_only=plan.get("smoke_only", False))
     repetitions = plan.get("smoke_repetitions", 1)
     if type(repetitions) is not int or repetitions not in (1, 2):
         raise RepairError("invalid_smoke_repetitions")
@@ -1825,7 +1834,10 @@ def require_smoke_identity(smoke, expected, *, previous=None):
 
 def deploy(plan, *, smoke_only=False):
     global STAGE
+    if type(smoke_only) is not bool or type(plan.get("smoke_only", False)) is not bool:
+        raise RepairError("invalid_smoke_only")
     smoke_only = smoke_only or plan.get("smoke_only", False)
+    staged_guest = smoke_guest(plan, smoke_only=smoke_only)
     use_current_defaults = plan.get("use_current_defaults", False)
     if type(use_current_defaults) is not bool:
         raise RepairError("invalid_current_defaults_option")
@@ -1855,12 +1867,9 @@ def deploy(plan, *, smoke_only=False):
     production = targets[0]; config = production["config"]
     guest = config.get("guest", {})
     if (guest.get("cpu_kind"), guest.get("cpus"), guest.get("memory_mb")) != ("shared", 2, 2048): raise RepairError("unexpected_production_size")
-    smoke_guest = {"cpu_kind": "shared", "cpus": plan.get("smoke_cpus", 2), "memory_mb": plan.get("smoke_memory_mb", 2048)}
-    if (smoke_guest["cpus"], smoke_guest["memory_mb"]) not in {(2, 2048), (4, 4096)}:
-        raise RepairError("unsupported_smoke_resources")
-    if not smoke_only and smoke_guest != {key: guest[key] for key in ("cpu_kind", "cpus", "memory_mb")}:
+    if not smoke_only and staged_guest != {key: guest[key] for key in ("cpu_kind", "cpus", "memory_mb")}:
         raise RepairError("smoke_resource_mismatch_for_deployment")
-    emit("staging_resources_selected", cpus=smoke_guest["cpus"], memory_mb=smoke_guest["memory_mb"], smoke_only=smoke_only)
+    emit("staging_resources_selected", cpu_kind=staged_guest["cpu_kind"], cpus=staged_guest["cpus"], memory_mb=staged_guest["memory_mb"], smoke_only=smoke_only)
     mounts = [mount for mount in config["mounts"] if mount.get("path") == "/data"]
     if len(mounts) != 1: raise RepairError("unexpected_volume_mounts")
     volume_id = mounts[0]["volume"]
@@ -1902,11 +1911,11 @@ def deploy(plan, *, smoke_only=False):
             save_state(state)
         fresh_snapshot(volume_id)
         snapshot = newest_snapshot(volume_id)
-        restored = api("POST", "/volumes", {"name": state["volume_name"], "region": production["region"], "size_gb": volume["size_gb"], "snapshot_id": snapshot["id"], "encrypted": True, "auto_backup_enabled": False, "compute": smoke_guest})
+        restored = api("POST", "/volumes", {"name": state["volume_name"], "region": production["region"], "size_gb": volume["size_gb"], "snapshot_id": snapshot["id"], "encrypted": True, "auto_backup_enabled": False, "compute": staged_guest})
         state["smoke_volume"] = restored["id"]; save_state(state)
         wait_for(lambda: api("GET", "/volumes/" + state["smoke_volume"]), lambda value: value.get("state") == "created", seconds=300)
         STAGE = "create_smoke_machine"
-        staged = api("POST", "/machines", {"name": "repair-smoke-" + owner, "region": production["region"], "skip_service_registration": True, "config": {"image": candidate, "guest": smoke_guest, "services": [], "checks": {}, "init": {"exec": ["/bin/sleep", "infinity"]}, "env": {"COMPASS_REPAIR_SMOKE": owner, "COMPASS_DATA_DIR": "/data", "HF_HOME": "/data/.hf_cache"}, "mounts": [{"volume": state["smoke_volume"], "path": "/data"}], "metadata": {OWNER_KEY: owner}, "restart": {"policy": "no"}}})
+        staged = api("POST", "/machines", {"name": "repair-smoke-" + owner, "region": production["region"], "skip_service_registration": True, "config": {"image": candidate, "guest": staged_guest, "services": [], "checks": {}, "init": {"exec": ["/bin/sleep", "infinity"]}, "env": {"COMPASS_REPAIR_SMOKE": owner, "COMPASS_DATA_DIR": "/data", "HF_HOME": "/data/.hf_cache"}, "mounts": [{"volume": state["smoke_volume"], "path": "/data"}], "metadata": {OWNER_KEY: owner}, "restart": {"policy": "no"}}})
         state["smoke_machine"] = staged["id"]; save_state(state)
         wait_for(lambda: api("GET", "/machines/" + staged["id"]), lambda value: value.get("state") == "started")
         staged_probe = ssh(staged["id"], remote_probe, {"paths": paths})
@@ -2241,6 +2250,65 @@ def self_test():
                     path.write_text(json.dumps({**plan, "smoke_cpus": cpu, "smoke_memory_mb": memory}))
                     with self.assertRaisesRegex(RepairError, "unsupported_smoke_resources"): load_manifest(path)
 
+        def test_smoke_resource_kind_allows_only_exact_tuples_and_strict_types(self):
+            plan = {"schema_version": 2, "enabled": True, "baseline_commit": "a" * 40,
+                    "paths": ["main.py"], "changed_paths": ["main.py"], "smoke_only": True}
+            self.assertEqual(smoke_guest(plan, smoke_only=True),
+                             {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048})
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "plan.json"
+                for kind, cpus, memory in (("shared", 2, 2048), ("shared", 4, 4096), ("performance", 1, 4096)):
+                    candidate = {**plan, "smoke_cpu_kind": kind, "smoke_cpus": cpus, "smoke_memory_mb": memory}
+                    path.write_text(json.dumps(candidate))
+                    loaded = load_manifest(path)
+                    self.assertEqual(smoke_guest(loaded, smoke_only=True),
+                                     {"cpu_kind": kind, "cpus": cpus, "memory_mb": memory})
+                invalid = (("shared", 1, 4096), ("shared", 2, 4096), ("performance", 2, 2048),
+                           ("performance", 2, 4096), ("performance", 1, 2048), ("performance", 1, 8192),
+                           ("dedicated", 1, 4096), ("SHARED", 2, 2048), (None, 2, 2048),
+                           (True, 2, 2048), (1, 2, 2048), ([], 2, 2048), ({}, 2, 2048),
+                           ("shared", 2.0, 2048), ("shared", "2", 2048), ("performance", True, 4096),
+                           ("shared", 2, 2048.0), ("shared", 2, "2048"), ("shared", 2, True))
+                for kind, cpus, memory in invalid:
+                    candidate = {**plan, "smoke_cpu_kind": kind, "smoke_cpus": cpus, "smoke_memory_mb": memory}
+                    path.write_text(json.dumps(candidate))
+                    with self.subTest(kind=kind, cpus=cpus, memory=memory):
+                        with self.assertRaisesRegex(RepairError, "unsupported_smoke_resources"):
+                            load_manifest(path)
+                        with patch(__name__ + ".api") as request, patch(__name__ + ".save_state") as save:
+                            with self.assertRaisesRegex(RepairError, "unsupported_smoke_resources"):
+                                deploy(candidate)
+                        request.assert_not_called()
+                        save.assert_not_called()
+
+        def test_performance_without_smoke_only_fails_before_api_or_state_write(self):
+            from contextlib import ExitStack
+            plan = {"schema_version": 2, "enabled": True, "baseline_commit": "a" * 40,
+                    "paths": ["main.py"], "changed_paths": ["main.py"],
+                    "smoke_cpu_kind": "performance", "smoke_cpus": 1, "smoke_memory_mb": 4096}
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "plan.json"
+                for options in ({}, {"smoke_only": False}):
+                    candidate = {**plan, **options}
+                    path.write_text(json.dumps(candidate))
+                    with self.assertRaisesRegex(RepairError, "performance_smoke_only_required"):
+                        load_manifest(path)
+                    with ExitStack() as stack:
+                        operations = [stack.enter_context(patch(__name__ + "." + name))
+                                      for name in ("api", "save_state", "build_candidate", "fresh_snapshot", "ssh", "cleanup")]
+                        with self.assertRaisesRegex(RepairError, "performance_smoke_only_required"):
+                            deploy(candidate)
+                        for operation in operations:
+                            operation.assert_not_called()
+                for value in (1, "true", None):
+                    with patch(__name__ + ".api") as request, patch(__name__ + ".save_state") as save:
+                        with self.assertRaisesRegex(RepairError, "invalid_smoke_only"):
+                            deploy({**plan, "smoke_only": value})
+                        with self.assertRaisesRegex(RepairError, "invalid_smoke_only"):
+                            deploy(plan, smoke_only=value)
+                    request.assert_not_called()
+                    save.assert_not_called()
+
         def test_live_job_guard_rejects_active_unknown_and_incomplete(self):
             require_idle_production({"jobs": {"scan_complete": True, "active_jobs": 0, "uncertain_jobs": 0}})
             for jobs in (None, {}, {"scan_complete": False},
@@ -2273,12 +2341,15 @@ def self_test():
         def test_smoke_only_and_live_guard_prevent_production_update(self):
             from contextlib import ExitStack
             config = {"image": "original", "guest": {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}, "mounts": [{"path": "/data", "volume": "original-volume"}]}
+            original_config = copy.deepcopy(config)
             production = {"id": "aabbcc", "region": "sjc", "state": "started", "config": config, "image_ref": {}}
             manifest = {"files": [{"path": "main.py", "before_sha256": "old", "after_sha256": "new"}]}
-            for smoke_only, smoke_cpus, smoke_memory in ((True, 2, 2048), (True, 4, 4096), (False, 2, 2048)):
+            for smoke_only, smoke_kind, smoke_cpus, smoke_memory in (
+                    (True, "shared", 2, 2048), (True, "shared", 4, 4096),
+                    (True, "performance", 1, 4096), (False, "shared", 2, 2048)):
                 calls = []
                 def fake_api(method, path, body=None, **kwargs):
-                    calls.append((method, path))
+                    calls.append((method, path, copy.deepcopy(body)))
                     if method == "GET" and path == "/machines": return [production]
                     if method == "GET" and path == "/machines/aabbcc": return production
                     if path == "/volumes/original-volume": return {"encrypted": True, "attached_machine_id": "aabbcc", "size_gb": 10}
@@ -2305,11 +2376,24 @@ def self_test():
                         "save_state": {}, "cleanup": {}, "fresh_snapshot": {},
                         "newest_snapshot": {"return_value": {"id": "snapshot"}}, "wait_for": {"return_value": {}}
                     }.items(): stack.enter_context(patch(__name__ + "." + name, **options))
-                    plan = {"enabled": True, "paths": ["main.py"], "smoke_only": smoke_only, "smoke_cpus": smoke_cpus, "smoke_memory_mb": smoke_memory}
+                    emitted = stack.enter_context(patch(__name__ + ".emit"))
+                    plan = {"enabled": True, "paths": ["main.py"], "smoke_only": smoke_only,
+                            "smoke_cpu_kind": smoke_kind, "smoke_cpus": smoke_cpus, "smoke_memory_mb": smoke_memory}
                     if smoke_only: deploy(plan)
                     else:
                         with self.assertRaisesRegex(RepairError, "production_compute_job_active"): deploy(plan)
-                self.assertFalse(any(method != "GET" and path.startswith("/machines/aabbcc") for method, path in calls))
+                    selected = next(call for call in emitted.call_args_list if call.args == ("staging_resources_selected",))
+                    self.assertEqual(selected.kwargs, {"cpu_kind": smoke_kind, "cpus": smoke_cpus,
+                                                      "memory_mb": smoke_memory, "smoke_only": smoke_only})
+                self.assertFalse(any(method != "GET" and path.startswith("/machines/aabbcc") for method, path, _ in calls))
+                expected_guest = {"cpu_kind": smoke_kind, "cpus": smoke_cpus, "memory_mb": smoke_memory}
+                staged = next(body for method, path, body in calls if method == "POST" and path == "/machines")
+                restored = next(body for method, path, body in calls if method == "POST" and path == "/volumes")
+                self.assertEqual(staged["config"]["guest"], expected_guest)
+                self.assertEqual(restored["compute"], expected_guest)
+                self.assertEqual(staged["config"]["services"], [])
+                self.assertIs(staged["skip_service_registration"], True)
+                self.assertEqual(config, original_config)
 
         def test_runtime_guards_reject_unplanned_source_changes(self):
             plan = {"paths": ["main.py", "config.py"], "changed_paths": ["main.py"]}

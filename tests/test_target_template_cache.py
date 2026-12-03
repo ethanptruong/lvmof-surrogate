@@ -21,7 +21,7 @@ def builder(width, *, cache_bytes=None, cache_rows=256, process=()):
         cache_bytes=cache_bytes, cache_rows=cache_rows)
     # Storage tests supply already resolved values. The existing condition
     # missingness tests separately exercise the full canonical recipe route.
-    result._recipe_values = lambda recipe: recipe
+    result._recipe_values_batch = lambda rows: (recipe.to_dict() for _, recipe in rows.iterrows())
     return result
 
 
@@ -39,7 +39,8 @@ def finite_random_bits(width, seed=907):
 
 class TargetTemplateCacheTests(unittest.TestCase):
     def assert_budget(self, feature_builder):
-        total = sum(len(entry[1]) for entry in feature_builder._templates.values())
+        total = 0 if feature_builder._template_base is None else len(feature_builder._template_base)
+        total += sum(feature_builder._template_payload_bytes(entry) for entry in feature_builder._templates.values())
         self.assertEqual(feature_builder.template_cache_bytes_, total)
         self.assertLessEqual(total, feature_builder.cache_bytes)
         self.assertLessEqual(len(feature_builder._templates), feature_builder.cache_rows)
@@ -62,7 +63,7 @@ class TargetTemplateCacheTests(unittest.TestCase):
         self.assertEqual(feature_builder.template_cache_bytes_, 2 * 4 * 8)
         self.assertEqual(feature_builder.warnings_, ["one warning"])
 
-    def test_compressed_retrieval_preserves_float64_bits_order_and_current_process_values(self):
+    def test_bounded_retrieval_preserves_float64_bits_order_and_current_process_values(self):
         width = 4096
         bits = np.zeros(width, dtype=np.uint64)
         bits[:8] = [0x0000000000000000, 0x8000000000000000,
@@ -88,7 +89,7 @@ class TargetTemplateCacheTests(unittest.TestCase):
                 output.append(feature_builder(data.iloc[::-1]))
             self.assertEqual(feature_builder.warnings_, ["one warning"])
             if budget is not None:
-                self.assertTrue(all(entry[0] is True for entry in feature_builder._templates.values()))
+                self.assertTrue(all(entry[0] == "delta" for entry in feature_builder._templates.values()))
                 self.assert_budget(feature_builder)
         self.assertEqual(calls, [1., 2., 1., 2.])
         for received, reference in zip(actual, expected):
@@ -128,7 +129,7 @@ class TargetTemplateCacheTests(unittest.TestCase):
     def test_incompressible_raw_fallback_and_byte_budget_evict_least_recently_used(self):
         source = finite_random_bits(1024)
         self.assertGreaterEqual(len(zlib.compress(source.tobytes(), level=1)), source.nbytes)
-        feature_builder = builder(len(source), cache_bytes=2 * source.nbytes)
+        feature_builder = builder(len(source), cache_bytes=source.nbytes)
         calls = []
 
         def assemble(*args, process_values, **kwargs):
@@ -136,16 +137,16 @@ class TargetTemplateCacheTests(unittest.TestCase):
             return source.copy(), []
 
         with patch.object(bo_featurize, "_assemble_target", side_effect=assemble):
-            for dose in (1., 2., 1., 3.):
+            for dose in (1., 1., 2., 1.):
                 output = feature_builder(recipes(dose))
                 np.testing.assert_array_equal(output[0].view(np.uint64), source.view(np.uint64))
                 self.assert_budget(feature_builder)
-            self.assertEqual(calls, [1., 2., 3.])
-            self.assertEqual(list(feature_builder._templates), [(1., 2.), (3., 2.)])
+            self.assertEqual(calls, [1., 2., 1.])
+            self.assertEqual(list(feature_builder._templates), [(1., 2.)])
             self.assertTrue(all(entry[0] is False for entry in feature_builder._templates.values()))
             feature_builder(recipes(2.))
-        self.assertEqual(calls, [1., 2., 3., 2.])
-        self.assertEqual(feature_builder.template_cache_bytes_, 2 * source.nbytes)
+        self.assertEqual(calls, [1., 2., 1., 2.])
+        self.assertEqual(feature_builder.template_cache_bytes_, source.nbytes)
         self.assert_budget(feature_builder)
 
     def test_compressed_payloads_also_obey_byte_budget_eviction(self):

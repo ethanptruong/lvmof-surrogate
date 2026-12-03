@@ -175,10 +175,11 @@ class TargetRecipeFeaturizer:
     schema has no globally normalized/interacted process block.
     """
 
-    # cache_bytes optionally bounds retained template payloads, using lossless
-    # compression when smaller than the original float64 bytes. LRU metadata
-    # is separately bounded by cache_rows. None preserves the original raw-array
-    # cache; a zero-byte budget disables template retention.
+    # cache_bytes bounds the immutable base, sparse bit patches and fallback
+    # payloads together. Sparse entries copy the base directly into the output
+    # row before applying exact uint64 replacements. Other entries use lossless
+    # compression or raw bytes. LRU metadata is bounded by cache_rows. None
+    # preserves the original raw-array cache; zero disables template retention.
 
     def __init__(self, precursor_smiles, linker_smiles, modulator_smiles,
                  df_merged_train, df_inventory_train, *, schema,
@@ -209,6 +210,8 @@ class TargetRecipeFeaturizer:
         self.cache_rows = max(1, int(cache_rows))
         self.cache_bytes = cache_bytes
         self.template_cache_bytes_ = 0
+        self._template_base = None
+        self._template_index_dtype = np.dtype(np.uint32 if len(self.feature_names) <= np.iinfo(np.uint32).max else np.uint64)
         self._templates = OrderedDict()
         self._cosmo = OrderedDict()
         self.warnings_ = []
@@ -217,7 +220,9 @@ class TargetRecipeFeaturizer:
             raise ValueError("Raw target schema must not contain globally normalized process features.")
 
     def _template_payload_bytes(self, entry):
-        return np.asarray(entry).nbytes if self.cache_bytes is None else len(entry[1])
+        if self.cache_bytes is None:
+            return np.asarray(entry).nbytes
+        return len(entry[1]) + len(entry[2]) if entry[0] == "delta" else len(entry[1])
 
     def _remember_template(self, key, row):
         if self.cache_bytes == 0:
@@ -228,17 +233,30 @@ class TargetRecipeFeaturizer:
             values = np.ascontiguousarray(row, dtype=np.float64)
             if values.shape != (len(self.feature_names),):
                 raise ValueError("Cached template dimensions differ from the raw schema.")
-            compressed = zlib.compress(memoryview(values).cast("B"), level=1)
-            if len(compressed) < values.nbytes:
-                entry, size = (True, compressed), len(compressed)
-            else:
-                size = values.nbytes
-                if size > self.cache_bytes:
-                    return
-                # Owned immutable bytes do not retain an oversized backing
-                # array through a sliced template's base reference.
-                entry = (False, values.tobytes(order="C"))
-            if size > self.cache_bytes:
+            # Keep room for at least one full fallback row. A smaller budget
+            # retains the original compressed/raw policy without a pinned base.
+            if self._template_base is None and 0 < values.nbytes <= self.cache_bytes // 2:
+                self._template_base = values.tobytes(order="C")
+                self.template_cache_bytes_ += len(self._template_base)
+            entry = None
+            if self._template_base is not None:
+                bits = values.view(np.uint64)
+                indices = np.flatnonzero(bits != np.frombuffer(self._template_base, dtype=np.uint64))
+                size = len(indices) * (self._template_index_dtype.itemsize + np.dtype(np.uint64).itemsize)
+                # A fixed share prevents a few dense patches from exhausting
+                # the cache. Compare every bit; no feature is assumed invariant.
+                if size <= (self.cache_bytes - len(self._template_base)) // self.cache_rows:
+                    entry = ("delta", indices.astype(self._template_index_dtype).tobytes(),
+                             bits[indices].tobytes())
+            if entry is None:
+                compressed = zlib.compress(memoryview(values).cast("B"), level=1)
+                if len(compressed) < values.nbytes:
+                    entry, size = (True, compressed), len(compressed)
+                else:
+                    size = values.nbytes
+                    entry = (False, values.tobytes(order="C"))
+            base_bytes = 0 if self._template_base is None else len(self._template_base)
+            if base_bytes + size > self.cache_bytes:
                 return
         # Do not evict useful entries for a template which cannot fit. Once
         # admitted, evict before insertion so retained payloads stay bounded.
@@ -249,24 +267,59 @@ class TargetRecipeFeaturizer:
         self._templates[key] = entry
         self.template_cache_bytes_ += size
 
-    def _recall_template(self, key):
+    def _recall_template(self, key, out=None):
         entry = self._templates[key]
         self._templates.move_to_end(key)
         if self.cache_bytes is None:
-            return entry
-        compressed, payload = entry
-        raw = zlib.decompress(payload) if compressed else payload
-        if len(raw) != len(self.feature_names) * np.dtype(np.float64).itemsize:
-            raise ValueError("Cached template byte length differs from the raw schema.")
-        # No numeric reconstruction: signed zeros and NaN payload bits survive.
-        return np.frombuffer(raw, dtype=np.float64)
+            row = entry
+        elif entry[0] == "delta":
+            if out is None:
+                out = np.empty(len(self.feature_names), dtype=np.float64)
+            out[:] = np.frombuffer(self._template_base, dtype=np.float64)
+            indices = np.frombuffer(entry[1], dtype=self._template_index_dtype)
+            out.view(np.uint64)[indices] = np.frombuffer(entry[2], dtype=np.uint64)
+            return out
+        else:
+            compressed, payload = entry
+            raw = zlib.decompress(payload) if compressed else payload
+            if len(raw) != len(self.feature_names) * np.dtype(np.float64).itemsize:
+                raise ValueError("Cached template byte length differs from the raw schema.")
+            # No numeric reconstruction: signed zeros and NaN payload bits survive.
+            row = np.frombuffer(raw, dtype=np.float64)
+        if out is None:
+            return row
+        out[:] = row
+        return out
 
     def _recipe_values(self, recipe):
-        from recipe_contract import canonical_mixture, canonicalize_recipes
+        from recipe_contract import canonicalize_recipes
         values = dict(self.defaults)
         values.update(recipe)
         canonical = canonicalize_recipes(pd.DataFrame([values]), modulator_present=self.modulator is not None,
                                         deduplicate=False).iloc[0].to_dict()
+        return self._finish_recipe_values(values, canonical)
+
+    def _recipe_values_batch(self, recipes):
+        from recipe_contract import canonicalize_recipes
+        for start in range(0, len(recipes), 54):
+            block = recipes.iloc[start:start + 54]
+            merged = [{**self.defaults, **recipe.to_dict()} for _, recipe in block.iterrows()]
+            try:
+                canonical = canonicalize_recipes(pd.DataFrame(merged, dtype=object),
+                    modulator_present=self.modulator is not None, deduplicate=False)
+            except (ValueError, TypeError, OverflowError):
+                # Batch validation has no feature/cache side effects. Replay
+                # lazily to preserve the original valid prefix and first error.
+                for _, recipe in block.iterrows():
+                    yield self._recipe_values(recipe.to_dict())
+                continue
+            if len(canonical) != len(merged):
+                raise AssertionError("Canonical recipe count changed with deduplicate=False")
+            for offset, values in enumerate(merged):
+                yield self._finish_recipe_values(values, canonical.iloc[offset].to_dict())
+
+    def _finish_recipe_values(self, values, canonical):
+        from recipe_contract import canonical_mixture
         for column in ("temperature_k", "equivalents", "linker_conc", "phi_1", "metal_conc", "mod_conc",
                        "total_conc", "umol_linker", "umol_metal_precursor", "umol_modulator"):
             if column in values and not np.isclose(float(values[column]), float(canonical[column]), rtol=0.0, atol=1e-12):
@@ -286,8 +339,7 @@ class TargetRecipeFeaturizer:
 
     def __call__(self, recipes):
         matrix = np.empty((len(recipes), len(self.feature_names)), dtype=float)
-        for offset, (_, recipe) in enumerate(recipes.iterrows()):
-            values = self._recipe_values(recipe.to_dict())
+        for offset, values in enumerate(self._recipe_values_batch(recipes)):
             key = (float(values["equivalents"]), float(values["metal_over_linker_ratio"]))
             if key not in self._templates:
                 row, warnings = _assemble_target(
@@ -298,9 +350,9 @@ class TargetRecipeFeaturizer:
                 for warning in warnings:
                     if warning not in self.warnings_:
                         self.warnings_.append(warning)
+                matrix[offset] = row
             else:
-                row = self._recall_template(key)
-            matrix[offset] = row
+                self._recall_template(key, out=matrix[offset])
             for column, index in self._process_indices.items():
                 value = values.get(column, np.nan)
                 matrix[offset, index] = np.nan if value is None or pd.isna(value) else float(value)

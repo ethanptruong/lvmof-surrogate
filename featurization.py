@@ -9,7 +9,7 @@ from functools import lru_cache
 import threading
 import numpy as np
 import pandas as pd
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from rdkit import Chem, rdBase, DataStructs, RDLogger
 from rdkit.Chem import (AllChem, Descriptors, rdMolDescriptors, rdmolops,
                          MACCSkeys, Fragments, GraphDescriptors)
@@ -620,6 +620,13 @@ def get_tepid_value(smiles):
 DEBUG_STERICS = True
 _debug_errors = []  # collects tuples like (stage, smiles, exception_str)
 
+# Repeated dose templates share molecular sterics, but not their inventories
+# or process features. Retain only successful immutable pairs for exact inputs
+# in this process; existing descriptor provenance still invalidates disk caches.
+_PHOSPHINE_STERICS_CACHE_LIMIT = 256
+_PHOSPHINE_STERICS_CACHE = OrderedDict()
+_PHOSPHINE_STERICS_CACHE_LOCK = threading.Lock()
+
 
 def process_for_sterics(smiles, extra_remove=None):
     """
@@ -685,6 +692,12 @@ def get_phosphine_sterics(smiles):
     if ('P' not in smiles) and ('p' not in smiles):
         return 0.0, 0.0
 
+    with _PHOSPHINE_STERICS_CACHE_LOCK:
+        cached = _PHOSPHINE_STERICS_CACHE.get(smiles)
+        if cached is not None:
+            _PHOSPHINE_STERICS_CACHE.move_to_end(smiles)
+            return cached
+
     try:
         mol = Chem.MolFromSmiles(smiles)
         if mol is None:
@@ -702,10 +715,12 @@ def get_phosphine_sterics(smiles):
         ps.useRandomCoords = True
         ps.randomSeed = 42
         ps.maxIterations = 2000
-        if AllChem.EmbedMolecule(molH, ps) == -1:
+        embed_status = AllChem.EmbedMolecule(molH, ps)
+        if embed_status == -1:
             return np.nan, np.nan
+        optimization_converged = False
         try:
-            AllChem.UFFOptimizeMolecule(molH, maxIters=200)
+            optimization_converged = AllChem.UFFOptimizeMolecule(molH, maxIters=200) == 0
         except Exception:
             pass
 
@@ -752,7 +767,16 @@ def get_phosphine_sterics(smiles):
             try:
               ca = ConeAngle(elements, coords, metal_idx, method="internal")  # or omit method=
               bv = BuriedVolume(elements, coords, metal_idx, radius=3.5)
-              return float(ca.cone_angle), float(bv.fraction_buried_volume) * 100.0
+              result = float(ca.cone_angle), float(bv.fraction_buried_volume) * 100.0
+              # A finite result after failed/nonconverged optimization remains
+              # the current result, but must not suppress a later retry.
+              if embed_status == 0 and optimization_converged and np.isfinite(result).all():
+                  with _PHOSPHINE_STERICS_CACHE_LOCK:
+                      _PHOSPHINE_STERICS_CACHE[smiles] = result
+                      _PHOSPHINE_STERICS_CACHE.move_to_end(smiles)
+                      while len(_PHOSPHINE_STERICS_CACHE) > _PHOSPHINE_STERICS_CACHE_LIMIT:
+                          _PHOSPHINE_STERICS_CACHE.popitem(last=False)
+              return result
             except Exception as e:
               if DEBUG_STERICS:
                 _debug_errors.append(("morfeus", smiles, f"dist={dist}", repr(e)))
