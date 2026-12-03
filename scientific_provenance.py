@@ -30,6 +30,7 @@ SCIENTIFIC_FILES = (
     "pipeline.py", "evaluation.py", "lfbo_reference.py", "legacy_lfbo_comparator.py",
     "uncertainty_calibration.py", "publication_validation.py", "bo_metrics.py",
     "bo_paired_compare.py", "cosmo_features.py", "smiles_cache.py", "requirements.txt",
+    "training_eligibility.py",
 )
 
 
@@ -305,10 +306,55 @@ def validated_feature_bundle(bundle, *, provenance):
             or categories.shape != expected_categories.shape
             or not np.array_equal(categories, expected_categories)):
         raise ValueError("Raw feature cache outcomes and feature rows disagree.")
+    receipt = bundle.get("analysis_receipt")
+    receipt_required = "training_eligibility.py" in provenance.get("code_files", {})
+    if receipt_required or receipt is not None:
+        if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1
+                or bundle.get("analysis_receipt_sha256") != digest_json(receipt)
+                or receipt.get("source_data_sha256") != provenance.get("data_sha256")
+                or receipt.get("analysis_records") != len(merged)
+                or receipt.get("scored_records") != len(expected_scores)
+                or receipt.get("analysis_record_ids_sha256") != digest_json(merged["experiment_id"].astype(str).tolist())):
+            raise ValueError("Raw feature cache analysis receipt is inconsistent.")
+        eligibility = receipt.get("training_eligibility", {})
+        from training_eligibility import TRAINING_ELIGIBILITY_POLICY_VERSION
+        counts = [eligibility.get(key) for key in ("source_records", "eligible_records", "excluded_records")]
+        if (any(type(value) is not int or value < 0 for value in counts)
+                or counts[0] != counts[1] + counts[2] or counts[1] != len(merged)
+                or eligibility.get("policy_version") != TRAINING_ELIGIBILITY_POLICY_VERSION
+                or eligibility.get("selection_used_outcomes") is not False
+                or eligibility.get("raw_records_preserved") is not True):
+            raise ValueError("Raw feature cache training eligibility is inconsistent.")
+        precision = receipt.get("solvent_fraction_precision")
+        if receipt_required or precision is not None:
+            from data_processing import SOLVENT_FRACTION_PRECISION_POLICY
+            if not isinstance(precision, dict):
+                raise ValueError("Raw feature cache solvent precision receipt is missing.")
+            changes = precision.get("changes")
+            precision_counts = [precision.get(key) for key in
+                                ("rows_examined", "rows_reconciled", "fraction_cells_reconciled")]
+            if (precision.get("policy") != SOLVENT_FRACTION_PRECISION_POLICY
+                    or precision.get("source_records_modified") is not False
+                    or precision.get("maximum_absolute_fraction_delta") != 0.001
+                    or precision.get("maximum_absolute_fraction_sum_delta") != 0.001
+                    or precision.get("floating_point_comparison_epsilon") != 1e-12
+                    or any(type(value) is not int or value < 0 for value in precision_counts)
+                    or precision_counts[0] != len(merged)
+                    or not isinstance(changes, list) or precision_counts[1] != len(changes)
+                    or precision_counts[1] > precision_counts[0]
+                    or any(not isinstance(change, dict) or not isinstance(change.get("components"), list)
+                           for change in changes)
+                    or precision_counts[2] != sum(len(change["components"]) for change in changes)):
+                raise ValueError("Raw feature cache solvent precision receipt is inconsistent.")
     return bundle
 
 
-def provenance_for_request(data_path, schema, settings, *, training_ids):
-    return {**input_identity(data_path), "schema_sha256": digest_json(schema),
+def provenance_for_request(data_path, schema, settings, *, training_ids, analysis_receipt=None):
+    provenance = {**input_identity(data_path), "schema_sha256": digest_json(schema),
             "settings": native(settings), "training_ids": [str(value) for value in training_ids],
             "validation_status": "unvalidated_current_serving_model"}
+    if analysis_receipt is not None:
+        if analysis_receipt.get("source_data_sha256") != provenance["data_sha256"]:
+            raise ValueError("Source workbook changed during recommendation; rerun with the current input.")
+        provenance["analysis_receipt_sha256"] = digest_json(analysis_receipt)
+    return provenance

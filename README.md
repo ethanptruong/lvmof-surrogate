@@ -93,6 +93,23 @@ Validation artifacts are written under `docs/validation/`. Recommendations expor
 
 ## Laboratory result loop
 
+### Recorded-data analysis view
+
+Source workbooks remain unchanged during training and validation. When complete
+component volumes agree with the recorded total, fraction truncation bounded at
+0.001 is reconciled from those volumes in a copied analysis view. Material
+composition conflicts still fail validation. Missing solvent information remains
+missing and receives the existing fold-local missingness treatment.
+
+Training eligibility excludes only the documented unsupported neutral
+tetravalent B(F)4 motif connected through fluorine to a metal. The recorded graph
+is never repaired or fitted, and other molecular parsing defects remain errors.
+Eligibility uses molecular inputs without reading outcomes. Private feature and
+recommendation receipts record source, eligible and scored counts, excluded
+records, fraction transformations and input identities. Workbook changes during
+a recommendation invalidate the result. These operational checks do not establish
+predictive accuracy on the current serving population.
+
 Canonical recipes are scored after rounding and enforcement of declared process bounds. Selected recipes are distinct within a batch. **Automatic exclusion across batches is not implemented.** Compare proposed recipes against pending and completed experiments before execution.
 
 Record the executed recipe and measured outcome with a unique experiment identifier. Recommendation-linked outcomes also require the recommendation request identifier, campaign identifier, recommended recipe identifier, and completed status. The result interface preserves the proposed recipe and records execution changes. Campaign updates consume eligible completed results once; previews and unlinked rows do not advance campaign state. Changes or removal of an already assimilated result require an explicit campaign reset and replay.

@@ -39,7 +39,11 @@ class RawFeatureCacheTests(unittest.TestCase):
                   "feature_groups": ["Linker Morgan FP", "Process Variables (raw)"],
                   "discrete_mask": np.array([True, False]), "process_columns": ["temperature_k"]}
         merged = pd.DataFrame({"experiment_id": ["synthetic-a", "synthetic-b", "synthetic-c"],
-                               "pxrd_score": [0., np.nan, 8.]})
+                               "pxrd_score": [0., np.nan, 8.],
+                               "smiles_precursor": ["[Cu+2]", "[Cu+2]", "[Cu+2]"],
+                               "smiles_linker_1": ["CC", "CC", "CC"],
+                               "smiles_modulator": [None, None, None],
+                               "modulator_equiv": [0., 0., 0.]})
         inventory = merged[["experiment_id"]].copy()
         inventory["Total_synthetic"] = [1., 2., np.nan]
         identity = {"science_version": SCIENCE_VERSION, "data_sha256": "synthetic-data",

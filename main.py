@@ -385,13 +385,16 @@ def _featurize_fresh(data_path=None):
                                        digest_json, atomic_json, atomic_joblib, validated_feature_bundle,
                                        archive_legacy_feature_cache)
     from feature_assembly import assemble_raw_features_bounded
+    from training_eligibility import training_eligibility_view
     import gc
 
     def publish_companions(bundle):
         atomic_joblib(os.path.join(CHECKPOINT_DIR, "feature_schema.pkl"), {
             "schema": bundle["feature_schema"], "df_inventory": bundle["df_inventory"],
             "provenance": bundle["provenance"], "bundle_version": bundle["bundle_version"],
-            "feature_schema_sha256": bundle["feature_schema_sha256"]})
+            "feature_schema_sha256": bundle["feature_schema_sha256"],
+            "analysis_receipt": bundle.get("analysis_receipt"),
+            "analysis_receipt_sha256": bundle.get("analysis_receipt_sha256")})
         atomic_json(os.path.join(CHECKPOINT_DIR, "feature_schema.json"), bundle["feature_schema"])
 
     def result(bundle):
@@ -419,7 +422,12 @@ def _featurize_fresh(data_path=None):
     del cached
     gc.collect()
     df = load_data(resolved_path)
+    df, eligibility_receipt = training_eligibility_view(df)
+    print(f"[features] Training eligibility: source={eligibility_receipt['source_records']} "
+          f"eligible={eligibility_receipt['eligible_records']} "
+          f"excluded={eligibility_receipt['excluded_records']}; source records preserved.")
     df = add_solvent_cosmo_features(df)
+    precision_receipt = df.attrs.get("solvent_fraction_precision")
     inventory = build_inventory(df)
     merged = fix_missingness(merge_data(df, inventory))
     X_final, merged, schema = assemble_raw_features_bounded(merged, inventory)
@@ -435,10 +443,19 @@ def _featurize_fresh(data_path=None):
     schema["feature_names"], schema["feature_groups"], schema["discrete_mask"] = names, groups, discrete
     y_remapped = np.array([remap_score(score) for score in y_raw])
     identity = completed_input_identity(resolved_path, identity)
+    analysis_receipt = {
+        "schema_version": 1, "source_data_sha256": identity["data_sha256"],
+        "training_eligibility": eligibility_receipt,
+        "solvent_fraction_precision": precision_receipt,
+        "analysis_records": len(merged), "scored_records": len(y_raw),
+        "analysis_record_ids_sha256": digest_json(merged["experiment_id"].astype(str).tolist()),
+    }
     payload = {"schema": SCIENCE_VERSION, "bundle_version": 1, "provenance": identity,
                "X_cv": X_raw, "y_raw": y_raw, "y_remapped": y_remapped,
                "df_merged": merged, "mask": mask, "feature_schema": schema,
                "feature_schema_sha256": digest_json(schema), "df_inventory": inventory,
+               "analysis_receipt": analysis_receipt,
+               "analysis_receipt_sha256": digest_json(analysis_receipt),
                "process_cols_present": list(schema["process_columns"])}
     validated_feature_bundle(payload, provenance=identity)
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
@@ -1295,6 +1312,8 @@ def _run_recommend(args):
     if not catalog or "schema" not in catalog:
         raise ValueError("The exact training feature schema is unavailable.")
     schema, inventory = catalog["schema"], catalog["df_inventory"]
+    meta["analysis_receipt"] = copy.deepcopy(catalog.get("analysis_receipt"))
+    meta["analysis_receipt_sha256"] = catalog.get("analysis_receipt_sha256")
     X_names, X_groups = list(schema["feature_names"]), list(schema["feature_groups"])
     if len(X_names) != X_cv.shape[1] or len(X_groups) != X_cv.shape[1]:
         raise ValueError("Feature identity mismatch; positional substitution is not permitted.")
@@ -1447,6 +1466,7 @@ def _run_recommend(args):
     pool = pool.loc[kept].reset_index(drop=True)
     if len(pool) < args.bo_batch_size:
         raise ValueError("Too few canonical recipes satisfy the declared process bounds.")
+    meta["candidate_pool_sha256"] = digest_json(pool["recipe_id"].tolist())
     meta["feasibility"] = {**scorer.metadata_, "excluded_recipes": excluded_by_constraints,
                            "solvent_domain_enforced": True,
                            "physical_validation": "not_established"}
@@ -1511,7 +1531,8 @@ def _run_recommend(args):
         meta["shap_batch"] = {"rows": shap_rows, "interpretation": "Regression attribution; not a causal mechanism or acquisition explanation."}
     data_path = args.data or DATA_FILE_PATH
     meta["provenance"] = provenance_for_request(data_path, schema, settings,
-        training_ids=training["experiment_id"].tolist())
+        training_ids=training["experiment_id"].tolist(),
+        analysis_receipt=meta["analysis_receipt"])
     meta["provenance"]["result_csv_sha256"] = file_digest(out_path)
     meta["recipe_count"] = len(pool)
     meta = native(meta)

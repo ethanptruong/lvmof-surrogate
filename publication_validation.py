@@ -1049,12 +1049,52 @@ def run_pool_replay(X_raw, y_raw, groups, schema, output_dir, *,
     return native(result)
 
 
+def _validate_prepared_analysis_receipt(payload, identity):
+    """Bind validation rows to the same documented input policies as serving."""
+    from training_eligibility import TRAINING_ELIGIBILITY_POLICY_VERSION
+    from data_processing import SOLVENT_FRACTION_PRECISION_POLICY
+
+    receipt = payload.get("analysis_receipt")
+    manifest = payload.get("input_manifest", {})
+    merged = payload["df_merged"]
+    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1
+            or receipt.get("source_data_sha256") != identity.get("data_sha256")
+            or payload.get("analysis_receipt_sha256") != digest_json(receipt)
+            or manifest.get("analysis_receipt_sha256") != digest_json(receipt)
+            or receipt.get("analysis_records") != len(merged)
+            or receipt.get("scored_records") != len(payload["y"])
+            or receipt.get("analysis_record_ids_sha256") != digest_json(merged["experiment_id"].astype(str).tolist())):
+        raise ValueError("Validation input analysis receipt is inconsistent.")
+    eligibility = receipt.get("training_eligibility", {})
+    counts = [eligibility.get(key) for key in ("source_records", "eligible_records", "excluded_records")]
+    unscored = manifest.get("unscored_rows_excluded")
+    if (any(type(value) is not int or value < 0 for value in counts)
+            or type(unscored) is not int or unscored < 0
+            or counts[0] != counts[1] + counts[2] or counts[1] - unscored != len(merged)
+            or eligibility.get("policy_version") != TRAINING_ELIGIBILITY_POLICY_VERSION
+            or eligibility.get("selection_used_outcomes") is not False
+            or eligibility.get("raw_records_preserved") is not True
+            or manifest.get("source_records") != counts[0]
+            or manifest.get("eligible_records") != counts[1]):
+        raise ValueError("Validation input training eligibility is inconsistent.")
+    precision = receipt.get("solvent_fraction_precision")
+    if (not isinstance(precision, dict)
+            or precision.get("policy") != SOLVENT_FRACTION_PRECISION_POLICY
+            or precision.get("rows_examined") != len(merged)
+            or precision.get("source_records_modified") is not False):
+        raise ValueError("Validation input solvent precision receipt is inconsistent.")
+    expected_scores = validate_pxrd_scores(merged["pxrd_score"], allow_missing=False)
+    if not np.array_equal(expected_scores, payload["y"]):
+        raise ValueError("Validation input outcomes disagree with recorded analysis rows.")
+
+
 def prepare_validation_inputs(data_file, output_dir):
     """Build outcome-independent descriptors once; fit no learned transform."""
     from data_processing import load_data, add_solvent_cosmo_features, build_inventory, merge_data, fix_missingness
     from feature_assembly import assemble_features
     from scientific_contracts import canonical_chemistry_groups
     from scientific_provenance import input_identity, completed_input_identity
+    from training_eligibility import training_eligibility_view
     import joblib
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1071,17 +1111,21 @@ def prepare_validation_inputs(data_file, output_dir):
                     or saved_manifest.get("records") != len(payload["y"])
                     or saved_manifest.get("features") != payload["X"].shape[1]):
                 raise ValueError("Cached validation input manifest disagrees with its raw matrix or schema.")
+            _validate_prepared_analysis_receipt(payload, identity)
             manifest_path = directory / "input_manifest.json"
             if manifest_path.exists() and json.loads(manifest_path.read_text()) != native(saved_manifest):
                 raise ValueError("Validation input manifest disagrees with its private cache.")
             atomic_json(directory / "private_feature_schema.json", payload["schema"])
+            atomic_json(directory / "private_analysis_receipt.json", payload["analysis_receipt"])
             atomic_json(manifest_path, saved_manifest)
             return payload
         raise ValueError("Existing validation input cache belongs to different data or code.")
-    df = load_data(data_file)
+    source = load_data(data_file)
+    df, eligibility_receipt = training_eligibility_view(source)
     valid = np.isfinite(np.asarray(validate_pxrd_scores(df["pxrd_score"], allow_missing=True), float))
     raw_scored = df.loc[valid].reset_index(drop=True)
     with_cosmo = add_solvent_cosmo_features(raw_scored)
+    precision_receipt = with_cosmo.attrs.get("solvent_fraction_precision")
     inventory = build_inventory(with_cosmo)
     merged = fix_missingness(merge_data(with_cosmo, inventory))
     assembled, schema = assemble_features(merged, inventory, return_metadata=True)
@@ -1090,15 +1134,28 @@ def prepare_validation_inputs(data_file, output_dir):
     groups, keys = canonical_chemistry_groups(merged)
     _inputs(X, y, groups, schema)
     identity = completed_input_identity(data_file, identity)
+    analysis_receipt = {
+        "schema_version": 1, "source_data_sha256": identity["data_sha256"],
+        "training_eligibility": eligibility_receipt,
+        "solvent_fraction_precision": precision_receipt,
+        "analysis_records": len(merged), "scored_records": len(y),
+        "analysis_record_ids_sha256": digest_json(merged["experiment_id"].astype(str).tolist()),
+    }
     input_manifest = {**identity, "schema_sha256": digest_json(schema),
         "records": len(y), "features": X.shape[1], "groups": len(keys),
+        "source_records": len(source), "eligible_records": len(df),
         "unscored_rows_excluded": int((~valid).sum()),
+        "analysis_receipt_sha256": digest_json(analysis_receipt),
         "raw_score_histogram": {str(i): int((y == i).sum()) for i in range(10)}}
     payload = {"identity": identity, "X": X, "y": y, "groups": groups, "schema": schema,
                "df_merged": merged, "group_keys": keys, "df_inventory": inventory,
-               "input_manifest": input_manifest}
+               "input_manifest": input_manifest,
+               "analysis_receipt": analysis_receipt,
+               "analysis_receipt_sha256": digest_json(analysis_receipt)}
+    _validate_prepared_analysis_receipt(payload, identity)
     _atomic_binary(cache, lambda stream: joblib.dump(payload, stream))
     atomic_json(directory / "private_feature_schema.json", schema)
+    atomic_json(directory / "private_analysis_receipt.json", analysis_receipt)
     atomic_json(directory / "input_manifest.json", input_manifest)
     return payload
 

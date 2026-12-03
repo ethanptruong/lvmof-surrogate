@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "enabled": false,
+  "enabled": true,
   "baseline_commit": "99bf4ae9ab33e904782f952fa0282741bc443c64",
   "paths": [
     ".streamlit/config.toml",
@@ -59,7 +59,8 @@
     "scientific_preprocessing.py",
     "scientific_provenance.py",
     "smiles_cache.py",
-    "uncertainty_calibration.py"
+    "uncertainty_calibration.py",
+    "training_eligibility.py"
   ],
   "changed_paths": [
     "app/pages/1_Home.py",
@@ -103,12 +104,15 @@
     "scientific_contracts.py",
     "scientific_preprocessing.py",
     "scientific_provenance.py",
-    "uncertainty_calibration.py"
+    "uncertainty_calibration.py",
+    "training_eligibility.py"
   ],
-  "smoke_timeout_seconds": 1200,
-  "smoke_only": false,
+  "smoke_timeout_seconds": 1800,
+  "smoke_only": true,
   "smoke_cpus": 2,
   "smoke_memory_mb": 2048,
   "restart_active_recommendation": false,
-  "use_current_defaults": true
+  "use_current_defaults": true,
+  "expected_input_rows": 775,
+  "smoke_repetitions": 2
 }

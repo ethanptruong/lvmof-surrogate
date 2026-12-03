@@ -6,6 +6,7 @@ import pandas as pd
 import numpy as np
 from rdkit import Chem, rdBase, RDLogger
 from collections import Counter
+import copy
 
 from config import COLMAP
 
@@ -110,6 +111,116 @@ def load_data(file_path: str) -> pd.DataFrame:
     return df
 
 
+SOLVENT_FRACTION_PRECISION_POLICY = 'recorded-volume-fractions-v1'
+
+
+def reconcile_solvent_fraction_precision(df: pd.DataFrame):
+    """Return an analysis copy and a private receipt for bounded precision gaps.
+
+    Recorded component volumes take precedence only when every active solvent
+    has an identity, a positive finite volume and fraction, and the volumes
+    agree with the positive recorded total under the strict volume contract.
+    Each fraction discrepancy and the fraction-sum discrepancy must be at most
+    0.001. This covers three-decimal truncation without accepting material
+    composition conflicts. The 1e-12 comparison allowance is floating-point
+    arithmetic tolerance, not an additional measurement tolerance.
+
+    Only rows that fail the strict fraction checks are transformed. Unknown
+    values, component volumes, totals, identifiers and outcomes are untouched.
+    This helper does not replace validation: callers must pass the copy to
+    canonicalize_solvent_components before feature generation. Receipt details
+    belong with private scientific inputs; log aggregate counts only.
+    """
+    analysis = df.copy(deep=True)
+    bound = 1e-3
+    comparison_epsilon = 1e-12
+    absent = {'', 'NA', 'N/A', 'NAN', 'NONE', 'NULL'}
+    changes = []
+
+    def identity(value):
+        if value is None or pd.isna(value):
+            return ''
+        value = str(value).strip().upper()
+        return '' if value in absent else value
+
+    def number(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return np.nan
+        return value if np.isfinite(value) else np.nan
+
+    for position, (_, row) in enumerate(df.iterrows()):
+        total = number(row.get('total_solvent_volume_ml'))
+        if not np.isfinite(total) or total <= 0:
+            continue
+        active = []
+        eligible = True
+        for slot in (1, 2, 3):
+            direct = identity(row.get(f'solvent_{slot}'))
+            alias = identity(row.get(f'solvent_{slot}_name'))
+            fraction = number(row.get(f'solvent_{slot}_fraction'))
+            volume = number(row.get(f'solvent_{slot}_volume_ml'))
+            if direct and alias and direct != alias:
+                eligible = False
+                break
+            name = direct or alias
+            if not name:
+                if ((np.isfinite(fraction) and fraction != 0)
+                        or (np.isfinite(volume) and volume != 0)):
+                    eligible = False
+                    break
+                continue
+            # A named, explicitly absent component is accepted only in the
+            # same zero/missing combinations allowed by the strict contract.
+            if ((fraction == 0 and (volume == 0 or np.isnan(volume)))
+                    or (volume == 0 and np.isnan(fraction))):
+                continue
+            if (not np.isfinite(fraction) or not 0 < fraction <= 1
+                    or not np.isfinite(volume) or volume <= 0):
+                eligible = False
+                break
+            active.append((slot, name, fraction, volume))
+        if not eligible or not active:
+            continue
+        fractions = np.array([item[2] for item in active], dtype=float)
+        volumes = np.array([item[3] for item in active], dtype=float)
+        if not np.isclose(volumes.sum(), total, rtol=1e-6, atol=1e-9):
+            continue
+        if (np.isclose(fractions.sum(), 1., rtol=0, atol=1e-6)
+                and np.isclose(fractions * total, volumes, rtol=1e-6, atol=1e-9).all()):
+            continue
+        derived = volumes / total
+        if (abs(fractions.sum() - 1.) > bound + comparison_epsilon
+                or np.any(np.abs(fractions - derived) > bound + comparison_epsilon)):
+            continue
+        components = []
+        for (slot, name, fraction, volume), value in zip(active, derived):
+            if fraction == value:
+                continue
+            column = f'solvent_{slot}_fraction'
+            analysis.iat[position, analysis.columns.get_loc(column)] = float(value)
+            components.append({'source_slot': slot, 'solvent': name,
+                               'recorded_fraction': fraction,
+                               'analysis_fraction': float(value),
+                               'recorded_volume_ml': volume})
+        if components:
+            experiment_id = row.get('experiment_id')
+            changes.append({'row_position': position,
+                            'experiment_id': None if pd.isna(experiment_id) else str(experiment_id),
+                            'recorded_total_volume_ml': total,
+                            'components': components})
+    receipt = {'policy': SOLVENT_FRACTION_PRECISION_POLICY,
+               'maximum_absolute_fraction_delta': bound,
+               'maximum_absolute_fraction_sum_delta': bound,
+               'floating_point_comparison_epsilon': comparison_epsilon,
+               'source_records_modified': False,
+               'rows_examined': len(df), 'rows_reconciled': len(changes),
+               'fraction_cells_reconciled': sum(len(item['components']) for item in changes),
+               'changes': changes}
+    return analysis, receipt
+
+
 def add_solvent_cosmo_features(df: pd.DataFrame) -> pd.DataFrame:
     """Recompute mixture descriptors on a copy from recorded composition.
 
@@ -119,10 +230,14 @@ def add_solvent_cosmo_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     from cosmo_features import enrich_with_cosmo_features, COSMO_COLS
 
-    analysis = canonicalize_solvent_components(df)
+    analysis, precision_receipt = reconcile_solvent_fraction_precision(df)
+    analysis = canonicalize_solvent_components(analysis)
     analysis = analysis.drop(columns=[column for column in COSMO_COLS if column in analysis])
+    print(f"[solvent precision] Derived analysis fractions for {precision_receipt['rows_reconciled']} rows from consistent recorded volumes.")
     print(f'[COSMO] Recomputing mixture descriptors for {len(analysis)} rows from recorded composition.')
-    return enrich_with_cosmo_features(analysis, overwrite=True)
+    enriched = enrich_with_cosmo_features(analysis, overwrite=True)
+    enriched.attrs['solvent_fraction_precision'] = precision_receipt
+    return enriched
 
 
 # -- Missing value handling ---
@@ -226,7 +341,9 @@ def merge_data(df: pd.DataFrame, df_inventory: pd.DataFrame) -> pd.DataFrame:
     validate_experiment_ids(df_inventory)
     if set(df['experiment_id']) != set(df_inventory['experiment_id']):
         raise ValueError('Inventory identifiers do not match experiment identifiers.')
-    return pd.merge(df, df_inventory, on='experiment_id', how='left', validate='one_to_one', sort=False)
+    merged = pd.merge(df, df_inventory, on='experiment_id', how='left', validate='one_to_one', sort=False)
+    merged.attrs = copy.deepcopy(df.attrs)
+    return merged
 
 
 # -- Process variable audit ---

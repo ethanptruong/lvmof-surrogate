@@ -97,7 +97,7 @@ def save_state(state):
 
 def load_manifest(path):
     plan = json.loads(path.read_bytes())
-    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults"}
+    allowed = {"schema_version", "enabled", "baseline_commit", "paths", "changed_paths", "smoke_timeout_seconds", "smoke_only", "smoke_cpus", "smoke_memory_mb", "replay_acquisition", "restart_active_recommendation", "use_current_defaults", "expected_input_rows", "smoke_repetitions"}
     if set(plan) - allowed or plan.get("schema_version") != 2 or type(plan.get("enabled")) is not bool:
         raise RepairError("invalid_manifest")
     if not isinstance(plan.get("baseline_commit"), str) or not re.fullmatch(r"[a-f0-9]{40}", plan["baseline_commit"]):
@@ -132,7 +132,67 @@ def load_manifest(path):
     cpus, memory = plan.get("smoke_cpus", 2), plan.get("smoke_memory_mb", 2048)
     if type(cpus) is not int or type(memory) is not int or (cpus, memory) not in {(2, 2048), (4, 4096)}:
         raise RepairError("unsupported_smoke_resources")
+    repetitions = plan.get("smoke_repetitions", 1)
+    if type(repetitions) is not int or repetitions not in (1, 2):
+        raise RepairError("invalid_smoke_repetitions")
+    if "expected_input_rows" in plan and (type(plan["expected_input_rows"]) is not int
+            or not 1 <= plan["expected_input_rows"] <= 1000000):
+        raise RepairError("invalid_expected_input_rows")
     return plan
+
+
+def remote_input_identity(request):
+    """Read a stable active-workbook identity; returned digests remain private."""
+    import ast
+    import hashlib
+    from pathlib import Path
+    from openpyxl import load_workbook
+
+    # Read the configured literal without importing the scientific runtime.
+    tree = ast.parse(Path("/app/config.py").read_text())
+    values = [ast.literal_eval(node.value) for node in tree.body
+              if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                  and target.id == "DATA_FILE_PATH" for target in node.targets)]
+    if len(values) != 1 or not isinstance(values[0], str):
+        raise ValueError("input_path_unavailable")
+    configured = Path(values[0])
+    if request.get("before_entrypoint") is True:
+        # The isolated Machine starts with sleep, before docker-entrypoint has
+        # linked /app/data. Its mounted snapshot stores that directory here.
+        if configured.is_absolute() or not configured.parts or configured.parts[0] != "data":
+            raise ValueError("input_path_outside_volume")
+        active_data = Path("/app") / "data"
+        if active_data.is_symlink() and active_data.resolve() != (Path("/data") / "data").resolve():
+            raise ValueError("input_path_outside_volume")
+        path = (Path("/data") / configured).resolve()
+    else:
+        path = (Path("/app") / configured).resolve()
+    if not path.is_relative_to(Path("/data")) or not path.is_file():
+        raise ValueError("input_path_outside_volume")
+    def digest():
+        value = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1048576), b""):
+                value.update(block)
+        return value.hexdigest()
+    before = digest()
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        # Match the first-sheet table reader, retaining interior empty rows and
+        # ignoring only trailing blank spreadsheet formatting.
+        last_nonempty = 0
+        for index, row in enumerate(workbook.worksheets[0].iter_rows(values_only=True), 1):
+            if index > 1000001:
+                raise ValueError("input_row_limit")
+            if any(value is not None for value in row):
+                last_nonempty = index
+        rows = max(0, last_nonempty - 1)
+    finally:
+        workbook.close()
+    after = digest()
+    if before != after:
+        raise ValueError("input_changed_during_probe")
+    return {"sha256": before, "rows": rows}
 
 
 def remote_probe(request):
@@ -224,6 +284,7 @@ def remote_smoke(request):
     import ast
     import csv
     import gc
+    import hashlib
     import importlib.util
     import json
     import math
@@ -239,7 +300,11 @@ def remote_smoke(request):
     if os.environ.get("COMPASS_REPAIR_SMOKE") != request["owner"]:
         raise ValueError("not_a_smoke_machine")
     saved_out, saved_err = os.dup(1), os.dup(2)
-    output = Path("/data") / ("repair-smoke-" + request["owner"] + ".log")
+    run_index = request.get("run_index", 1)
+    if type(run_index) is not int or run_index not in (1, 2):
+        raise ValueError("invalid_smoke_repetitions")
+    namespace = request["owner"] + ("-run" + str(run_index) if "run_index" in request else "")
+    output = Path("/data") / ("repair-smoke-" + namespace + ".log")
     log_fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.dup2(log_fd, 1); os.dup2(log_fd, 2); os.close(log_fd)
     result = {"ok": False, "phase": "Starting...", "error_category": "smoke_failed", "fixture_selected": False}
@@ -249,10 +314,146 @@ def remote_smoke(request):
     resource_phases = {"load_features", "features_ready", "fit_surrogate", "surrogate_ready", "catalog_ready", "search_space_ready", "neighborhood_select", "neighborhood_ready", "target_features", "target_features_ready", "sample_candidates", "candidates_ready", "candidate_featurization", "candidate_features_ready", "surrogate_predictions_ready", "acquisition_matrix_prepare", "acquisition_classifier_fit", "acquisition_classifier_predict", "acquisition_ready"}
     exception_types = {"MemoryError", "ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "AttributeError", "AssertionError", "TimeoutError"}
     source_paths = set(request.get("source_paths", []))
-    result.update(resource_trace=[], worker_samples=[], stack_samples=[])
+    result.update(resource_trace=[], worker_samples=[], stack_samples=[],
+        cgroup_peak_scope="machine_lifetime_including_prior_runs",
+        memory_available_scope="sampled_minimum_not_continuous_peak",
+        cpu_delta_scope="whole_machine_request_window")
     resource_seen, profile_size, last_sample = set(), 0, -30.0
     profile_pending = b""
     job = None
+    input_path = None
+    memory_sample_count = 0
+
+    def file_digest(path):
+        value = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1048576), b""):
+                value.update(block)
+        return value.hexdigest()
+
+    def stable_digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def sample_machine_memory():
+        nonlocal memory_sample_count
+        sample = {}
+        for key, candidates in {
+            "cgroup_current_bytes": ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            "cgroup_peak_bytes": ("/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory/memory.max_usage_in_bytes"),
+            "cgroup_limit_bytes": ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        }.items():
+            for path in candidates:
+                try:
+                    value = Path(path).read_text().strip()
+                    if value.isdecimal():
+                        sample[key] = int(value)
+                        break
+                except OSError:
+                    pass
+        try:
+            counters = {line.split(":", 1)[0]: line.split(":", 1)[1].split()[0]
+                        for line in Path("/proc/meminfo").read_text().splitlines()}
+            sample["memory_total_kib"] = int(counters["MemTotal"])
+            sample["memory_available_kib"] = int(counters["MemAvailable"])
+        except (OSError, ValueError, KeyError):
+            pass
+        result.update(sample)
+        if "cgroup_current_bytes" in sample:
+            result["cgroup_sampled_peak_bytes"] = max(result.get("cgroup_sampled_peak_bytes", 0), sample["cgroup_current_bytes"])
+        if "memory_available_kib" in sample:
+            result["memory_min_available_kib"] = min(result.get("memory_min_available_kib", sample["memory_available_kib"]), sample["memory_available_kib"])
+        memory_sample_count += 1
+        result["machine_memory_samples"] = memory_sample_count
+        return sample
+
+    def preserve_campaign_state():
+        # Repeating the same production request must also repeat its starting
+        # campaign state. Only the disposable clone is changed. Feature caches
+        # remain in place so the second request measures their normal reuse.
+        from config import BO_CHECKPOINT_DIR
+        campaign = (Path("/app") / BO_CHECKPOINT_DIR).resolve()
+        root = Path("/data/checkpoints").resolve()
+        if campaign == root or not campaign.is_relative_to(root):
+            raise ValueError("campaign_repeat_state_invalid")
+        backup = Path("/data") / ("repair-smoke-campaign-" + request["owner"])
+        def inspect_directory(path):
+            entries = []
+            total = 0
+            if not path.exists():
+                return entries
+            if path.is_symlink() or not path.is_dir():
+                raise ValueError("campaign_repeat_state_invalid")
+            for item in sorted(path.rglob("*")):
+                if item.is_symlink() or not (item.is_dir() or item.is_file()):
+                    raise ValueError("campaign_repeat_state_invalid")
+                if item.is_file():
+                    total += item.stat().st_size
+                    if len(entries) >= 10000 or total > 536870912:
+                        raise ValueError("campaign_repeat_state_invalid")
+                    entries.append({"path": str(item.relative_to(path)), "sha256": file_digest(item)})
+            return entries
+        if run_index == 1:
+            initial = inspect_directory(campaign)
+            if backup.exists() or backup.is_symlink():
+                raise ValueError("campaign_repeat_state_invalid")
+            if campaign.exists():
+                shutil.copytree(campaign, backup)
+            else:
+                backup.mkdir(mode=0o700)
+            if inspect_directory(backup) != initial:
+                raise ValueError("campaign_repeat_state_invalid")
+        else:
+            if not backup.is_dir() or backup.is_symlink():
+                raise ValueError("campaign_repeat_state_invalid")
+            initial = inspect_directory(backup)
+            inspect_directory(campaign)
+            if campaign.exists():
+                shutil.rmtree(campaign)
+            shutil.copytree(backup, campaign)
+            if inspect_directory(campaign) != initial:
+                raise ValueError("campaign_repeat_state_invalid")
+        result["campaign_start_sha256"] = stable_digest(initial)
+        result["campaign_state_replayed"] = True
+
+    def verify_analysis_receipt(metadata, expected_sha, expected_rows):
+        receipt = metadata.get("analysis_receipt")
+        provenance = metadata.get("provenance", {})
+        if not isinstance(receipt, dict) or receipt.get("schema_version") != 1:
+            raise ValueError("analysis_receipt_unproven")
+        digest = stable_digest(receipt)
+        eligibility = receipt.get("training_eligibility", {})
+        if not isinstance(eligibility, dict):
+            raise ValueError("analysis_receipt_unproven")
+        source, eligible, excluded = [eligibility.get(key) for key in
+            ("source_records", "eligible_records", "excluded_records")]
+        scored = receipt.get("scored_records")
+        matrix_rows = [row.get("rows") for row in result["resource_trace"] if row.get("phase") == "features_ready"]
+        precision = receipt.get("solvent_fraction_precision", {})
+        if (metadata.get("analysis_receipt_sha256") != digest
+                or provenance.get("analysis_receipt_sha256") != digest
+                or receipt.get("source_data_sha256") != expected_sha
+                or any(type(value) is not int or value < 0 for value in (source, eligible, excluded, scored))
+                or source != eligible + excluded or not 0 < scored <= eligible
+                or (expected_rows is not None and source != expected_rows)
+                or receipt.get("analysis_records") != eligible
+                or eligibility.get("selection_used_outcomes") is not False
+                or eligibility.get("raw_records_preserved") is not True
+                or not isinstance(provenance.get("training_ids"), list)
+                or len(provenance["training_ids"]) != scored
+                or matrix_rows != [scored]
+                or not isinstance(precision, dict) or precision.get("source_records_modified") is not False):
+            raise ValueError("analysis_receipt_unproven")
+        result.update(analysis_receipt_verified=True, analysis_source_records=source,
+            analysis_eligible_records=eligible, analysis_excluded_records=excluded,
+            analysis_scored_records=scored)
+        for source_key, report_key in (("rows_reconciled", "analysis_fraction_rows_derived"),
+                                       ("fraction_cells_reconciled", "analysis_fraction_cells_derived")):
+            value = precision.get(source_key)
+            if type(value) is not int or value < 0:
+                raise ValueError("analysis_receipt_unproven")
+            result[report_key] = value
+
     def current_default_policy():
         # Import constants only. Scientific model imports stay in subprocesses.
         import config
@@ -355,8 +556,19 @@ def remote_smoke(request):
         if len(rows) < batch_size or sorted(ranks) != list(range(1, batch_size + 1)):
             raise ValueError("incorrect_batch_size")
         if len(set(recipes)) != batch_size: raise ValueError("invalid_distinct_batch")
-        return {"candidate_pool_rows": len(rows), "distinct_batch": True,
+        return {"exported_rows": len(rows), "distinct_batch": True,
                 "finite_selected_scores": True, "exported_priorities_zero": all(value == 0.0 for value in priorities)}
+
+    def inspect_full_candidate_pool(metadata, smoke):
+        full_count = metadata.get("recipe_count")
+        exported_count = smoke.get("exported_rows")
+        measured = [row.get("rows") for row in smoke.get("resource_trace", [])
+                    if row.get("phase") == "candidate_features_ready"]
+        if (type(full_count) is not int or full_count < 1
+                or type(exported_count) is not int or not 0 < exported_count <= full_count
+                or measured != [full_count]):
+            raise ValueError("candidate_pool_count_unproven")
+        return full_count
 
     def require_actual_route(smoke, metadata, expected_mode, *, allow_equal_utility=False):
         acquisition = metadata.get("acquisition") if isinstance(metadata, dict) else None
@@ -588,8 +800,8 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
                 sample = {"elapsed_seconds": round(elapsed, 2), "cpu_seconds": round(cpu, 2), "rss_kib": memory.get("VmRSS", 0), "peak_rss_kib": memory.get("VmHWM", 0)}
                 limits = cpu_counters()
                 sample.update(limits); result.update(limits)
-                result["worker_cpu_seconds"] = sample["cpu_seconds"]
-                result["worker_current_rss_kib"] = sample["rss_kib"]
+                result["worker_cpu_seconds_last_sample"] = sample["cpu_seconds"]
+                result["worker_rss_kib_last_sample"] = sample["rss_kib"]
                 result["worker_peak_rss_kib"] = max(result.get("worker_peak_rss_kib", 0), sample["peak_rss_kib"])
                 if len(result["worker_samples"]) < 64: result["worker_samples"].append(sample)
             except (OSError, ValueError, IndexError): pass
@@ -640,8 +852,10 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
             if path.is_symlink(): path.unlink()
             elif path.exists(): shutil.rmtree(path)
             path.symlink_to(target, target_is_directory=True)
-        os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + request["owner"]
+        os.environ["COMPASS_JOB_DIR"] = "/data/checkpoints/repair-smoke-jobs/" + namespace
         os.environ["COMPASS_PROFILE"] = "1"
+        if "run_index" in request:
+            preserve_campaign_state()
         # Read the original request only inside the disposable snapshot copy.
         # Reuse copied chemistry and constraints. A reviewed current-defaults
         # manifest overrides only the named model/selection policy fields.
@@ -680,6 +894,20 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
             saved_request = latest[1]
         replay_args, replay_metadata = prepare_replay(saved_request, request)
         result.update(replay_metadata)
+        result["request_sha256"] = stable_digest(replay_args)
+        if "expected_input_sha256" in request:
+            from config import DATA_FILE_PATH
+            expected = request["expected_input_sha256"]
+            if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+                raise ValueError("input_identity_unproven")
+            input_path = (Path("/app") / (replay_args.get("data") or DATA_FILE_PATH)).resolve()
+            if not input_path.is_relative_to(Path("/data")) or not input_path.is_file():
+                raise ValueError("input_identity_unproven")
+            result["raw_input_sha256_start"] = file_digest(input_path)
+            if result["raw_input_sha256_start"] != expected:
+                raise ValueError("input_identity_unproven")
+            result["input_identity_verified"] = True
+        sample_machine_memory()
         batch_size = replay_args.get("bo_batch_size")
         if type(batch_size) is not int or not 1 <= batch_size <= 10000:
             raise ValueError("source_request_invalid")
@@ -723,6 +951,7 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
             if app.exception: raise ValueError("ui_exception")
         # The durable service accepts the full saved request. AppTest then
         # reconnects exactly as a browser refresh does, keeping the UI parent.
+        cpu_start = cpu_counters()
         launched = bo_runner.start_job("recommend", replay_args)
         job = launched.job_id
         del replay_args
@@ -739,6 +968,7 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
             bo_runner.refresh_status(status)
             diagnose(status.log)
             sample_worker()
+            sample_machine_memory()
             result["phase"] = status.phase if status.phase in phases else "Working..."
             space = os.statvfs("/tmp"); minimum_free = min(minimum_free, space.f_bavail * space.f_frsize)
             if not status.running: break
@@ -763,6 +993,9 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
         with csv_path.open(newline="") as handle:
             exported = list(csv.DictReader(handle))
         result.update(inspect_exported_rows(exported, batch_size))
+        result["exported_scientific_sha256"] = stable_digest([
+            {key: value for key, value in row.items() if key != "request_id"}
+            for row in exported])
         del exported
         recovered = AppTest.from_file(page, default_timeout=30)
         recovered.query_params["job"] = job
@@ -778,6 +1011,18 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
             if isinstance(chain, list) and 1 <= len(chain) <= 8 and all(isinstance(item, dict) and item.get("name") in names for item in chain):
                 result["acquisition_chain"] = [item["name"] for item in chain]
         metadata = status.result.get("meta", {})
+        result["candidate_pool_rows"] = inspect_full_candidate_pool(metadata, result)
+        pool_digest = metadata.get("candidate_pool_sha256")
+        if isinstance(pool_digest, str) and re.fullmatch(r"[a-f0-9]{64}", pool_digest):
+            result["candidate_pool_sha256"] = pool_digest
+        result["effective_settings_sha256"] = stable_digest(metadata.get("provenance", {}).get("settings", {}))
+        if input_path is not None:
+            result["raw_input_sha256_end"] = file_digest(input_path)
+            result["input_unchanged"] = result["raw_input_sha256_end"] == result["raw_input_sha256_start"]
+            result["worker_input_identity_verified"] = metadata.get("provenance", {}).get("data_sha256") == result["raw_input_sha256_start"]
+            if result["input_unchanged"] is not True or result["worker_input_identity_verified"] is not True:
+                raise ValueError("input_identity_unproven")
+            verify_analysis_receipt(metadata, result["raw_input_sha256_start"], request.get("expected_input_rows"))
         result.update(require_actual_route(result, metadata, result["effective_acquisition"],
                                           allow_equal_utility=request.get("use_current_defaults") is True))
         if request.get("use_current_defaults") is True:
@@ -787,11 +1032,26 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
         return result
     except Exception as exc:
         if type(exc).__name__ in exception_types: result["exception_type"] = type(exc).__name__
-        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed"}
+        known = {"snapshot_directory_missing", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed", "input_identity_unproven", "analysis_receipt_unproven", "campaign_repeat_state_invalid", "candidate_pool_count_unproven"}
         result["error_category"] = exc.args[0] if exc.args and isinstance(exc.args[0], str) and exc.args[0] in known else "smoke_exception"
         return result
     finally:
         result["elapsed_seconds"] = round(time.monotonic() - start, 2)
+        sample_machine_memory()
+        cpu_end = cpu_counters()
+        if "cpu_start" in locals():
+            for key in ("vm_cpu_total_seconds", "vm_cpu_steal_seconds", "vm_cpu_iowait_seconds",
+                        "cpu_cgroup_usage_usec", "cpu_cgroup_nr_periods", "cpu_cgroup_nr_throttled", "cpu_cgroup_throttled_usec"):
+                if key in cpu_start and key in cpu_end and cpu_end[key] >= cpu_start[key]:
+                    result[key + "_delta"] = cpu_end[key] - cpu_start[key]
+        if input_path is not None:
+            try:
+                result["raw_input_sha256_end"] = file_digest(input_path)
+                result["input_unchanged"] = result["raw_input_sha256_end"] == result.get("raw_input_sha256_start")
+                if result["input_unchanged"] is not True:
+                    result.update(ok=False, error_category="input_identity_unproven")
+            except OSError:
+                result.update(ok=False, input_unchanged=False, error_category="input_identity_unproven")
         result["worker_peak_rss_kib"] = max(result.get("worker_peak_rss_kib", 0), int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss))
         result["parent_peak_rss_kib"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         result["scratch_bytes_used_peak"] = max(0, initial_free - minimum_free)
@@ -800,10 +1060,14 @@ print(json.dumps({"schema_version": 1, "nondegenerate_design": True,
                 value = Path(path).read_text().strip()
                 if value.isdecimal(): result[name] = int(value)
             except OSError: pass
-        try:
-            counters = dict(line.split() for line in Path("/sys/fs/cgroup/memory.events").read_text().splitlines())
-            result["oom_kill_count"] = int(counters.get("oom_kill", 0))
-        except (OSError, ValueError): pass
+        for events_path in ("/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"):
+            try:
+                counters = dict(line.split() for line in Path(events_path).read_text().splitlines())
+                if counters.get("oom_kill", "").isdecimal():
+                    result["oom_kill_count"] = int(counters["oom_kill"])
+                    break
+            except (OSError, ValueError):
+                pass
         try:
             counters = {line.split(":", 1)[0]: line.split(":", 1)[1].split()[0] for line in Path("/proc/meminfo").read_text().splitlines()}
             result["memory_total_kib"] = int(counters["MemTotal"])
@@ -1400,8 +1664,16 @@ def sanitize_smoke(smoke, paths):
         return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e15
     cpu_keys = {"vm_cpu_total_seconds", "vm_cpu_steal_seconds", "vm_cpu_iowait_seconds", "cpu_cgroup_usage_usec", "cpu_cgroup_nr_periods", "cpu_cgroup_nr_throttled", "cpu_cgroup_throttled_usec", "cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}
     cpu_flags = {"cpu_cgroup_throttle_available", "cpu_cgroup_quota_available", "cpu_cgroup_quota_unlimited"}
-    keys = {"ok", "cancellation_verified", "cancellation_seconds", "recommendation_seconds", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "fallback_triggered", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line", "use_current_defaults", "copied_target_constraints_preserved", "current_defaults_policy_verified", "lfbo_probes_passed", "acquisition_route_verified", "distinct_batch", "finite_selected_scores", "exported_priorities_zero"} | cpu_keys | cpu_flags
+    delta_keys = {key + "_delta" for key in cpu_keys if key not in {"cpu_cgroup_quota_usec", "cpu_cgroup_period_usec"}}
+    keys = {"ok", "cancellation_verified", "cancellation_seconds", "recommendation_seconds", "fixture_selected", "request_replayed", "request_age_seconds", "request_batch_size", "acquisition_overridden", "fallback_triggered", "full_classifier_path", "libconeangle_available", "recommendations", "candidate_pool_rows", "exported_rows", "ui_recovery", "elapsed_seconds", "worker_peak_rss_kib", "worker_current_rss_kib", "worker_cpu_seconds", "worker_cpu_seconds_last_sample", "worker_rss_kib_last_sample", "parent_peak_rss_kib", "scratch_bytes_used_peak", "cgroup_current_bytes", "cgroup_peak_bytes", "oom_kill_count", "memory_total_kib", "memory_available_kib", "worker_exit_code", "resource_rss_mib", "resource_peak_mib", "resource_rows", "resource_columns", "traceback_line", "use_current_defaults", "copied_target_constraints_preserved", "current_defaults_policy_verified", "lfbo_probes_passed", "acquisition_route_verified", "distinct_batch", "finite_selected_scores", "exported_priorities_zero", "input_identity_verified", "input_unchanged", "worker_input_identity_verified", "repeat_identity_verified", "cgroup_limit_bytes", "cgroup_sampled_peak_bytes", "memory_min_available_kib", "machine_memory_samples", "campaign_state_replayed", "analysis_receipt_verified", "analysis_source_records", "analysis_eligible_records", "analysis_excluded_records", "analysis_scored_records", "analysis_fraction_rows_derived", "analysis_fraction_cells_derived"} | cpu_keys | cpu_flags | delta_keys
     safe = {key: value for key, value in smoke.items() if key in keys and (type(value) is bool or value is None or (type(value) in (int, float) and math.isfinite(value)))}
+    for key, expected in {
+        "cgroup_peak_scope": "machine_lifetime_including_prior_runs",
+        "memory_available_scope": "sampled_minimum_not_continuous_peak",
+        "cpu_delta_scope": "whole_machine_request_window",
+    }.items():
+        if smoke.get(key) == expected:
+            safe[key] = expected
     for key in ("source_acquisition", "effective_acquisition"):
         if smoke.get(key) in {"lfbo", "lfbo_ssl"}: safe[key] = smoke[key]
     acquisition_names = {"lfbo", "lfbo_ssl", "ei", "ucb", "pi", "consensus", "random"}
@@ -1452,7 +1724,7 @@ def sanitize_smoke(smoke, paths):
     basenames = {Path(path).name for path in paths if path.endswith(".py")}
     if smoke.get("traceback_file") in basenames: safe["traceback_file"] = smoke["traceback_file"]
     safe["phase"] = smoke.get("phase") if smoke.get("phase") in {"Starting...", "Loading data...", "Loading features...", "Featurizing dataset...", "Building feature catalog...", "Fitting surrogate...", "Starting recommendation...", "Generating candidate pool...", "Sampling candidate pool...", "Scoring candidates...", "Selecting batch...", "Finalizing recommendations...", "Computing calibration...", "Preparing surrogate...", "Preparing candidate search...", "Preparing search space...", "Preparing target chemistry...", "Finding similar chemistry...", "Preparing target features...", "Featurizing target chemistry...", "Preparing candidate sampling...", "Sampling candidate conditions...", "Preparing candidate features...", "Featurizing candidate pool...", "Computing acquisition values...", "Preparing acquisition training data...", "Training acquisition model...", "Scoring acquisition values...", "Selecting recommendation batch...", "Working...", "Done", "Failed"} else "Working..."
-    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "smoke_exception", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed"} else "unknown"
+    safe["error_category"] = smoke.get("error_category") if smoke.get("error_category") in {None, "smoke_failed", "source_request_missing", "source_request_invalid", "source_request_scan_limit", "source_request_acquisition_unsupported", "invalid_replay_acquisition", "nondegenerate_acquisition_required", "acquisition_classifier_path_missing", "chemistry_selection_failed", "recommendation_timeout", "memory_failure", "worker_failed", "snapshot_directory_missing", "ui_exception", "ui_launch_disabled", "job_reference_missing", "job_record_missing", "result_outside_copy", "incorrect_batch_size", "nonfinite_recommendation", "ui_recovery_failed", "cancellation_validation_failed", "smoke_exception", "invalid_current_defaults_option", "current_defaults_conflict_with_replay", "current_defaults_config_mismatch", "current_defaults_policy_unproven", "invalid_distinct_batch", "actual_acquisition_metadata_invalid", "equal_utility_route_invalid", "lfbo_probe_failed", "input_identity_unproven", "analysis_receipt_unproven", "campaign_repeat_state_invalid", "candidate_pool_count_unproven"} else "unknown"
     safe["resource_trace"] = []
     labels = smoke.get("acquisition_labels")
     if isinstance(labels, dict) and labels.get("mode") in {"lfbo", "lfbo_ssl"}:
@@ -1519,6 +1791,38 @@ def require_smoke_contract(smoke, *, use_current_defaults=False):
             raise RepairError("current_defaults_policy_unproven")
 
 
+def require_input_identity(identity, *, expected_rows=None, expected=None):
+    """Validate private input digests and report no scientific contents."""
+    if (not isinstance(identity, dict) or not isinstance(identity.get("sha256"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", identity["sha256"])
+            or type(identity.get("rows")) is not int or identity["rows"] <= 0):
+        raise RepairError("input_identity_unproven")
+    if expected_rows is not None and identity["rows"] != expected_rows:
+        raise RepairError("unexpected_input_rows")
+    if expected is not None and identity != expected:
+        raise RepairError("input_changed_since_snapshot")
+    return identity
+
+
+def require_smoke_identity(smoke, expected, *, previous=None):
+    """Keep repeated requests on exactly the same private data and recipe pool."""
+    if (any(smoke.get(key) is not True for key in
+            ("input_identity_verified", "input_unchanged", "worker_input_identity_verified", "analysis_receipt_verified"))
+            or any(smoke.get(key) != expected["sha256"] for key in
+                ("raw_input_sha256_start", "raw_input_sha256_end"))):
+        raise RepairError("input_identity_unproven")
+    if previous is not None:
+        for key in ("request_sha256", "effective_settings_sha256",
+                    "candidate_pool_sha256", "exported_scientific_sha256", "campaign_start_sha256"):
+            value = smoke.get(key)
+            if (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+                    or value != previous.get(key)):
+                raise RepairError("repeated_recommendation_changed")
+        if smoke.get("campaign_state_replayed") is not True or previous.get("campaign_state_replayed") is not True:
+            raise RepairError("repeated_recommendation_changed")
+        smoke["repeat_identity_verified"] = True
+
+
 def deploy(plan, *, smoke_only=False):
     global STAGE
     smoke_only = smoke_only or plan.get("smoke_only", False)
@@ -1527,6 +1831,13 @@ def deploy(plan, *, smoke_only=False):
         raise RepairError("invalid_current_defaults_option")
     if use_current_defaults and (plan.get("restart_active_recommendation", False) or "replay_acquisition" in plan):
         raise RepairError("current_defaults_conflict_with_replay")
+    repetitions = plan.get("smoke_repetitions", 1)
+    if type(repetitions) is not int or repetitions not in (1, 2):
+        raise RepairError("invalid_smoke_repetitions")
+    expected_rows = plan.get("expected_input_rows")
+    if expected_rows is not None and (type(expected_rows) is not int or not 1 <= expected_rows <= 1000000):
+        raise RepairError("invalid_expected_input_rows")
+    verify_input = expected_rows is not None or repetitions > 1
     restart = plan.get("restart_active_recommendation", False)
     if type(restart) is not bool or restart and (smoke_only or plan.get("replay_acquisition") != "lfbo"):
         raise RepairError("invalid_restart_option")
@@ -1583,6 +1894,12 @@ def deploy(plan, *, smoke_only=False):
         STAGE = "restore_smoke_volume"
         # Capture the latest request and its private data on Fly, without
         # stopping the production calculation or transferring its contents.
+        input_identity = None
+        if verify_input:
+            input_identity = require_input_identity(
+                ssh(production["id"], remote_input_identity, {}, timeout=60), expected_rows=expected_rows)
+            state["input_identity"] = input_identity
+            save_state(state)
         fresh_snapshot(volume_id)
         snapshot = newest_snapshot(volume_id)
         restored = api("POST", "/volumes", {"name": state["volume_name"], "region": production["region"], "size_gb": volume["size_gb"], "snapshot_id": snapshot["id"], "encrypted": True, "auto_backup_enabled": False, "compute": smoke_guest})
@@ -1595,25 +1912,48 @@ def deploy(plan, *, smoke_only=False):
         staged_probe = ssh(staged["id"], remote_probe, {"paths": paths})
         if source_state(staged_probe, manifest) != "after" or staged_probe.get("scratch_disk_backed") is not True: raise RepairError("staging_preflight_failed")
         emit("staging_scratch_verified", filesystem=staged_probe["scratch_filesystem"], available_bytes=staged_probe["scratch_available_bytes"])
+        if verify_input:
+            require_input_identity(ssh(staged["id"], remote_input_identity, {"before_entrypoint": True}, timeout=60),
+                                   expected_rows=expected_rows, expected=input_identity)
+            emit("staging_input_verified", input_rows=input_identity["rows"], snapshot_matches_live=True)
         STAGE = "real_recommendation_smoke"
         timeout = plan.get("smoke_timeout_seconds", 1200)
         if type(timeout) is not int or not 60 <= timeout <= 1800: raise RepairError("invalid_smoke_timeout")
-        try:
-            smoke_request = {"owner": owner, "timeout_seconds": timeout, "source_paths": paths, "smoke_only": smoke_only}
-            if use_current_defaults: smoke_request["use_current_defaults"] = True
-            if "replay_acquisition" in plan: smoke_request["replay_acquisition"] = plan["replay_acquisition"]
-            if restart:
-                smoke_request.update(restart_owner=state["restart_owner"], validate_cancellation=True, authorized_restart=True)
-            smoke = ssh(staged["id"], remote_smoke, smoke_request, timeout=timeout + 240)
-        except Exception:
-            report_smoke_exit(staged["id"])
-            raise
-        emit("smoke_result", **sanitize_smoke(smoke, paths))
-        require_smoke_contract(smoke, use_current_defaults=use_current_defaults)
-        if restart and smoke.get("cancellation_verified") is not True: raise RepairError("staging_cancellation_failed")
+        smoke_runs = []
+        # The configured budget covers all requests, rather than multiplying
+        # an expensive real-data validation timeout by the repetition count.
+        smoke_deadline = time.monotonic() + timeout
+        for run_index in range(1, repetitions + 1):
+            remaining = min(timeout, int(smoke_deadline - time.monotonic()))
+            if remaining < 60:
+                raise RepairError("smoke_validation_budget_exhausted")
+            try:
+                smoke_request = {"owner": owner, "timeout_seconds": remaining, "source_paths": paths, "smoke_only": smoke_only}
+                if repetitions > 1: smoke_request["run_index"] = run_index
+                if input_identity is not None:
+                    smoke_request["expected_input_sha256"] = input_identity["sha256"]
+                    smoke_request["expected_input_rows"] = input_identity["rows"]
+                if use_current_defaults: smoke_request["use_current_defaults"] = True
+                if "replay_acquisition" in plan: smoke_request["replay_acquisition"] = plan["replay_acquisition"]
+                if restart:
+                    smoke_request.update(restart_owner=state["restart_owner"], validate_cancellation=True, authorized_restart=True)
+                smoke = ssh(staged["id"], remote_smoke, smoke_request, timeout=remaining + 240)
+            except Exception:
+                report_smoke_exit(staged["id"])
+                raise
+            emit("smoke_result", run_index=run_index, **sanitize_smoke(smoke, paths))
+            require_smoke_contract(smoke, use_current_defaults=use_current_defaults)
+            if input_identity is not None:
+                require_smoke_identity(smoke, input_identity, previous=smoke_runs[-1] if smoke_runs else None)
+            if restart and smoke.get("cancellation_verified") is not True:
+                raise RepairError("staging_cancellation_failed")
+            smoke_runs.append(smoke)
+            state["smoke_runs"] = smoke_runs
+            save_state(state)
         if smoke_only:
             emit("isolated_validation_complete", production_unchanged=True, full_classifier_path=smoke["full_classifier_path"],
-                 actual_acquisition_route=smoke["actual_acquisition_route"], source_files=len(paths))
+                 actual_acquisition_route=smoke["actual_acquisition_route"], source_files=len(paths),
+                 completed_requests=len(smoke_runs), repeat_identity_verified=smoke.get("repeat_identity_verified", False))
             return
         STAGE = "predeployment_snapshot"
         current = api("GET", "/machines/" + production["id"])
@@ -1625,7 +1965,10 @@ def deploy(plan, *, smoke_only=False):
         else:
             require_idle_production(preflight)
         if source_state(preflight, manifest) != "before": raise RepairError("production_changed")
-        required = int(smoke.get("scratch_bytes_used_peak", 0) * 1.2) + 256 * 1024 * 1024
+        if input_identity is not None:
+            require_input_identity(ssh(production["id"], remote_input_identity, {}, timeout=60),
+                                   expected_rows=expected_rows, expected=input_identity)
+        required = int(sum(run.get("scratch_bytes_used_peak", 0) for run in smoke_runs) * 1.2) + 256 * 1024 * 1024
         if not preflight.get("scratch_disk_backed") or preflight["scratch_available_bytes"] < required: raise RepairError("insufficient_production_scratch")
         fresh_snapshot(volume_id)
         STAGE = "update_production"
@@ -1643,6 +1986,9 @@ def deploy(plan, *, smoke_only=False):
             emit("authorized_worker_fenced", original_compute_lock_verified=True)
         else:
             require_idle_production(ssh(production["id"], remote_probe, {"check_jobs": True}))
+        if input_identity is not None:
+            require_input_identity(ssh(production["id"], remote_input_identity, {}, timeout=60),
+                                   expected_rows=expected_rows, expected=input_identity)
         updated_config = copy.deepcopy(config); updated_config["image"] = candidate
         state["production_update_pending"] = True; save_state(state)
         api("POST", "/machines/" + production["id"], {"config": updated_config, "current_version": current["instance_id"]}, nonce=state["lease_nonce"])
@@ -2057,7 +2403,7 @@ def self_test():
             self.assertFalse(any(method == "DELETE" for method, _ in calls))
 
         def test_remote_functions_are_self_contained_syntax(self):
-            for function in (remote_probe, remote_smoke, remote_restart, remote_watch_restart):
+            for function in (remote_probe, remote_input_identity, remote_smoke, remote_restart, remote_watch_restart):
                 compile(inspect.getsource(function), "<remote-helper>", "exec")
 
         def test_cleanup_waits_for_volume_detachment(self):

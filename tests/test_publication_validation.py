@@ -6,11 +6,19 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import joblib
 
 import publication_validation as validation
 
 
 class PublicationValidationTests(unittest.TestCase):
+    @staticmethod
+    def analysis_copy(frame):
+        from data_processing import reconcile_solvent_fraction_precision
+        analysis, receipt = reconcile_solvent_fraction_precision(frame)
+        analysis.attrs['solvent_fraction_precision'] = receipt
+        return analysis
+
     def fixture(self):
         rng = np.random.default_rng(19)
         groups = np.repeat(np.arange(18), 3)
@@ -52,12 +60,13 @@ class PublicationValidationTests(unittest.TestCase):
     def test_prepared_input_recovers_manifest_after_interruption(self):
         X, y, groups, schema = self.fixture()
         frame = pd.DataFrame({'experiment_id':[f'synthetic-{i}' for i in range(len(y))], 'pxrd_score':y})
+        frame['smiles_precursor'] = '[Rh]Cl'
         inventory = frame[['experiment_id']].copy()
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory) / 'fixture.xlsx'; data.write_bytes(b'constant test input')
             output = Path(directory) / 'run'
             with patch('data_processing.load_data', return_value=frame), \
-                 patch('data_processing.add_solvent_cosmo_features', side_effect=lambda x:x), \
+                 patch('data_processing.add_solvent_cosmo_features', side_effect=self.analysis_copy), \
                  patch('data_processing.build_inventory', return_value=inventory), \
                  patch('data_processing.merge_data', side_effect=lambda x,_:x), \
                  patch('data_processing.fix_missingness', side_effect=lambda x:x), \
@@ -65,13 +74,52 @@ class PublicationValidationTests(unittest.TestCase):
                  patch('scientific_contracts.canonical_chemistry_groups', return_value=(groups, tuple(range(18)))):
                 first = validation.prepare_validation_inputs(data, output)
             (output / 'input_manifest.json').unlink()
+            (output / 'private_analysis_receipt.json').unlink()
             (output / 'private_feature_schema.json').write_text('{"feature_names":["stale"]}')
             with patch('data_processing.load_data', side_effect=AssertionError('unexpected repeat featurization')):
                 second = validation.prepare_validation_inputs(data, output)
             self.assertTrue((output / 'input_manifest.json').is_file())
             self.assertEqual(first['identity'], second['identity'])
+            self.assertEqual(first['analysis_receipt'], second['analysis_receipt'])
+            self.assertTrue((output / 'private_analysis_receipt.json').is_file())
             self.assertEqual(validation.digest_json(json.loads((output / 'private_feature_schema.json').read_text())),
                              validation.digest_json(first['schema']))
+
+    def test_prepared_inputs_apply_eligibility_before_features_and_preserve_source(self):
+        frame = pd.DataFrame({'experiment_id': ['synthetic-a', 'synthetic-b', 'synthetic-c', 'synthetic-d'],
+            'smiles_precursor': ['[Rh]Cl', 'F[B](F)(F)F[Rh]', '[Au]Cl', '[Rh]Cl'],
+            'pxrd_score': [0., 8., 9., np.nan], 'total_solvent_volume_ml': [2., 2., np.nan, 2.]})
+        original = frame.copy(deep=True)
+        schema = {'feature_names': ['x'], 'discrete_mask': np.array([False])}
+        seen = []
+        def features(merged, inventory, return_metadata):
+            seen.extend(merged.experiment_id.tolist())
+            return (np.array([[1.], [2.]]), merged), schema
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / 'fixture.xlsx'; data.write_bytes(b'synthetic recorded data')
+            output = Path(directory) / 'run'
+            with patch('data_processing.load_data', return_value=frame), \
+                 patch('data_processing.add_solvent_cosmo_features', side_effect=self.analysis_copy), \
+                 patch('data_processing.build_inventory', side_effect=lambda x:x[['experiment_id']].copy()), \
+                 patch('data_processing.merge_data', side_effect=lambda x,_:x), \
+                 patch('data_processing.fix_missingness', side_effect=lambda x:x), \
+                 patch('feature_assembly.assemble_features', side_effect=features), \
+                 patch('scientific_contracts.canonical_chemistry_groups', return_value=(np.array([0, 1]), ('a', 'b'))):
+                payload = validation.prepare_validation_inputs(data, output)
+            pd.testing.assert_frame_equal(frame, original)
+            self.assertEqual(seen, ['synthetic-a', 'synthetic-c'])
+            self.assertEqual(payload['input_manifest']['source_records'], 4)
+            self.assertEqual(payload['input_manifest']['eligible_records'], 3)
+            self.assertEqual(payload['input_manifest']['records'], 2)
+            self.assertEqual(payload['input_manifest']['unscored_rows_excluded'], 1)
+            self.assertEqual(payload['analysis_receipt']['training_eligibility']['excluded_records'], 1)
+            self.assertEqual(payload['analysis_receipt']['solvent_fraction_precision']['rows_examined'], 2)
+            np.testing.assert_array_equal(payload['y'], [0., 9.])
+            # A cache cannot silently omit the exclusion/rounding policy ledger.
+            del payload['analysis_receipt']
+            joblib.dump(payload, output / 'private_raw_inputs.joblib')
+            with self.assertRaisesRegex(ValueError, 'analysis receipt'):
+                validation.prepare_validation_inputs(data, output)
 
     def test_nested_split_isolation_real_fit_and_immutable_provenance(self):
         X, y, groups, schema = self.fixture()
